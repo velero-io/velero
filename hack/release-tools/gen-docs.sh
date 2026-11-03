@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Copyright 2020 the Velero contributors.
+# Copyright the Velero contributors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -128,7 +128,9 @@ else
     sed -i'' "s/latest: ${PREVIOUS_DOCS_VERSION}/latest: ${NEW_DOCS_VERSION}/" $CONFIG_FILE
     
     echo "[Linux] Adding latest version to versions list in $CONFIG_FILE"
-    sed -i'' "/- $MAIN_BRANCH/a - ${NEW_DOCS_VERSION}" $CONFIG_FILE
+    # GNU sed strips leading whitespace from one-line 'a' text unless it starts
+    # with a backslash, so escape the indentation to keep the list item valid YAML
+    sed -i'' "/- $MAIN_BRANCH/a \\    - ${NEW_DOCS_VERSION}" $CONFIG_FILE
     
     echo "[Linux] Adding ToC mapping entry"
     sed -i'' "/$MAIN_BRANCH: $MAIN_BRANCH-toc/a ${NEW_DOCS_VERSION}: ${NEW_DOCS_TOC}" $DATA_DOCS_DIRECTORY/toc-mapping.yml
