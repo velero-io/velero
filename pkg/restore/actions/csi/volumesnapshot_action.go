@@ -203,9 +203,10 @@ func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 // info. Without either, only this VolumeSnapshot's own handle is known.
 //
 // The handles keep the order the CSI driver returned when it created the group.
-// The CSI spec does not say whether that order matters. The hostpath driver
-// sorts both lists before comparing, and ceph-csi's RBD driver does not read
-// them.
+// For older backups the restorer rebuilds them in sorted order, because the
+// volume info has no order. The CSI spec does not say whether the order
+// matters. The hostpath driver sorts both lists before comparing, and
+// ceph-csi's RBD driver does not read them.
 func (p *volumeSnapshotRestoreItemAction) groupMemberHandles(vs *snapshotv1api.VolumeSnapshot, snapshotHandle string) []string {
 	recorded, ok := vs.Annotations[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]
 	if !ok {
