@@ -208,13 +208,13 @@ func (o *Options) BindFlags(flags *pflag.FlagSet) {
 		&o.ItemBlockWorkerCount,
 		"item-block-worker-count",
 		o.ItemBlockWorkerCount,
-		"Number of worker threads to process ItemBlocks. Default is one. Optional.",
+		"Number of worker threads to process ItemBlocks. Default is 4. Optional.",
 	)
 	flags.IntVar(
 		&o.ConcurrentBackups,
 		"concurrent-backups",
 		o.ConcurrentBackups,
-		"Number of backups to process concurrently. Default is one. Optional.",
+		"Number of backups to process concurrently. Default is 1. Optional.",
 	)
 	flags.StringVar(
 		&o.ServerPriorityClassName,

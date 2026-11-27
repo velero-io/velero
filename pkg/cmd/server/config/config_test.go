@@ -11,7 +11,8 @@ import (
 
 func TestGetDefaultConfig(t *testing.T) {
 	config := GetDefaultConfig()
-	assert.Equal(t, 1, config.ItemBlockWorkerCount)
+	assert.Equal(t, 4, config.ItemBlockWorkerCount)
+	assert.Equal(t, 1, config.ConcurrentBackups)
 	assert.Equal(t, 10*time.Minute, config.DefaultBackupCSISnapshotTimeout)
 	assert.Equal(t, 30*time.Minute, config.DefaultRestoreCSISnapshotTimeout)
 }
@@ -19,7 +20,14 @@ func TestGetDefaultConfig(t *testing.T) {
 func TestBindFlags(t *testing.T) {
 	config := GetDefaultConfig()
 	config.BindFlags(pflag.CommandLine)
-	assert.Equal(t, 1, config.ItemBlockWorkerCount)
+	assert.Equal(t, 4, config.ItemBlockWorkerCount)
+	assert.Equal(t, 1, config.ConcurrentBackups)
+
+	flags := pflag.NewFlagSet("test-defaults", pflag.ContinueOnError)
+	config.BindFlags(flags)
+	itemBlockFlag := flags.Lookup("item-block-worker-count")
+	require.NotNil(t, itemBlockFlag)
+	assert.Contains(t, itemBlockFlag.Usage, "Default is 4.")
 }
 
 func TestGlobalBackupVolumePoliciesConfigMapFlag(t *testing.T) {

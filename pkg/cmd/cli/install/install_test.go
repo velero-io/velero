@@ -47,6 +47,10 @@ func TestPriorityClassNameFlag(t *testing.T) {
 	assert.NotNil(t, nodeAgentFlag, "node-agent-priority-class-name flag should exist")
 	assert.Equal(t, "Priority class name for the node agent daemonset. Optional.", nodeAgentFlag.Usage)
 
+	itemBlockFlag := flags.Lookup("item-block-worker-count")
+	require.NotNil(t, itemBlockFlag, "item-block-worker-count flag should exist")
+	assert.Contains(t, itemBlockFlag.Usage, "Default is 4.")
+
 	// Test with values for both server and node agent
 	testCases := []struct {
 		name                       string
