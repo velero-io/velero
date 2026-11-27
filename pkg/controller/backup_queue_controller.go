@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -49,6 +50,8 @@ type backupQueueReconciler struct {
 	concurrentBackups int
 	backupTracker     BackupTracker
 	frequency         time.Duration
+	warnedMu          sync.Mutex
+	warnedQueued      map[string]struct{}
 }
 
 const (
@@ -70,6 +73,7 @@ func NewBackupQueueReconciler(
 		concurrentBackups: max(concurrentBackups, 1),
 		backupTracker:     backupTracker,
 		frequency:         defaultQueuedBackupRecheckFrequency,
+		warnedQueued:      make(map[string]struct{}),
 	}
 }
 
@@ -235,6 +239,50 @@ func (r *backupQueueReconciler) findQueuedBackupsToRequeue(ctx context.Context, 
 	return requests
 }
 
+func backupQueueWarningKey(backup *velerov1api.Backup) string {
+	if backup.UID != "" {
+		return string(backup.UID)
+	}
+	return backup.Namespace + "/" + backup.Name
+}
+
+// markQueuedWarning records that a concurrency warning has been emitted for backup
+// and prunes entries for backups no longer queued, returning true on the first call
+// for this queued backup.
+func (r *backupQueueReconciler) markQueuedWarning(backup *velerov1api.Backup, allBackups *velerov1api.BackupList) bool {
+	activeQueued := make(map[string]struct{}, len(allBackups.Items))
+	for i := range allBackups.Items {
+		if allBackups.Items[i].Status.Phase == velerov1api.BackupPhaseQueued {
+			activeQueued[backupQueueWarningKey(&allBackups.Items[i])] = struct{}{}
+		}
+	}
+
+	key := backupQueueWarningKey(backup)
+	r.warnedMu.Lock()
+	defer r.warnedMu.Unlock()
+
+	if r.warnedQueued == nil {
+		r.warnedQueued = make(map[string]struct{})
+	}
+	for k := range r.warnedQueued {
+		if _, ok := activeQueued[k]; !ok {
+			delete(r.warnedQueued, k)
+		}
+	}
+	if _, alreadyWarned := r.warnedQueued[key]; alreadyWarned {
+		return false
+	}
+	r.warnedQueued[key] = struct{}{}
+	return true
+}
+
+func (r *backupQueueReconciler) clearQueuedWarning(backup *velerov1api.Backup) {
+	key := backupQueueWarningKey(backup)
+	r.warnedMu.Lock()
+	delete(r.warnedQueued, key)
+	r.warnedMu.Unlock()
+}
+
 // Reconcile reconciles a Backup object
 func (r *backupQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.logger.WithField("backup", req.NamespacedName.String())
@@ -272,7 +320,11 @@ func (r *backupQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		lister := r.newQueuedBackupsLister(allBackups)
 		if r.backupTracker.RunningCount() >= r.concurrentBackups {
-			log.Infof("%v concurrent backups are already running, leaving %v queued", r.concurrentBackups, backup.Name)
+			if r.concurrentBackups == 1 && r.markQueuedWarning(backup, allBackups) {
+				log.Warnf("%v concurrent backup is already running, leaving %v queued; consider increasing --concurrent-backups if backups target non-overlapping namespaces", r.concurrentBackups, backup.Name)
+			} else {
+				log.Infof("%v concurrent backups are already running, leaving %v queued", r.concurrentBackups, backup.Name)
+			}
 			return ctrl.Result{}, nil
 		}
 		earlierBackups := lister.earlierThan(backup.Status.QueuePosition)
@@ -291,6 +343,7 @@ func (r *backupQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return ctrl.Result{}, nil
 		}
 		log.Infof("Dequeueing backup %v, moving to ReadyToStart", backup.Name)
+		r.clearQueuedWarning(backup)
 		original := backup.DeepCopy()
 		backup.Status.Phase = velerov1api.BackupPhaseReadyToStart
 		backup.Status.QueuePosition = 0
