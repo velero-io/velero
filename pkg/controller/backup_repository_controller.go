@@ -1,5 +1,5 @@
 /*
-Copyright 2018, 2019 the Velero contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -262,7 +262,7 @@ func (r *BackupRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// this fails for any reason, it's non-critical so we still continue on to the
 	// rest of the "process" logic.
 	log.Debug("Checking repository for stale locks")
-	if err := r.repositoryManager.UnlockRepo(backupRepo); err != nil {
+	if err := r.repositoryManager.UnlockRepo(ctx, backupRepo); err != nil {
 		log.WithError(err).Error("Error checking repository for stale locks")
 	}
 
@@ -337,7 +337,7 @@ func (r *BackupRepoReconciler) initializeRepo(ctx context.Context, req *velerov1
 		return err
 	}
 
-	if err := ensureRepo(req, r.repositoryManager); err != nil {
+	if err := ensureRepo(ctx, req, r.repositoryManager); err != nil {
 		return r.patchBackupRepository(ctx, req, repoNotReady(err.Error()))
 	}
 
@@ -366,8 +366,8 @@ func (r *BackupRepoReconciler) getRepositoryMaintenanceFrequency(req *velerov1ap
 
 // ensureRepo calls repo manager's PrepareRepo to ensure the repo is ready for use.
 // An error is returned if the repository can't be connected to or initialized.
-func ensureRepo(repo *velerov1api.BackupRepository, repoManager repomanager.Manager) error {
-	return repoManager.PrepareRepo(repo)
+func ensureRepo(ctx context.Context, repo *velerov1api.BackupRepository, repoManager repomanager.Manager) error {
+	return repoManager.PrepareRepo(ctx, repo)
 }
 
 func (r *BackupRepoReconciler) recallMaintenance(ctx context.Context, req *velerov1api.BackupRepository, log logrus.FieldLogger) error {
@@ -555,7 +555,7 @@ func (r *BackupRepoReconciler) checkNotReadyRepo(ctx context.Context, req *veler
 
 	// we need to ensure it (first check, if check fails, attempt to init)
 	// because we don't know if it's been successfully initialized yet.
-	if err := ensureRepo(req, r.repositoryManager); err != nil {
+	if err := ensureRepo(ctx, req, r.repositoryManager); err != nil {
 		return false, r.patchBackupRepository(ctx, req, repoNotReady(err.Error()))
 	}
 	err := r.patchBackupRepository(ctx, req, repoReady())
