@@ -2,8 +2,9 @@
 
 ## Abstract
 Kubernetes VolumeAttributesClass (VAC) lets a PVC declare mutable, driver-specific volume attributes such as IOPS and throughput, and change them later without moving data.
-Velero today carries `spec.volumeAttributesClassName` along with the PVC, but it does not back up the referenced VAC, does not order or remap it on restore, and drops it from the intermediate PVC in the data mover restore path.
-This proposal makes VAC a first-class citizen in Velero's backup, restore, and data mover workflows.
+Velero already carries `spec.volumeAttributesClassName` along with the PVC, but the data mover restore path drops it from the intermediate PVC, and there is no way to remap VAC names on restore.
+This proposal makes PVCs that use a VAC restore correctly on every volume restore path, adds VAC name mapping on restore, and warns when a restored PVC references a VAC that cannot be applied.
+VACs themselves are treated the same way as StorageClasses: they are part of the cluster infrastructure and must exist in the target cluster before the restore.
 
 Tracking issue: [#10852](https://github.com/velero-io/velero/issues/10852)
 
@@ -35,140 +36,67 @@ The relevant controller behavior, which this design relies on, is:
 Storage vendors are starting to ship VAC support in their CSI drivers, and users expect a restored workload to come back with the same performance profile it was backed up with.
 
 ## Goals
-- Back up and restore the VACs referenced by the PVCs in a backup, and restore them before the PVCs that use them.
-- Preserve the VAC across every volume restore path, including the data mover restore path, and allow it to be remapped on restore.
-- Allow users to set a VAC on the intermediate PVCs that the data mover creates.
+- Restore PVCs that reference a VAC correctly on every volume restore path, so the volume is provisioned with the right attributes and binds to the restored PVC without an extra modification.
+- Allow VAC names to be remapped on restore, the same way StorageClass names can be.
+- Record a restore warning when a restored PVC references a VAC that does not exist or that belongs to a different CSI driver than its volume.
 
 ## Non Goals
-- Backing up or restoring VACs that are not referenced by any PVC in the backup. Users can still include them explicitly as cluster-scoped resources.
+- Backing up or restoring VAC objects along with the PVCs that use them. Like StorageClasses, VACs are cluster infrastructure that is prepared in the target cluster before the restore. A VAC is still backed up and restored like any other cluster-scoped resource when the backup includes it.
+- Setting a VAC on the PVCs that the data mover uses during backup, the backupPVC and the cache PVC. This can follow as a separate proposal if there is demand.
 - Guaranteeing that a volume restored by a native (non-CSI) VolumeSnapshotter plugin actually has the attributes described by its VAC. Those plugins create volumes outside of CSI, and Velero cannot influence how they do it.
-- Adding VAC as a condition in volume policies. This can follow as a separate, small proposal if there is demand.
+- Adding VAC as a condition in volume policies.
 - Supporting the alpha `v1alpha1` API.
 
 ## High-Level Design
-On backup, the existing PVC BackupItemAction returns the VACs referenced by the PVC as additional items, the same way the CSI VolumeSnapshot action returns its VolumeSnapshotClass.
-VACs are not added as ItemBlock related items, so PVCs that share a VAC are not pulled into one ItemBlock.
+VACs get the same treatment as StorageClasses.
+Velero does not pull them into a backup or a restore on behalf of a PVC, and the target cluster must have the VACs that the restored PVCs reference.
+`volumeattributesclasses.storage.k8s.io` is added to the default restore priorities right after `storageclasses`, so when a backup does contain VACs, they are created before the PVs and PVCs that use them.
 
-On restore, the existing PVC RestoreItemAction returns the PVC's VAC as an additional item, so the VAC is created right before the PVC even when the restore is filtered to specific namespaces.
-`volumeattributesclasses.storage.k8s.io` is also added to the default high restore priorities, directly after `storageclasses`, which covers full-cluster restores.
-The restore converts VAC objects to a version the target cluster serves, and skips them with a warning when it serves none.
-A new built-in RestoreItemAction, `velero.io/change-volume-attributes-class`, remaps VAC names on PVCs and StatefulSet volume claim templates using a labeled ConfigMap, following the same pattern as `velero.io/change-storage-class`.
+On restore, a new built-in RestoreItemAction, `velero.io/change-volume-attributes-class`, remaps VAC names on PVCs and StatefulSet volume claim templates using a labeled ConfigMap, following the same pattern as `velero.io/change-storage-class`.
 
-For the data mover, the restore exposer copies the target PVC's VAC onto the restorePVC so the volume is created with the right attributes from the start.
-The node-agent ConfigMap gets an optional `volumeAttributesClass` field for the backupPVC and the cache PVC.
+For the data mover, the restore exposer puts the right VAC on the restorePVC, so the volume is provisioned with the right attributes and binds to the target PVC cleanly.
+
+At the end of the restore, the restore finalizer records a warning for each restored PVC whose VAC is missing or belongs to a different driver than its volume.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'fontFamily': 'arial, sans-serif', 'fontSize': '14px', 'primaryColor': '#EEF3F8', 'primaryBorderColor': '#7A8CA3', 'primaryTextColor': '#1F2933', 'lineColor': '#6B7785', 'clusterBkg': '#FAFBFC', 'clusterBorder': '#C5CDD6', 'edgeLabelBackground': '#FFFFFF'}}}%%
 flowchart LR
-    subgraph Backup
-        PVC[PVC with spec.volumeAttributesClassName] -->|PVCAction additional items| PV[PV]
-        PVC -->|PVCAction additional items| VAC[VolumeAttributesClass]
-    end
+    VAC[VACs prepared in the target cluster]
     subgraph Restore
-        C[change-volume-attributes-class RIA remaps the name] --> P[PVC RIA returns VAC as additional item]
-        P --> V[VAC restored, converted to a served version if needed]
-        V --> N[PVC created]
+        B[PVC from backup] --> C[change-volume-attributes-class RIA remaps the name]
+        C --> N[PVC created]
+        N -->|data mover| D[restorePVC carries the VAC]
+        D --> R[PV rebound to the target PVC]
+        N -->|CSI snapshot, FSB| F[restore finalizer checks the VAC]
+        R --> F
     end
-    Backup --> Restore
+    VAC -.-> N
 
     classDef existing fill:#EEF3F8,stroke:#7A8CA3,color:#1F2933
     classDef new fill:#E3F2EA,stroke:#3E8E63,color:#14301F
-    class PVC,PV,N existing
-    class VAC,C,P,V new
+    class VAC,B,N,R existing
+    class C,D,F new
 ```
 
 Green boxes are new in this proposal, and grey boxes are existing behavior.
 
 ## Detailed Design
 
-### 1. Backing up referenced VACs
-`PVCAction` in `pkg/backup/actions/backup_pv_action.go` is changed to also return VACs as additional items.
-The set of VAC names is the union of:
+### 1. VACs as infrastructure
+There is no change on the backup side.
+The PVC BackupItemAction keeps returning only the PV as a related item (`pkg/util/actionhelpers/pvc_helper.go:30`), which is also how StorageClasses are handled today.
+A VAC ends up in a backup only when the backup includes cluster-scoped resources and does not exclude it, for example a full-cluster backup.
 
-- `pvc.spec.volumeAttributesClassName`, which is the desired state.
-- `pvc.status.currentVolumeAttributesClassName`, which mirrors the PV and can differ while a modification is in progress or has been marked Infeasible.
-
-Empty names are skipped and duplicates are removed.
-The VACs are collected before the existing early return for unbound PVCs, because a Pending PVC that uses `WaitForFirstConsumer` still needs its VAC on restore.
-
-```go
-for _, name := range vacNamesForPVC(pvc) {
-    additionalItems = append(additionalItems, velero.ResourceIdentifier{
-        GroupResource: kuberesource.VolumeAttributesClasses,
-        Name:          name,
-    })
-}
-```
-
-A new constant is added to `pkg/kuberesource/kuberesource.go`:
-
-```go
-VolumeAttributesClasses = schema.GroupResource{Group: "storage.k8s.io", Resource: "volumeattributesclasses"}
-```
-
-The VACs are deliberately not added through `actionhelpers.RelatedItemsForPVC`, which is shared with the PVC ItemBlockAction.
-A VAC such as `gold` is typically shared by many PVCs across namespaces, and making it a related item would merge all of those PVCs and their pods into a single ItemBlock, which would serialize hooks and reduce backup parallelism.
-VolumeSnapshotClass is handled the same way today.
-
-The existing filtering rules for cluster-scoped additional items in `pkg/backup/item_backupper.go` apply unchanged, the same as for PVs and VolumeSnapshotClasses.
-For example, `--include-cluster-resources=false` or `--exclude-resources volumeattributesclasses.storage.k8s.io` skips the VAC, and cluster-scoped name filters are honored.
-
-The item backupper resolves additional items to the preferred served version, so clusters that only serve `v1beta1` (1.31 to 1.33 with the feature enabled) back up the `v1beta1` object.
-A VAC that was deleted after the PVC was created is logged as a warning and skipped, which is existing behavior.
-However, if the VAC API is not served at all, resolving the additional item returns an error and the PVC itself would fail to back up.
-This can happen on 1.31 to 1.33 when the feature gate is on but `storage.k8s.io/v1beta1` is not enabled.
-To avoid that, `PVCAction` gets a discovery helper at construction and only returns VAC additional items when `volumeattributesclasses.storage.k8s.io` is served, logging a warning otherwise.
-
-### 2. Restoring referenced VACs
-
-#### 2.1 PVC restore action returns the VAC
-Restore priorities alone are not enough.
-With `--include-namespaces` and the default `includeClusterResources`, top-level cluster-scoped items are skipped (`pkg/restore/restore.go:2728-2731`), so a namespace-filtered restore, which is the most common kind, would never create the VAC.
-PVs avoid this today because the PVC restore action returns them as additional items, and additional items are only blocked for cluster-scoped resources when `includeClusterResources` is explicitly `false` (`pkg/restore/restore.go:1436-1441`).
-
-`PVCAction` in `pkg/restore/actions/pvc_action.go` is changed to return the PVC's VAC as an additional item in the same way.
-Additional items are restored before the PVC itself is created (`pkg/restore/restore.go:1736-1777`), so provisioning never has to wait for the VAC.
-The VAC is returned for every PVC that has one, including PVCs that are not bound and PVCs backed by a PodVolumeBackup, which today return no additional items at all.
-The name is read from `input.Item`, not from `ItemFromBackup`, so a remap done earlier by `velero.io/change-volume-attributes-class` (section 3) is respected and the original VAC is not restored needlessly.
-An empty name, or a name that is not present in the backup tarball, is skipped.
-The second case already produces a warning in the existing additional-item code path.
-
-Resource modifiers run after RestoreItemActions and after additional items are restored (`pkg/restore/restore.go:1838-1843`).
-So if a resource modifier changes the PVC's VAC, the original VAC is the one restored as an additional item, and the new one is not.
-Velero will not try to move resource modifiers earlier for this.
-The documentation will say that the remap action is the supported way to change VAC names on restore, and that a VAC set by a resource modifier must already exist in the target cluster or be included in the restore explicitly.
-
-#### 2.2 PVs restored directly
-A PV can be restored without going through the PVC path, for example when its PVC is excluded, or when it is restored from a native snapshot or kept as is (`pkg/restore/restore.go:1535-1541`, `:3195-3207`).
-Its `spec.volumeAttributesClassName` can also differ from the PVC's desired VAC while a modification is in progress.
-In `restoreItem`, the PV branch restores the VAC named in the PV spec from the backup before creating the PV, using the same `restoreItem` call that is used for additional items and the same filtering rules.
-The PV field itself is never remapped, for the reason given in section 3.
-
-#### 2.3 Restore priority
 `volumeattributesclasses.storage.k8s.io` is inserted into `defaultRestorePriorities.HighPriorities` in `pkg/cmd/server/config/config.go`, directly after `storageclasses`.
-For full-cluster restores this creates every VAC in the backup before PVs, PVCs, and DataUploads.
-Users who run with a custom `--restore-resource-priorities` are still covered by section 2.1.
+This only matters when the backup contains VACs, and it keeps provisioning from waiting on a VAC that is restored later in the same restore.
+Users with a custom `--restore-resource-priorities` keep their list as is.
+In that case a VAC from the backup is created after the PVCs, and provisioning still converges because external-provisioner retries until the VAC exists.
 
-#### 2.4 API version handling
-Restore creates each object with the API version it was backed up with (`pkg/restore/restore.go:1326-1342`), and the `EnableAPIGroupVersions` logic falls back to the source version when there is no common one (`pkg/restore/prioritize_group_version.go:137-145`).
-For VACs this breaks a realistic migration: a backup taken on 1.31 to 1.33 contains `storage.k8s.io/v1beta1` objects, and a 1.34 or later cluster does not serve `v1beta1` unless it is explicitly enabled.
+The restore documentation (`restore-reference.md`) will state that the VACs referenced by the restored PVCs must exist in the target cluster, the same as their StorageClasses, or be remapped or cleared with the action in section 2.
+If a VAC is missing, a PVC restored through CSI snapshots or FSB stays Pending while external-provisioner retries, which is existing Kubernetes behavior.
+The data mover path is described in section 3.3, and every path gets the restore warning in section 3.4.
 
-`restoreItem` gets a small special case for `volumeattributesclasses.storage.k8s.io`, next to the existing PV and PVC special cases:
-
-- If the object's API version is served, nothing changes.
-- If another version is served, `apiVersion` is rewritten to the preferred served version. This is safe because `driverName` and `parameters` have the same shape in `v1beta1` and `v1`. The client is already re-resolved from the object's `apiVersion` after RestoreItemActions run (`pkg/restore/restore.go:1857-1875`).
-- If no version is served, the VAC is skipped with a restore warning instead of failing with a create error.
-
-This is done in core restore code rather than in a RestoreItemAction because it is a correctness fix, not an optional transformation.
-Users can disable built-in actions, and a restore should not start failing because one was turned off.
-It also sits next to the existing per-resource special cases in `restoreItem`, so it is a few lines of code rather than a new plugin.
-
-#### 2.5 Existing VACs
-VACs are immutable apart from metadata.
-If a VAC with the same name already exists in the target cluster, Velero's existing behavior applies: with the default `existingResourcePolicy` of `none` a warning is recorded when the specs differ, and with `update` the parameter patch is rejected by the API server and reported as a warning.
-Velero never deletes or replaces an existing VAC, since other PVCs in the cluster may depend on it.
-
-#### 2.6 Existing PVCs
+#### Existing PVCs
 If the PVC already exists in the target cluster, the default `existingResourcePolicy` of `none` leaves it alone, so its VAC does not change.
 With `update`, Velero patches the existing PVC to match the backup (`pkg/restore/restore.go:2049-2055`), and that patch includes `spec.volumeAttributesClassName`.
 A different VAC in the backup therefore starts a live modification of the existing volume.
@@ -176,7 +104,7 @@ This is consistent with what `update` means, but it changes the performance of a
 If the backup or a remap clears the VAC on a PVC that already has one, the API server may reject the change, and Velero reports it as a patch warning like any other rejected update.
 These cases get unit tests for `none`, `update` with a different VAC, and `update` that clears the VAC.
 
-### 3. Remapping VACs on restore
+### 2. Remapping VACs on restore
 A new built-in RestoreItemAction `ChangeVolumeAttributesClassAction` is added in `pkg/restore/actions/change_volume_attributes_class_action.go` and registered as `velero.io/change-volume-attributes-class`.
 It applies to `persistentvolumeclaims` and `statefulsets` and is configured through a ConfigMap in the Velero namespace:
 
@@ -214,10 +142,11 @@ The two actions are independent, and the documentation will call out that both m
 The action looks up the target VAC through the discovery helper and dynamic client, so it works on clusters that only serve `v1beta1`.
 Its `AppliesTo` only lists PVCs and StatefulSets, which are always served.
 
-Restore item actions run in the sorted order of their names (`pkg/plugin/framework/common/server_mux.go:61`), so `velero.io/change-volume-attributes-class` always runs before `velero.io/pvc`.
-That is what lets the PVC action in section 2.1 return the remapped VAC instead of the original one.
+The data mover exposer reads the target PVC from the cluster after the restore has created it (`pkg/exposer/generic_restore.go:176`), so the restorePVC in section 3 always sees the remapped name.
 
-### 4. Data mover restore: carry the VAC on the restorePVC
+### 3. Data mover restore
+
+#### 3.1 Current behavior
 `createRestorePVC` in `pkg/exposer/generic_restore.go` builds the restorePVC from the target PVC's access modes, StorageClass, volume mode, and resources, but not its VAC.
 In the common case where the target PVC does not exist yet, the flow today is:
 
@@ -241,130 +170,88 @@ This has real costs.
 Some backends, AWS EBS for example, limit how often a single volume can be modified, so a modification spent by the restore can cause the user's next change to be rejected.
 When the driver or external-resizer does not handle modification, the PVC is left with `spec` and `status` permanently out of sync and the volume keeps running with default attributes.
 
+#### 3.2 Putting the right VAC on the restorePVC
 The fix depends on whether the restorePVC gets a new volume or reuses an existing one.
 
-- **New volume** (`targetPV` is nil, the common case): the restorePVC gets `targetPVC.Spec.VolumeAttributesClassName`. The volume is provisioned with the right mutable parameters and binds to the target PVC with no follow-up modification.
+- **New volume** (`targetPV` is nil, the common case): the restorePVC gets `targetPVC.Spec.VolumeAttributesClassName`. external-provisioner creates the volume with the VAC's mutable parameters and sets the same VAC on the new PV. When the PV is rebound to the target PVC through its pre-set `claimRef`, the PVC's `status.currentVolumeAttributesClassName` is copied from the PV and already matches the PVC spec, so no modification follows.
 - **Existing volume** (`targetPV` is set, the in-place restore path): the restorePVC gets `targetPV.Spec.VolumeAttributesClassName`, the VAC the volume actually has. If it used the target PVC's VAC instead and the two differed, external-resizer would start modifying the volume through the short-lived restorePVC. The restorePVC can then be deleted, or its PV replaced in the volume mode change path, before the modification finishes, and the modification status would be lost. Using the PV's VAC means the restorePVC never triggers a modification. If the final PVC wants a different VAC, external-resizer modifies the volume once after the rebind, which is the correct and only modification.
 
 The volume mode change path already copies the VAC to the rebind PV through `RebindPV` in `pkg/util/kube/pvc_pv.go`.
 Unit and E2E tests cover both in-place rebind modes, with the same and with different VACs on the PVC and PV.
 
-To avoid turning a working restore into a failed one, the exposer checks the VAC before using it.
-The two failure cases behave differently, so they are handled differently:
+#### 3.3 Checks in the exposer
+Even though the VAC is a prerequisite, a misconfigured VAC should not turn a working data restore into a failed one.
+Before using the VAC, the exposer checks it:
 
-- If the VAC does not exist, a warning is logged and the restorePVC is created without it. This is a temporary condition. external-resizer applies the VAC to the final PVC once it shows up, which is today's behavior.
-- If the restorePVC's StorageClass can be resolved and its provisioner does not match the VAC's `driverName`, the condition is permanent. The restorePVC is still created without the VAC so the data can be restored, but the final PVC keeps a VAC that its driver can never apply. Failing the DataDownload outright was rejected because the user would lose the data restore over a performance setting.
+- If the VAC does not exist, a warning is logged and the restorePVC is created without it. Otherwise the restorePVC would stay Pending until the DataDownload times out. external-resizer applies the VAC to the final PVC once it is created, which is today's behavior.
+- If the restorePVC's StorageClass can be resolved and its provisioner does not match the VAC's `driverName`, provisioning would fail outright. The restorePVC is created without the VAC so the data can still be restored, but the final PVC keeps a VAC that its driver can never apply.
 
-To make the permanent case visible, the restore finalizer (`pkg/controller/restore_finalizer_controller.go`), which already merges warnings into the restore result, adds a check.
-For each PVC that the restore created or updated and that has a VAC, it compares the VAC's `driverName` with the CSI driver of the bound PV and records a restore warning naming the PVC when they differ, pointing to `velero.io/change-volume-attributes-class` as the fix.
+Failing the DataDownload in these cases was rejected because the user would lose the data restore over a performance setting.
+
+#### 3.4 Restore warning
+The restore finalizer (`pkg/controller/restore_finalizer_controller.go`) already merges warnings into the restore result, and it gets one more check.
+For each PVC that the restore created or updated and that references a VAC, it records a restore warning naming the PVC when:
+
+- the VAC does not exist in the cluster, or
+- the VAC's `driverName` differs from the CSI driver of the bound PV.
+
+The warning points to the VAC prerequisite and to `velero.io/change-volume-attributes-class` as the fix.
 The finalizer's existing PVC set only holds created PVCs (`internal/volume/utils.go:28-42`), so the check builds its own list that also includes PVCs with the `(updated)` result.
-This is done in the finalizer rather than in the exposer so it covers every restore path, including native snapshots and restores without data movement.
+This runs in the finalizer rather than in the exposer so it covers every restore path, including CSI snapshots, FSB, and native snapshots.
+The check is skipped when the cluster does not serve the VAC API.
 
-This change needs no new configuration and is the part most suitable for backporting to a patch release.
-
-### 5. Data mover backup and cache PVCs
-Two optional fields are added to the node-agent configuration types in `pkg/types/node_agent.go`:
-
-```go
-type BackupPVC struct {
-    // ...existing fields
-
-    // VolumeAttributesClass is the name of the VolumeAttributesClass to be used by the backupPVC.
-    // It must belong to the same CSI driver as the backupPVC's storage class.
-    VolumeAttributesClass string `json:"volumeAttributesClass,omitempty"`
-}
-
-type CachePVC struct {
-    // ...existing fields
-
-    // VolumeAttributesClass specifies the VolumeAttributesClass for the cache PVC.
-    VolumeAttributesClass string `json:"volumeAttributesClass,omitempty"`
-}
-```
-
-Example node-agent ConfigMap:
-
-```json
-{
-    "backupPVC": {
-        "gp3-csi": {
-            "storageClass": "gp3-csi",
-            "readOnly": true,
-            "volumeAttributesClass": "backup-high-throughput"
-        }
-    },
-    "cachePVC": {
-        "storageClass": "gp3-csi",
-        "volumeAttributesClass": "cache-fast",
-        "residentThresholdInMB": 1024
-    }
-}
-```
-
-The backupPVC is short lived and only read from, so it is a good fit for a temporary high-throughput class that shortens backups, or a cheaper class that reduces cost.
-By default the backupPVC does not inherit the source PVC's VAC.
-The source VAC describes what the workload needs, not what a read-only backup copy needs, and it would be wrong whenever `backupPVC.storageClass` points to a different driver.
-Keeping the default empty also means existing installations see no change.
-
-The value flows from `BackupPVCConfig` into `createBackupPVC` in `pkg/exposer/csi_snapshot.go`, and from `CacheConfigs` into `createCachePVC` in `pkg/exposer/cache_volume.go`.
-The same validation as in section 4 applies: a missing VAC or a driver mismatch logs a warning and the PVC is created without a VAC, because a performance setting should not fail a backup.
-
-There is no new `restorePVC` field.
-The restorePVC must carry the VAC described in section 4, and using a different one during the data write would trigger a modification on the final volume, which is exactly the problem section 4 removes.
+This section needs no new configuration and no API changes.
 
 ## Alternatives Considered
 
-### Add VACs as ItemBlock related items
-This would also back them up, but shared VACs would merge unrelated PVCs and pods into one ItemBlock.
-Returning them only as BackupItemAction additional items gets the same backup content without that side effect.
+### Back up and restore referenced VACs with their PVCs
+The first revision of this proposal had the PVC BackupItemAction and RestoreItemAction pull referenced VACs into backups and restores as additional items.
+It was dropped during review to keep VACs consistent with StorageClasses.
+It also needed special handling that this version avoids: creating cluster-scoped objects in namespace-filtered restores, converting `v1beta1` VACs for clusters that only serve `v1`, and dealing with VACs that already exist with different parameters.
+VAC parameters are backend specific, so a VAC copied from the source cluster is often wrong for the target cluster anyway.
 
 ### Rely on resource modifiers instead of a new remap action
 Resource modifiers can already patch `spec.volumeAttributesClassName` with a JSON patch and a conditional match.
 They are more general but much harder to write for a simple name mapping, and users already know the change-storage-class ConfigMap pattern.
-They also run after additional items are chosen, so they cannot decide which VAC gets restored (section 2.1).
-The documentation will mention resource modifiers for advanced cases, with that limitation.
+The documentation will mention resource modifiers for advanced cases.
 
-### Let the backupPVC inherit the source VAC by default
-This would make backup reads run at the workload's performance level without configuration.
-It was rejected because it silently changes behavior and cost for existing users, and because it breaks when the backupPVC uses a different StorageClass.
+### Let the data mover backupPVC and cache PVC use a VAC
+A node-agent ConfigMap field could set a VAC on the backupPVC, for example a temporary high-throughput class that shortens backups, and on the cache PVC.
+It was left out to keep this proposal focused on restoring PVCs correctly, and it can be proposed separately.
 
 ### Rewrite PVs in the remap action
-Rejected for the reason described in section 3: it would hide the difference between the requested attributes and what the backing volume actually has.
+Rejected for the reason described in section 2: it would hide the difference between the requested attributes and what the backing volume actually has.
 
 ## Security Considerations
 No new credentials or data paths are introduced.
-The Velero server already reads cluster-scoped resources during backup and creates them during restore, and the restore finalizer check in section 4 only reads VACs and PVs.
-The VAC and StorageClass lookups in sections 4 and 5 run in the node-agent, which uses the Velero ServiceAccount (`pkg/install/daemonset.go`).
+The restore finalizer check in section 3.4 only reads VACs and PVs, which the Velero server can already read.
+The VAC and StorageClass lookups in section 3.3 run in the node-agent, which uses the Velero ServiceAccount (`pkg/install/daemonset.go`).
 Installations that run node-agent with a reduced custom role need `get` on `volumeattributesclasses.storage.k8s.io`.
-Without it, the validation fails closed: the VAC is omitted and a warning is logged.
+Without it, the check fails closed: the VAC is omitted and a warning is logged.
 
 ## Compatibility
 - **Kubernetes 1.34 and later:** full support through `storage.k8s.io/v1`.
-- **Kubernetes 1.31 to 1.33:** works when the `VolumeAttributesClass` feature gate and the `storage.k8s.io/v1beta1` API are enabled. Backups go through the preferred served version. The data mover validation in sections 4 and 5 uses the discovery helper and dynamic client so it does not require `v1`.
-- **Migrating from 1.31 to 1.33 into 1.34 or later:** the backup holds `v1beta1` VACs. Restore rewrites them to the served `v1` version as described in section 2.4.
-- **Clusters without VAC enabled:** the API server drops `spec.volumeAttributesClassName` from PVCs on create. VAC objects in the backup are skipped with a restore warning (section 2.4) instead of failing with a create error.
-- **CSI drivers without `MODIFY_VOLUME`:** PVCs that reference a VAC cannot be provisioned. This is independent of Velero, but after section 4 the data mover restore path behaves like every other restore path here. Users should map the VAC to an empty value with the new restore action.
-- **Velero upgrade:** backups taken by older Velero versions do not contain VAC objects. They still restore correctly as long as the VAC already exists in the target cluster.
-- **Custom restore priorities:** the VAC is still created before its PVC through the PVC restore action (section 2.1), so custom lists do not need to change.
-- **Backport to 1.19.x:** `release-1.19` already builds against `k8s.io/api v0.36.1`, so no dependency changes are needed. Sections 1, 2, 3, and 4 add no API fields. Section 5 adds two optional node-agent ConfigMap fields, which maintainers can decide to hold for 1.20.
+- **Kubernetes 1.31 to 1.33:** works when the `VolumeAttributesClass` feature gate and the `storage.k8s.io/v1beta1` API are enabled. The remap action, the exposer checks, and the finalizer check read VACs through the discovery helper and dynamic client, so they do not require `v1`.
+- **Clusters without VAC enabled:** the API server drops `spec.volumeAttributesClassName` from PVCs on create, and the VAC checks are skipped. Restores behave as they do today.
+- **CSI drivers without `MODIFY_VOLUME`:** PVCs that reference a VAC cannot be provisioned. This is independent of Velero. Users should map the VAC to an empty value with the new restore action.
+- **Velero upgrade:** the backup format does not change, so existing backups restore the same way, with the improvements above.
+- **Backport to 1.19.x:** `release-1.19` already builds against `k8s.io/api v0.36.1`, so no dependency changes are needed. Nothing in this proposal adds API fields or new configuration besides the remap ConfigMap, so all of it can be backported.
 
 ## Implementation
 The work is split into independent PRs so it can be reviewed and backported in pieces:
 
-1. Data mover restorePVC carries the right VAC for new and existing volumes, with validation and fallback (section 4).
-2. `kuberesource.VolumeAttributesClasses` and backup PVCAction additional items (section 1).
-3. Restore PVCAction additional items, PV-path VAC restore, default restore priority, and VAC API version handling in `restoreItem` (section 2).
-4. `velero.io/change-volume-attributes-class` RestoreItemAction (section 3).
-5. Restore finalizer warning for VAC and driver mismatches (section 4).
-6. node-agent `backupPVC.volumeAttributesClass` and `cachePVC.volumeAttributesClass` (section 5).
-7. Documentation updates in `restore-reference.md`, `data-movement-backup-pvc-configuration.md`, and `data-movement-cache-volume.md`, plus E2E coverage.
+1. Data mover restorePVC carries the right VAC for new and existing volumes, with the exposer checks (sections 3.2 and 3.3).
+2. `velero.io/change-volume-attributes-class` RestoreItemAction (section 2).
+3. Restore finalizer warning for missing and mismatched VACs (section 3.4).
+4. Default restore priority for VACs (section 1).
+5. Documentation updates in `restore-reference.md` and the data mover docs, plus E2E coverage.
 
-Unit tests cover the new action, backup and restore additional items for bound, Pending, FSB, and mid-modification PVCs, namespace-filtered restores, `v1beta1` to `v1` conversion, the unserved skip, restorePVC and backupPVC construction, and the validation fallbacks.
-E2E tests run CSI snapshot, data mover, and FSB backup and restore of a workload whose PVC uses a VAC, using csi-driver-host-path with `--enable-controller-modify-volume`, which implements `ControllerModifyVolume` and accepts mutable parameters.
-Each restore checks that the VAC object exists, that `pvc.spec.volumeAttributesClassName` and `pvc.status.currentVolumeAttributesClassName` match, and that no `ModifyVolume` event is emitted on the restored PVC.
+Unit tests cover the remap action for PVCs, StatefulSets, cleared values, and missing targets, restorePVC construction for new and existing volumes, the exposer fallbacks, the finalizer warnings for created and updated PVCs, and the `existingResourcePolicy` cases in section 1.
+E2E tests pre-create the VAC in the target cluster and run CSI snapshot, data mover, and FSB backup and restore of a workload whose PVC uses it, using csi-driver-host-path with `--enable-controller-modify-volume`, which implements `ControllerModifyVolume` and accepts mutable parameters.
+Each restore checks that `pvc.spec.volumeAttributesClassName` and `pvc.status.currentVolumeAttributesClassName` match and that no `ModifyVolume` event is emitted on the restored PVC.
+One more E2E case restores with a VAC mapping and checks that the PVC uses the new VAC.
 
-Shubham Pampattiwar will drive the design and implementation, targeting v1.20 with a backport of the restore side to 1.19.x.
+Shubham Pampattiwar will drive the design and implementation, targeting v1.20 with a backport to 1.19.x.
 
 ## Open Issues
-- StatefulSets whose replicas are scaled to zero have no PVCs, so their VACs are not backed up. A StatefulSet BackupItemAction could return the VACs from `volumeClaimTemplates`, but this case seems rare enough to leave out unless reviewers think otherwise.
 - Should `BackupVolumeInfo` record the VAC name so that `velero backup describe --details` shows it? It is cheap to add, but it changes the volume info format.
