@@ -1,0 +1,1 @@
+Log configured node-agent load affinity values instead of pointer addresses.
