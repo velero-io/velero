@@ -187,7 +187,7 @@ Even though the VAC is a prerequisite, a misconfigured VAC should not turn a wor
 Before using the VAC, the exposer checks it:
 
 - If the VAC does not exist, a warning is logged and the restorePVC is created without it. Otherwise the restorePVC would stay Pending until the DataDownload times out. external-resizer applies the VAC to the final PVC once it is created, which is today's behavior.
-- If the restorePVC's StorageClass can be resolved and its provisioner does not match the VAC's `driverName`, provisioning would fail outright. The restorePVC is created without the VAC so the data can still be restored, but the final PVC keeps a VAC that its driver can never apply.
+- If the restorePVC's StorageClass can be resolved and its provisioner does not match the VAC's `driverName`, provisioning would fail outright. The restorePVC is created without the VAC so the data can still be restored. The final PVC keeps the VAC, because Velero does not rewrite the user's PVC spec, the same as it does not for a StorageClass that does not match. After the rebind, external-resizer looks up the VAC and sends its parameters to the volume's driver without checking `driverName`. Most drivers reject parameters they do not know and the modification stays failed, but a driver that shares parameter names may apply them. The restore warning in section 3.4 reports the mismatch, and remapping the VAC with `velero.io/change-volume-attributes-class` is the fix.
 
 Failing the DataDownload in these cases was rejected because the user would lose the data restore over a performance setting.
 
@@ -196,7 +196,7 @@ The restore finalizer (`pkg/controller/restore_finalizer_controller.go`) already
 For each PVC that the restore created or updated and that references a VAC, it records a restore warning naming the PVC when:
 
 - the VAC does not exist in the cluster, or
-- the VAC's `driverName` differs from the CSI driver of the bound PV.
+- the VAC's `driverName` differs from the PVC's CSI driver. For a bound PVC this is the driver of its PV. For a PVC that is still Pending, it is the provisioner of its StorageClass, because a VAC from the wrong driver makes provisioning fail and no PV is ever created. This also covers `WaitForFirstConsumer` PVCs, which the finalizer does not wait to be bound.
 
 The warning points to the VAC prerequisite and to `velero.io/change-volume-attributes-class` as the fix.
 The finalizer's existing PVC set only holds created PVCs (`internal/volume/utils.go:28-42`), so the check builds its own list that also includes PVCs with the `(updated)` result.
@@ -255,7 +255,7 @@ The source VAC describes what the workload needs, not what a read-only copy need
 Leaving the field empty keeps today's behavior, so existing installations see no change.
 
 The backupPVC value is read from `BackupPVCConfig` in `pkg/exposer/csi_snapshot.go`, next to the existing `storageClass` lookup, and passed to `createBackupPVC`.
-The cache PVC value is added to `CacheConfigs` in `pkg/exposer/cache_volume.go` and passed to `createCachePVC`, which is called from `pkg/exposer/generic_restore.go` and `pkg/exposer/pod_volume.go`.
+The cache PVC value is added to `CacheConfigs` in `pkg/exposer/cache_volume.go`, filled in from the node-agent config by `pkg/controller/data_download_controller.go` and `pkg/controller/pod_volume_restore_controller.go`, and passed to `createCachePVC`, which is called from `pkg/exposer/generic_restore.go` and `pkg/exposer/pod_volume.go`.
 
 The exposer runs the same checks as in section 3.3 before using the configured VAC.
 If the VAC does not exist, or its `driverName` does not match the provisioner of the PVC's StorageClass, a warning is logged and the PVC is created without a VAC.
@@ -294,7 +294,7 @@ Without it, the check fails closed: the VAC is omitted and a warning is logged.
 
 ## Compatibility
 - **Kubernetes 1.34 and later:** full support through `storage.k8s.io/v1`.
-- **Kubernetes 1.31 to 1.33:** works when the `VolumeAttributesClass` feature gate and the `storage.k8s.io/v1beta1` API are enabled. The remap action, the exposer checks, and the finalizer check read VACs through the discovery helper and dynamic client, so they do not require `v1`.
+- **Kubernetes 1.31 to 1.33:** works when the `VolumeAttributesClass` feature gate and the `storage.k8s.io/v1beta1` API are enabled in Kubernetes, and the CSI driver's external-provisioner and external-resizer run with `--feature-gates=VolumeAttributesClass=true`. The sidecar gate is off by default while the feature is beta ([external-resizer v1.12.0](https://github.com/kubernetes-csi/external-resizer/blob/v1.12.0/pkg/features/features.go#L51)), and without it the volume is provisioned and modified without the VAC's parameters. The remap action, the exposer checks, and the finalizer check read VACs through the discovery helper and dynamic client, so they do not require `v1`.
 - **Clusters without VAC enabled:** the API server drops `spec.volumeAttributesClassName` from PVCs on create, and the VAC checks are skipped. Restores behave as they do today.
 - **CSI drivers without `MODIFY_VOLUME`:** PVCs that reference a VAC cannot be provisioned. This is independent of Velero. Users should map the VAC to an empty value with the new restore action.
 - **Velero upgrade:** the backup format does not change, so existing backups restore the same way, with the improvements above.
@@ -310,7 +310,7 @@ The work is split into independent PRs so it can be reviewed and backported in p
 5. node-agent `backupPVC.volumeAttributesClass` and `cachePVC.volumeAttributesClass` (section 4).
 6. Documentation updates in `restore-reference.md` and the data mover docs, plus E2E coverage.
 
-Unit tests cover the remap action for PVCs, StatefulSets, cleared values, and missing targets, restorePVC construction for new and existing volumes, backupPVC and cache PVC construction with and without a configured VAC, the exposer fallbacks, the finalizer warnings for created and updated PVCs, and the `existingResourcePolicy` cases in section 1.
+Unit tests cover the remap action for PVCs, StatefulSets, cleared values, and missing targets, restorePVC construction for new and existing volumes, backupPVC and cache PVC construction with and without a configured VAC, the exposer fallbacks, the finalizer warnings for created, updated, and Pending PVCs, and the `existingResourcePolicy` cases in section 1.
 E2E tests pre-create the VAC in the target cluster and run CSI snapshot, data mover, and FSB backup and restore of a workload whose PVC uses it, using csi-driver-host-path with `--enable-controller-modify-volume`, which implements `ControllerModifyVolume` and accepts mutable parameters.
 Each restore checks that `pvc.spec.volumeAttributesClassName` and `pvc.status.currentVolumeAttributesClassName` match and that no `ModifyVolume` event is emitted on the restored PVC.
 One more E2E case restores with a VAC mapping and checks that the PVC uses the new VAC.
