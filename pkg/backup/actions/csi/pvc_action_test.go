@@ -1645,7 +1645,7 @@ func TestUpdateVGSCreatedVSSanitizesLongBackupName(t *testing.T) {
 		},
 	}
 
-	vgs := &volumegroupsnapshotv1.VolumeGroupSnapshot{
+	vgs := &volumegroupsnapshotv1beta2.VolumeGroupSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-vgs",
 			Namespace: "ns",
