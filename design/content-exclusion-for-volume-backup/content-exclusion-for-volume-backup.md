@@ -1,6 +1,8 @@
 # Content Exclusion for Velero Volume Backups
 
-This proposal addresses [Velero Issue #4129](https://github.com/velero-io/velero/issues/4129) by adding an ordered list of exclusion patterns to Volume Policies. Administrators and backup authors can omit selected content while backing up a volume. The data mover interprets the patterns and filters the source before writing backup data to the repository. Existing uploader filters also apply; the current Kopia uploader permits in-volume `.kopiaignore` rules to override policy patterns.
+This proposal addresses [Velero Issue #4129](https://github.com/velero-io/velero/issues/4129) by adding an ordered list of exclusion patterns to Volume Policies. Administrators and backup authors can omit selected content while backing up a volume. The data mover interprets the patterns and filters the source before writing backup data to the repository.
+
+Velero is aware only of exclusions configured through its built-in Volume Policy interface. Uploader-specific item exclusion mechanisms, such as Kopia’s `.kopiaignore` files, remain permitted. Velero does not interpret or validate these mechanisms, define how they interact with Volume Policy patterns, or guarantee the correctness of the combined exclusion result when both are used.
 
 ## Background
 
@@ -23,6 +25,7 @@ The proposed approach extends the existing Volume Policy model with `exclude` an
 ## Non-Goals
 
 - Adding a new in-volume ignore-file interface or enforcing policy patterns against existing uploader filters. Kopia’s existing `.kopiaignore` behavior is preserved; this proposal adds no `.veleroignore` interface.
+- Defining or guaranteeing the combined behavior of Volume Policy exclusions and uploader-specific item exclusion mechanisms.
 - Filtering individual paths during block-device copying or storage-provider snapshot creation.
 - Changing the unified repository interface or adding source-specific policy fields such as `exclude.files` and `exclude.tables`.
 - Providing a security redaction mechanism for sensitive data.

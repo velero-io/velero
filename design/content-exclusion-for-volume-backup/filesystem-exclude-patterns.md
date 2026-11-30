@@ -6,7 +6,7 @@ The pattern language is independent of the filesystem uploader. Behavior specifi
 
 Future data movers can define a different language for their source tree (for example a database/table tree). Support for such movers is outside this proposal. See [Pattern Contract](content-exclusion-for-volume-backup.md#pattern-contract).
 
-This feature adds no new in-volume ignore-file interface. The current Kopia uploader still reads `.kopiaignore`, whose rules can override Volume Policy patterns. `.gitignore` and `.veleroignore` are not added as interfaces. See [Existing Kopia filters and precedence](#existing-kopia-filters-and-precedence).
+This feature adds no new in-volume ignore-file interface. Uploader-specific mechanisms such as Kopia’s `.kopiaignore` files remain permitted, but Velero does not interpret or validate them, define their interaction with Volume Policy patterns, or guarantee the correctness of the combined exclusion result. `.gitignore` and `.veleroignore` are not added as interfaces. See [Existing Kopia filters and precedence](#existing-kopia-filters-and-precedence) for current Kopia behavior.
 
 ---
 
@@ -88,7 +88,7 @@ The current uploader assembles Volume Policy patterns and mandatory platform exc
 
 Policy inheritance and first-match selection determine which patterns contribute to steps 1 and 2. Mandatory exclusions are appended by the uploader after the effective Volume Policy list and cannot be overridden by that list, including through `!**` or targeted negation. This precedence guarantee covers Volume Policy patterns; user-managed in-volume ignore files are outside this policy contract.
 
-The current Kopia uploader also reads applicable `.kopiaignore` rules, including rules in nested directories that the walker reaches. A `.kopiaignore` file can add exclusions or re-include paths excluded by policy patterns. Nested rules are scoped to their directory and descendants; deeper rules can override inherited rules there. An excluded parent directory is still pruned, so a nested ignore file cannot re-include content beneath a directory the walker never enters.
+The following describes current Kopia behavior for reference; it is not a Velero-defined precedence contract or a guarantee of correctness when uploader-specific exclusions coexist with Volume Policies. The current Kopia uploader reads applicable `.kopiaignore` rules, including rules in nested directories that the walker reaches. A `.kopiaignore` file can add exclusions or re-include paths excluded by policy patterns. Nested rules are scoped to their directory and descendants; deeper rules can override inherited rules there. An excluded parent directory is still pruned, so a nested ignore file cannot re-include content beneath a directory the walker never enters.
 
 Kopia also recognizes valid `CACHEDIR.TAG` markers and treats tagged directories as empty. This check is separate from ordered patterns; negation, including `!**`, does not override it.
 
