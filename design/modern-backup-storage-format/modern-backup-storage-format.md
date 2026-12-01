@@ -101,28 +101,30 @@ Format 1.x (Legacy)                                  Format 2.0 (Modernized & En
 <bucket>/[<prefix>/]                                 <bucket>/[<prefix>/]
 ├── backups/                                         └── v2/
 │   └── <backup-name>/                                   ├── velero-storage.json [ENCRYPTED]
-│       ├── velero-backup.json (Plaintext)               ├── backups/
-│       ├── <name>.tar.gz (Plaintext)                    │   └── <backup-name>/
-│       ├── <name>-logs.gz (Plaintext)                   │       ├── velero-backup.json [ENCRYPTED]
-│       ├── <name>-results.gz (Plaintext)                │       ├── <name>.tar.zst [ENCRYPTED]
-│       ├── <name>-volumeinfo.json.gz                    │       ├── <name>-results.json.zst [ENCRYPTED]
-│       ├── <name>-volumesnapshots.json.gz               │       ├── <name>-volumeinfo.json.zst [ENCRYPTED]
-│       ├── <name>-podvolumebackups.json.gz              │       ├── <name>-volumesnapshots.json.zst [ENCRYPTED]
-│       ├── <name>-itemoperations.json.gz                │       ├── <name>-podvolumebackups.json.zst [ENCRYPTED]
-│       └── <name>-resource-list.json.gz                 │       ├── <name>-itemoperations.json.zst [ENCRYPTED]
+│       ├── velero-backup.json                           ├── backups/
+│       ├── <name>.tar.gz                                │   └── <backup-name>/
+│       ├── <name>-logs.gz                               │       ├── velero-backup.data [ENCRYPTED]
+│       ├── <name>-results.gz                            │       ├── <name>-resources.data [ENCRYPTED]
+│       ├── <name>-volumeinfo.json.gz                    │       ├── <name>-results.data [ENCRYPTED]
+│       ├── <name>-volumesnapshots.json.gz               │       ├── <name>-volumeinfo.data [ENCRYPTED]
+│       ├── <name>-podvolumebackups.json.gz              │       ├── <name>-volumesnapshots.data [ENCRYPTED]
+│       ├── <name>-itemoperations.json.gz                │       ├── <name>-podvolumebackups.data [ENCRYPTED]
+│       └── <name>-resource-list.json.gz                 │       ├── <name>-itemoperations.data [ENCRYPTED]
 │                                                        │       ├── <name>-public.json [PLAINTEXT]
-├── restores/                                            │       ├── <name>-logs.zst [CONFIGURABLY ENCRYPTED]
-│   └── <restore-name>/                                  │       └── <name>-resource-list.json.zst [CONFIGURABLY ENCRYPTED]
+├── restores/                                            │       ├── <name>-logs.data [CONFIGURABLY ENCRYPTED]
+│   └── <restore-name>/                                  │       └── <name>-resource-list.data [CONFIGURABLY ENCRYPTED]
 │       ├── restore-<name>-logs.gz                       ├── restores/
 │       ├── restore-<name>-results.gz                    │   └── <restore-name>/
-│       ├── <name>-volumeinfo.json.gz                    │       ├── restore-<name>-results.json.zst [ENCRYPTED]
-│       ├── restore-<name>-itemoperations.json.gz        │       ├── restore-<name>-volumeinfo.json.zst [ENCRYPTED]
-│       └── restore-<name>-resource-list.json.gz         │       ├── restore-<name>-itemoperations.json.zst [ENCRYPTED]
+│       ├── <name>-volumeinfo.json.gz                    │       ├── restore-<name>-results.data [ENCRYPTED]
+│       ├── restore-<name>-itemoperations.json.gz        │       ├── restore-<name>-volumeinfo.data [ENCRYPTED]
+│       └── restore-<name>-resource-list.json.gz         │       ├── restore-<name>-itemoperations.data [ENCRYPTED]
 └── kopia/ (Encrypted repo data)                         │       ├── restore-<name>-public.json [PLAINTEXT]
-                                                         │       ├── restore-<name>-logs.zst [CONFIGURABLY ENCRYPTED]
-                                                         │       └── restore-<name>-resource-list.json.zst [CONFIGURABLY ENCRYPTED]
+                                                         │       ├── restore-<name>-logs.data [CONFIGURABLY ENCRYPTED]
+                                                         │       └── restore-<name>-resource-list.data [CONFIGURABLY ENCRYPTED]
                                                          └── kopia/ (Encrypted repo data)
 ```
+
+Format 2.0 payload files use the neutral `.data` extension, regardless of their compression algorithm or whether they are encrypted. For example, the resource archive is `<name>-resources.data`, backup metadata is `velero-backup.data`, and logs are `<name>-logs.data`. The logical content format (such as TAR, JSON, or log text) is defined by the artifact's role in the storage format, not by its extension.  
 
 Except encryption and compression, logical contents in files are mostly not changed. Some duplication and merge are made to make sure this rule -- a file is either used by Velero Core workflow or for Auxiliary purposes.  
 Core files are used by Velero internal workflows, e.g., backup and restore. They should be strictly encrypted, tampering the files may change Velero workflows so damage the backup or restore.  
@@ -136,26 +138,26 @@ There are special Auxiliary files `<name>-public.json` which are called Public D
 
 Below lists the Core files:
 - `velero-storage.json`
-- `<backup-name>/velero-backup`
-- `<backup-name>/<name>.tar.zst`
-- `<backup-name>/<name>-results.json.zst`
-- `<backup-name>/<name>-volumeinfo.json.zst`
-- `<backup-name>/<name>-volumesnapshots.json.zst`
-- `<backup-name>/<name>-podvolumebackups.json.zst`
-- `<backup-name>/<name>-itemoperations.json.zst`
-- `<restore-name>/<name>-results.json.zst`
-- `<restore-name>/<name>-volumeinfo.json.zst`
-- `<restore-name>/<name>-itemoperations.json.zst`
+- `<backup-name>/velero-backup.data`
+- `<backup-name>/<name>-resources.data`
+- `<backup-name>/<name>-results.data`
+- `<backup-name>/<name>-volumeinfo.data`
+- `<backup-name>/<name>-volumesnapshots.data`
+- `<backup-name>/<name>-podvolumebackups.data`
+- `<backup-name>/<name>-itemoperations.data`
+- `<restore-name>/<name>-results.data`
+- `<restore-name>/<name>-volumeinfo.data`
+- `<restore-name>/<name>-itemoperations.data`
 
 Below lists the Auxiliary files:
 - `<backup-name>/<name>-public.json`
-- `<backup-name>/<name>-logs.zst`
-- `<backup-name>/<name>-resource-list.json.zst`
+- `<backup-name>/<name>-logs.data`
+- `<backup-name>/<name>-resource-list.data`
 - `<restore-name>/<name>-public.json`
-- `<restore-name>/<name>-logs.zst`
-- `<restore-name>/<name>-resource-list.json.zst`
+- `<restore-name>/<name>-logs.data`
+- `<restore-name>/<name>-resource-list.data`
 
-`<name>-results.json.zst` files (backup and restore) are for a single purpose -- composing Public Data Interface. However, they are not Auxiliary files, client or 3rd tools should not read this file directly.  
+`<name>-results.data` files (backup and restore) are for a single purpose -- composing Public Data Interface. However, they are not Auxiliary files, client or 3rd tools should not read this file directly.
 
 A `v2` folder/prefix is added specifically for Format 2.0. When a BSL of Format 1.x connects to the backup storage, it sees nothing from the Format 2.0 data; but since Velero doesn't allow to initialize a BSL under a non-empty storage location, the BSL validation will fail and BSL stays in `unavailable` state.  
 For 1.20 and higher, this case is specifically validated, so the BSL will be with a clear message.  
@@ -344,7 +346,7 @@ Below lists the threat models, which layer fixes them and how:
 | **Compromised Storage Credentials** | **CSE** | ❌ Storage system automatically decrypts SSE for any identity with read permissions. | 🏆 Workload manifests and secrets are encrypted before uploading; storage holds only ciphertext. |
 | **Tampered Backup Data** | **CSE** | ❌ SSE only encrypts writes at rest; it blindly encrypts and accepts any malicious payload written by an authorized storage writer. | 🏆 Enforces AES-256-GCM authenticated streaming encryption with GMAC tags and AAD context binding. Any modified bit or injected backdoor fails authentication and aborts the restore. |
 | **Accidental Open or Misconfigured Storage Exposure** | **CSE** | ❌ Storage system automatically decrypts and serves plaintext manifests to any caller allowed by storage policy. | 🏆 Unauthorized downloaders only receive opaque AES-256-GCM ciphertext streams; unauthorized downloaders cannot inspect cluster secrets or configurations without the cluster encryption key. |
-| **Cross-Backup Swapping / File Substitution Attack** | **CSE** | ❌ SSE is file-agnostic; it decrypts any file verifying workload context. | 🏆 AAD strictly binds `bslID`, `backupName`, and `fileName` into the GMAC polynomial computation. Moving `<name>.tar.zst` from `backup-A` to `backup-B` alters the AAD context string, causing GMAC verification to fail immediately upon restore. |
+| **Cross-Backup Swapping / File Substitution Attack** | **CSE** | ❌ SSE is file-agnostic; it decrypts any file verifying workload context. | 🏆 AAD strictly binds `bslID`, `backupName`, and `fileName` into the GMAC polynomial computation. Moving `<name>-resources.data` from `backup-A` to `backup-B` alters the AAD context string, causing GMAC verification to fail immediately upon restore. |
 | **Storage Infrastructure Operator Threat & Untrusted Shared Storage** | **CSE** | ❌ Storage platform manages or holds access to the underlying SSE storage encryption keys. | 🏆 Key derivation and unwrapping occur strictly in customer Kubernetes cluster RAM. Infrastructure operators and storage platform admins cannot decrypt workload archives because root keys never leave the customer cluster/vault. |
 | **Snapshot Deletion Oracle Manipulation** | **CSE** | ❌ SSE allows storage writers to alter metadata files as long as they have storage write permissions. | 🏆 Internal volume snapshot metadata is unconditionally encrypted with AES-256-GCM. The garbage-collection controller cannot be tricked into deleting wrong volume snapshots because tampered snapshot metadata files fail GMAC authentication. |
 | **Emergency Out-of-Band Storage Revocation** | **SSE** | 🏆 Disabling or revoking the KMS key  at the storage layer instantly denies all storage read/write access cluster-wide. | ℹ️ Revocation must be performed within Kubernetes by updating or deleting the in-cluster Secret. |
@@ -1044,8 +1046,8 @@ A new field `AuxiliaryDataEncryptionConfig` is added to BSL spec to allow users 
 Users could select whether to encrypt the items of Auxiliary Data individually, e.g., backup/restore logs, resource list, etc.  
 
 Below are the mechanisms to prevent users from modifying the configuration after BSL is initialized, either in cluster or in backup storage:
-- Modifying auxiliary Data encryption configuration in RSD in backup storage will cause headerchecksum failure and also BSL becoming to `unavailable`
-- In BSL controller, modifying auxiliary Data encryption configuration in BSL spec will cause BSL becoming to `unavailable` since BSL RSD clone drifts from main RSD
+- Modifying auxiliary Data encryption configuration in RSD in backup storage will cause headerchecksum failure and also BSL to become `unavailable`
+- In BSL controller, modifying auxiliary Data encryption configuration in BSL spec will cause BSL to become `unavailable` since BSL RSD clone drifts from main RSD
 - A `+kubebuilder:validation:XValidation:rule="self == oldSelf"` marker is added to the BSL CRD, so that the API server will refuse mutating the auxiliary Data encryption fields 
 
 #### Auxiliary Data Download API
