@@ -429,7 +429,7 @@ Was your backup or restore incremental, and if not, why?
 Check the `Data Movement` section of each volume in the `--details` output of `velero backup describe` or `velero restore describe`:
 - `Backup Type: Incremental` (`Restore Type: Incremental` for a restore) means the volume was backed up or restored incrementally. `Incremental data Size (bytes)` is the amount of data that was new or changed.
 - `Backup Type: Incremental (fallen back to Full)` (`Restore Type: Incremental (fallen back to Full)` for a restore) means an incremental backup or restore was requested but a full one was run.
-- `Activities` lists the messages reported by the data mover, including the reason for the fallback:
+- `Activities` lists the important events that the data mover recorded during the data transfer, in the order they happened. It is not limited to the fallback: any message the data mover reports for the volume is listed. When an incremental backup or restore falls back to a full one, the reason is one of these messages:
   ```
       Data Movement:
           Operation ID: velero-backup-xxxx.pvc-yyyy
@@ -441,7 +441,7 @@ Check the `Data Movement` section of each volume in the `--details` output of `v
               CBT service is absent, fallback to real full
   ```
 
-The same messages are in `status.activities` of the `DataUpload` or `DataDownload` CR, as long as the CR exists in the cluster:
+`Activities` is taken from `status.activities` of the `DataUpload` or `DataDownload` CR, where the data mover appends each event as the data transfer runs. You can read it from the CR as well, as long as the CR exists in the cluster:
   ```bash
   kubectl -n velero get datauploads -l velero.io/backup-name=BACKUP_NAME -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{range .status.activities}{"  - "}{.}{"\n"}{end}{end}'
   ```
