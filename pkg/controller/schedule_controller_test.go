@@ -17,10 +17,13 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
 	cron "github.com/netresearch/go-cron"
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,6 +43,7 @@ import (
 // Test reconcile function of schedule controller. Pause is not covered as event filter will not allow it through
 func TestReconcileOfSchedule(t *testing.T) {
 	require.NoError(t, velerov1.AddToScheme(scheme.Scheme))
+	const emptyScheduleError = `invalid spec.schedule "": schedule is empty. Expected a non-empty 5-field cron expression (minute hour day-of-month month day-of-week), e.g. "0 2 * * *" or "0 2 * * MON-FRI", or a supported shortcut, e.g. "@daily" or "@every 5m"`
 
 	newScheduleBuilder := func(phase velerov1.SchedulePhase) *builder.ScheduleBuilder {
 		return builder.ForSchedule("ns", "name").Phase(phase)
@@ -70,19 +74,34 @@ func TestReconcileOfSchedule(t *testing.T) {
 			name:                     "schedule with phase New gets validated and failed if invalid",
 			schedule:                 newScheduleBuilder(velerov1.SchedulePhaseNew).Result(),
 			expectedPhase:            string(velerov1.SchedulePhaseFailedValidation),
-			expectedValidationErrors: []string{"Schedule must be a non-empty valid Cron expression"},
+			expectedValidationErrors: []string{emptyScheduleError},
 		},
 		{
 			name:                     "schedule with phase <blank> gets validated and failed if invalid",
 			schedule:                 newScheduleBuilder(velerov1.SchedulePhase("")).Result(),
 			expectedPhase:            string(velerov1.SchedulePhaseFailedValidation),
-			expectedValidationErrors: []string{"Schedule must be a non-empty valid Cron expression"},
+			expectedValidationErrors: []string{emptyScheduleError},
 		},
 		{
 			name:                     "schedule with phase Enabled gets re-validated and failed if invalid",
 			schedule:                 newScheduleBuilder(velerov1.SchedulePhaseEnabled).Result(),
 			expectedPhase:            string(velerov1.SchedulePhaseFailedValidation),
-			expectedValidationErrors: []string{"Schedule must be a non-empty valid Cron expression"},
+			expectedValidationErrors: []string{emptyScheduleError},
+		},
+		{
+			name:                     "malformed non-empty schedule persists readable validation error and triggers no backup",
+			schedule:                 newScheduleBuilder(velerov1.SchedulePhaseNew).CronSchedule("a 0 * * *").Result(),
+			expectedPhase:            string(velerov1.SchedulePhaseFailedValidation),
+			expectedValidationErrors: []string{`invalid spec.schedule "a 0 * * *": could not parse "a" as a valid cron field value. Expected a non-empty 5-field cron expression (minute hour day-of-month month day-of-week), e.g. "0 2 * * *" or "0 2 * * MON-FRI", or a supported shortcut, e.g. "@daily" or "@every 5m"`},
+		},
+		{
+			name: "invalid schedule update persists the new validation error",
+			schedule: newScheduleBuilder(velerov1.SchedulePhaseFailedValidation).
+				CronSchedule("b 0 * * *").
+				ValidationError(`invalid spec.schedule "a 0 * * *": could not parse "a" as a valid cron field value. Expected a non-empty 5-field cron expression (minute hour day-of-month month day-of-week), e.g. "0 2 * * *" or "0 2 * * MON-FRI", or a supported shortcut, e.g. "@daily" or "@every 5m"`).
+				SkipImmediately(ptr.To(false)).Result(),
+			expectedPhase:            string(velerov1.SchedulePhaseFailedValidation),
+			expectedValidationErrors: []string{`invalid spec.schedule "b 0 * * *": could not parse "b" as a valid cron field value. Expected a non-empty 5-field cron expression (minute hour day-of-month month day-of-week), e.g. "0 2 * * *" or "0 2 * * MON-FRI", or a supported shortcut, e.g. "@daily" or "@every 5m"`},
 		},
 		{
 			name:                 "schedule with phase New gets validated and triggers a backup",
@@ -381,6 +400,94 @@ func TestGetNextRunTime(t *testing.T) {
 	}
 }
 
+func TestParseCronScheduleValidation(t *testing.T) {
+	tests := []struct {
+		name   string
+		spec   string
+		reason string
+	}{
+		{name: "empty", reason: "schedule is empty"},
+		{name: "whitespace", spec: "   ", reason: "expected exactly 5 fields"},
+		{name: "quotes", spec: "* * * * *''", reason: `could not parse "*''" as a valid cron field value`},
+		{name: "invalid character", spec: "$ * * * *", reason: `could not parse "$" as a valid cron field value`},
+		{name: "invalid letter", spec: "a * * * *", reason: `could not parse "a" as a valid cron field value`},
+		{name: "unknown word", spec: "0 2 * * FUNDAY", reason: `could not parse "FUNDAY" as a valid cron field value`},
+		{name: "invalid step", spec: "*/a * * * *", reason: `could not parse "a" as a valid cron field value`},
+		{name: "missing field", spec: "0 2 * *", reason: "expected exactly 5 fields"},
+		{name: "extra field", spec: "0 0 2 * * *", reason: "expected exactly 5 fields"},
+		{name: "out of range", spec: "60 * * * *", reason: "above maximum"},
+		{name: "integer overflow", spec: "999999999999999999999999 0 * * *", reason: `numeric value "999999999999999999999999" is too large for a cron field`},
+		{name: "unknown shortcut", spec: "@sometimes", reason: "unrecognized descriptor"},
+		{name: "invalid interval", spec: "@every banana", reason: "invalid duration"},
+		{name: "numeric", spec: "0 2 * * *"},
+		{name: "weekdays", spec: "0 2 * * MON-FRI"},
+		{name: "month", spec: "0 2 1 JAN *"},
+		{name: "lowercase names", spec: "0 2 * jan mon"},
+		{name: "daily", spec: "@daily"},
+		{name: "interval", spec: "@every 5m"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := builder.ForSchedule("velero", "schedule-1").CronSchedule(test.spec).Result()
+			parsed, errs := parseCronSchedule(s, velerotest.NewLogger())
+			if test.reason == "" {
+				require.Empty(t, errs)
+				require.NotNil(t, parsed)
+				return
+			}
+			require.Nil(t, parsed)
+			require.Len(t, errs, 1)
+			assert.Contains(t, errs[0], fmt.Sprintf("invalid spec.schedule %q:", test.spec))
+			assert.Contains(t, errs[0], test.reason)
+			assert.NotContains(t, errs[0], "strconv.")
+			assert.NotContains(t, errs[0], "failed to parse int")
+			assert.Contains(t, errs[0], "minute hour day-of-month month day-of-week")
+			assert.Contains(t, errs[0], `"0 2 * * *"`)
+			assert.Contains(t, errs[0], `"@daily"`)
+			assert.Contains(t, errs[0], `"@every 5m"`)
+		})
+	}
+}
+
+func TestParseCronScheduleLogsOriginalError(t *testing.T) {
+	tests := []struct {
+		name     string
+		spec     string
+		logError string
+	}{
+		{
+			name:     "invalid syntax",
+			spec:     "a 0 * * *",
+			logError: `failed to parse int from "a": strconv.Atoi: parsing "a": invalid syntax`,
+		},
+		{
+			name:     "integer overflow",
+			spec:     "999999999999999999999999 0 * * *",
+			logError: `failed to parse int from "999999999999999999999999": strconv.Atoi: parsing "999999999999999999999999": value out of range`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			logger, hook := logrustest.NewNullLogger()
+			logger.SetLevel(logrus.DebugLevel)
+			s := builder.ForSchedule("velero", "schedule-1").CronSchedule(test.spec).Result()
+			parsed, errs := parseCronSchedule(s, logger)
+			require.Nil(t, parsed)
+			require.Len(t, errs, 1)
+			assert.NotContains(t, errs[0], "strconv.")
+
+			entries := hook.AllEntries()
+			require.Len(t, entries, 1)
+			assert.Equal(t, logrus.DebugLevel, entries[0].Level)
+			assert.Equal(t, "Error parsing schedule", entries[0].Message)
+			assert.Equal(t, test.spec, entries[0].Data["schedule"])
+			loggedError, ok := entries[0].Data[logrus.ErrorKey].(error)
+			require.True(t, ok)
+			assert.EqualError(t, loggedError, test.logError)
+		})
+	}
+}
+
 func TestParseCronSchedule(t *testing.T) {
 	// From https://github.com/velero-io/velero/issues/30, where we originally were using cron.Parse(),
 	// which treats the first field as seconds, and not minutes. We want to use cron.ParseStandard()
@@ -500,53 +607,34 @@ func TestGetBackup(t *testing.T) {
 
 func TestCheckIfBackupInNewOrProgress(t *testing.T) {
 	require.NoError(t, velerov1.AddToScheme(scheme.Scheme))
-
-	client := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
-	logger := velerotest.NewLogger()
-
-	// Create testing schedule
-	testSchedule := builder.ForSchedule("ns", "name").Phase(velerov1.SchedulePhaseEnabled).Result()
-	err := client.Create(ctx, testSchedule)
-	require.NoError(t, err, "fail to create schedule in TestCheckIfBackupInNewOrProgress: %v", err)
-
-	// Create backup in New phase.
-	newBackup := builder.ForBackup("ns", "backup-1").
-		ObjectMeta(builder.WithLabels(velerov1.ScheduleNameLabel, "name")).
-		Phase(velerov1.BackupPhaseNew).Result()
-	err = client.Create(ctx, newBackup)
-	require.NoError(t, err, "fail to create backup in New phase in TestCheckIfBackupInNewOrProgress: %v", err)
-
-	reconciler := NewScheduleReconciler("ns", logger, client, metrics.NewServerMetrics(), false)
-	result := reconciler.checkIfBackupInNewOrProgress(testSchedule)
-	assert.True(t, result)
-
-	// Clean backup in New phase.
-	err = client.Delete(ctx, newBackup)
-	require.NoError(t, err, "fail to delete backup in New phase in TestCheckIfBackupInNewOrProgress: %v", err)
-
-	// Create backup in InProgress phase.
-	inProgressBackup := builder.ForBackup("ns", "backup-2").
-		ObjectMeta(builder.WithLabels(velerov1.ScheduleNameLabel, "name")).
-		Phase(velerov1.BackupPhaseInProgress).Result()
-	err = client.Create(ctx, inProgressBackup)
-	require.NoError(t, err, "fail to create backup in InProgress phase in TestCheckIfBackupInNewOrProgress: %v", err)
-
-	reconciler = NewScheduleReconciler("namespace", logger, client, metrics.NewServerMetrics(), false)
-	result = reconciler.checkIfBackupInNewOrProgress(testSchedule)
-	assert.True(t, result)
-
-	// Clean backup in InProgress phase.
-	err = client.Delete(ctx, inProgressBackup)
-	require.NoError(t, err, "fail to delete backup in InProgress phase in TestCheckIfBackupInNewOrProgress: %v", err)
-
-	// Create backup with empty phase (not yet reconciled).
-	emptyPhaseBackup := builder.ForBackup("ns", "backup-3").
-		ObjectMeta(builder.WithLabels(velerov1.ScheduleNameLabel, "name")).
-		Phase("").Result()
-	err = client.Create(ctx, emptyPhaseBackup)
-	require.NoError(t, err, "fail to create backup with empty phase in TestCheckIfBackupInNewOrProgress: %v", err)
-
-	reconciler = NewScheduleReconciler("namespace", logger, client, metrics.NewServerMetrics(), false)
-	result = reconciler.checkIfBackupInNewOrProgress(testSchedule)
-	assert.True(t, result)
+	tests := []struct {
+		name         string
+		phase        velerov1.BackupPhase
+		namespace    string
+		scheduleName string
+		want         bool
+	}{
+		{"empty phase", "", "ns", "name", true},
+		{"new", velerov1.BackupPhaseNew, "ns", "name", true},
+		{"queued", velerov1.BackupPhaseQueued, "ns", "name", true},
+		{"ready to start", velerov1.BackupPhaseReadyToStart, "ns", "name", true},
+		{"in progress", velerov1.BackupPhaseInProgress, "ns", "name", true},
+		{"completed", velerov1.BackupPhaseCompleted, "ns", "name", false},
+		{"failed", velerov1.BackupPhaseFailed, "ns", "name", false},
+		{"partially failed", velerov1.BackupPhasePartiallyFailed, "ns", "name", false},
+		{"failed validation", velerov1.BackupPhaseFailedValidation, "ns", "name", false},
+		{"queued from another schedule", velerov1.BackupPhaseQueued, "ns", "other", false},
+		{"ready to start in another namespace", velerov1.BackupPhaseReadyToStart, "other", "name", false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			backup := builder.ForBackup(test.namespace, "backup").
+				ObjectMeta(builder.WithLabels(velerov1.ScheduleNameLabel, test.scheduleName)).
+				Phase(test.phase).Result()
+			client := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(backup).Build()
+			reconciler := NewScheduleReconciler("ns", velerotest.NewLogger(), client, metrics.NewServerMetrics(), false)
+			schedule := builder.ForSchedule("ns", "name").Result()
+			assert.Equal(t, test.want, reconciler.checkIfBackupInNewOrProgress(schedule))
+		})
+	}
 }

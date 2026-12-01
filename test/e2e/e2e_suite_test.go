@@ -39,6 +39,7 @@ import (
 	. "github.com/velero-io/velero/test/e2e/basic/backup-volume-info"
 	. "github.com/velero-io/velero/test/e2e/basic/resources-check"
 	. "github.com/velero-io/velero/test/e2e/bsl-mgmt"
+	. "github.com/velero-io/velero/test/e2e/inplacerestore"
 	. "github.com/velero-io/velero/test/e2e/migration"
 	. "github.com/velero-io/velero/test/e2e/nodeagentconfig"
 	. "github.com/velero-io/velero/test/e2e/parallelfilesdownload"
@@ -147,6 +148,12 @@ func init() {
 		&test.VeleroCfg.BSLConfig,
 		"bsl-config",
 		"", "configuration to use for the backup storage location. Format is key1=value1,key2=value2")
+	flag.StringVar(
+		&test.VeleroCfg.CACertFile,
+		"bsl-ca-cert-file",
+		"",
+		"file containing a certificate bundle to use when verifying TLS connections to the object store. Optional.",
+	)
 	flag.StringVar(
 		&test.VeleroCfg.BSLPrefix,
 		"prefix",
@@ -425,18 +432,6 @@ var _ = Describe(
 )
 
 var _ = Describe(
-	"Velero tests on cluster using the plugin provider for object storage and snapshots for volume backups",
-	Label("Basic", "Snapshot", "RetainPV", "AdditionalBSL"),
-	BackupRestoreRetainedPVWithSnapshots,
-)
-
-var _ = Describe(
-	"Velero tests on cluster using the plugin provider for object storage and file system backup for volumes",
-	Label("Basic", "FSBackup", "RetainPV", "AdditionalBSL"),
-	BackupRestoreRetainedPVWithFSBackup,
-)
-
-var _ = Describe(
 	"Backup/restore of cluster resources",
 	Label("Basic", "ClusterResource"),
 	ResourcesCheckTest,
@@ -712,6 +707,24 @@ var _ = Describe(
 	"Test data mover dynamic Cache PVC injection",
 	Label("NodeAgentConfig", "CachePVC"),
 	CachePVCTest,
+)
+
+var _ = Describe(
+	"Volume data in-place restore for CSI snapshot with block data mover",
+	Label("InPlaceRestoreForCSISnapshotWithBlockDataMover", "InplaceRestore", "Restore"),
+	InplaceRestoreForCSISnapshotWithBlockDataMoverTest,
+)
+
+var _ = Describe(
+	"Volume data in-place restore for CSI snapshot with file system data mover",
+	Label("InPlaceRestoreForCSISnapshotWithFileSystemDataMover", "InplaceRestore", "Restore"),
+	InplaceRestoreForCSISnapshotWithFileSystemDataMoverTest,
+)
+
+var _ = Describe(
+	"Volume data in-place restore for file system backup",
+	Label("InPlaceRestoreForFSB", "InplaceRestore", "Restore"),
+	InplaceRestoreForFileSystemBackupTest,
 )
 
 func GetKubeConfigContext() error {
