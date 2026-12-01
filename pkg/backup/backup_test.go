@@ -3565,6 +3565,44 @@ func TestBackupWithAsyncOperations(t *testing.T) {
 	}
 }
 
+func TestBackupWithAsyncOperationsConcurrentWorkers(t *testing.T) {
+	completedOperationAction := &pluggableAction{
+		executeFunc: func(item runtime.Unstructured, backup *velerov1.Backup) (runtime.Unstructured, []velero.ResourceIdentifier, string, []velero.ResourceIdentifier, error) {
+			obj, ok := item.(*unstructured.Unstructured)
+			if !ok {
+				return nil, nil, "", nil, errors.Errorf("unexpected type %T", item)
+			}
+			return obj, nil, obj.GetNamespace() + "/" + obj.GetName() + "-op", nil, nil
+		},
+	}
+
+	itemBlockPool := StartItemBlockWorkerPool(t.Context(), 4, logrus.StandardLogger())
+	defer itemBlockPool.Stop()
+
+	const numPods = 16
+	pods := make([]metav1.Object, 0, numPods)
+	for i := 0; i < numPods; i++ {
+		ns := fmt.Sprintf("ns-%d", i%2)
+		pods = append(pods, builder.ForPod(ns, fmt.Sprintf("pod-%d", i)).Result())
+	}
+
+	req := &Request{
+		Backup:               defaultBackup().Result(),
+		SkippedVolumeTracker: NewSkipVolumeTracker(),
+		BackedUpItems:        NewBackedUpItemsMap(),
+		WorkerPool:           itemBlockPool,
+	}
+
+	h := newHarness(t, itemBlockPool)
+	h.addItems(t, test.Pods(pods...))
+
+	backupFile := bytes.NewBuffer([]byte{})
+	err := h.backupper.Backup(h.log, req, backupFile, []biav2.BackupItemAction{completedOperationAction}, nil, nil)
+	require.NoError(t, err)
+
+	assert.Len(t, *req.GetItemOperationsList(), numPods)
+}
+
 // TestBackupWithInvalidHooks runs backups with invalid hook specifications and verifies
 // that an error is returned.
 func TestBackupWithInvalidHooks(t *testing.T) {
