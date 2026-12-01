@@ -4,10 +4,12 @@
 
 During a Kubernetes restore, newly created objects receive fresh UIDs. Velero strips `metadata.ownerReferences` before creating resources to avoid references to non-existent backup UIDs. Custom resources and operator-managed dependents can consequently lose ownership relationships that their controllers rely on.
 
-This design reconstructs eligible ownership links using existing backup data and one relinking stage within synchronous restore execution:
+Relinking is activated by a valid server baseline or per-restore ConfigMap with a nonempty effective child allowlist. Without configuration, or when exclusions leave no eligible inclusions, Velero preserves legacy strip behavior without allocating a relinking UID map or child queue.
+
+When active, this design reconstructs eligible ownership links using existing backup data and one relinking stage within synchronous restore execution:
 
 1. **Capture and Register:** Retain backup UIDs and ownerReferences, restore resources with ownerReferences stripped, and register backup-to-live identities for created objects and eligible existing parents. Independently enqueue newly created children selected by the relinking allowlist.
-2. **Resolve and Relink:** After synchronous resource restoration completes, resolve original parent UIDs using the completed in-memory map. GET each eligible live child, merge resolved references with its live references, and PATCH with a resourceVersion precondition. Retry conflicts and transient API failures in place with bounded backoff.
+2. **Resolve and Relink:** After synchronous resource restoration completes, resolve original parent UIDs using the completed in-memory map. GET each eligible live child, merge resolved references with its live references, and PATCH with a resourceVersion precondition when at least one incoming reference is accepted. Retry conflicts and transient API failures in place with bounded backoff.
 3. **Report and Continue:** Count successful child patches. Record permanent failures, retry exhaustion, and requests unattempted when the stage budget expires as restore errors. Commit diagnostics and status through the existing restore flow, then continue any existing async-operation wait and finalization. Relinking errors result in `PartiallyFailed` under normal completion rules.
 
 The relinking stage does not require archive changes, global topological sorting, durable retry storage, or another Restore phase. Its state lasts only for the current restore execution. An interrupted `InProgress` restore is not resumable by this feature.
@@ -34,10 +36,11 @@ Active controllers can observe restored resources before their ownership relatio
 
 - **Child allowlist:** Effective GroupKind selection from baseline and per-restore configuration; it determines which newly created children are queued for relinking. It does not restrict parent UID registration.
 - **Resource scope:** Whether discovery identifies a kind as namespaced or cluster-scoped, or cannot determine its scope. This is independent of the child allowlist.
+- **Synthesized Namespace:** A minimal Namespace object Velero constructs when the corresponding backup Namespace manifest is absent or cannot be read or decoded. It supplies the destination name without recovered source metadata, including the original UID and ownerReferences. Velero creates it if needed to host restored resources.
 - **UID mapping:** In-memory lookup from an object's backup UID to a `UIDMappingRecord` describing the corresponding destination object's live UID, GroupKind, served API versions, name, namespace, and resource scope.
 - **Child request:** An in-memory `OwnerPatchRequest` containing the destination child identity, created child UID, discovered scope, and original ownerReferences with backup parent UIDs.
 - **Relinking stage:** Resolution and child GET/merge/PATCH processing after synchronous item restoration. All API attempts and backoff share a stage budget of `resourceTimeout` (default 10 minutes).
-- **Live precedence:** Preserve an existing live controlling owner and demote a different incoming restored controlling owner to preserve the ownership link while avoiding multiple controlling owners.
+- **Live precedence:** Preserve an existing live controlling owner and skip a different incoming restored controlling ownerReference with a warning. Continue merging other eligible references without changing the skipped entry's live counterpart, if present.
 
 ---
 
@@ -51,7 +54,8 @@ Active controllers can observe restored resources before their ownership relatio
 - Preserve live references through GET/merge/PATCH with optimistic concurrency control.
 - Handle transient child API failures with bounded in-place retries and backoff.
 - Report unfinished or failed relinking through normal restore diagnostics and error/phase handling.
-- Gate the feature with `--features=OwnerRefRelink`, retaining baseline and per-restore allowlist ConfigMaps.
+- Activate relinking through baseline and per-restore allowlist ConfigMaps; skip relinking state and UID registration when the effective allowlist is empty.
+- Support newly created Namespace children through explicit per-restore opt-in while retaining Namespace parent registration.
 - Expose the successful child-patch count through Restore status and CLI output.
 
 ### Non-Goals
@@ -60,7 +64,7 @@ Active controllers can observe restored resources before their ownership relatio
 - Relinking or rewriting UID-bearing object references within resource `.spec` or `.status`.
 - Automated controller pause injection or unpause orchestration.
 - Relinking pre-existing objects through update, skip, or ServiceAccount merge paths, although eligible existing identities can supply parent UIDs.
-- Relinking a Namespace's own ownerReferences; Namespaces participate only as eligible parents.
+- Relinking pre-existing or replacement Namespaces. Namespace child relinking requires explicit per-restore opt-in and applies only to Namespaces newly created by this restore.
 - Durable relinking checkpoints, automatic replay, or resumption after an `InProgress` crash.
 - Running relinking again during async waiting or finalization.
 - Authorizing cross-namespace ownership; namespaced owners must share their child's namespace, and cluster-scoped children may have only cluster-scoped owners.
@@ -74,14 +78,18 @@ Active controllers can observe restored resources before their ownership relatio
 ```mermaid
 flowchart TD
     subgraph RestoreController["RestoreController: synchronous execution"]
-        A["Read backup object; retain original UID and ownerReferences"]
+        Q["Load and validate baseline and per-restore configuration"]
+        Q --> R{"Effective child allowlist nonempty?"}
+        R -->|Yes| A["Read backup object; retain original UID and ownerReferences"]
+        R -->|No| S["Restore with legacy strip behavior; no UID registration or relinking"]
+        S --> I
         A --> B["Strip ownerReferences; execute existing item actions and modifiers"]
         B --> C["Create target; register backup-to-live identity"]
         C --> D["Queue child if newly created and allowlisted"]
         D --> E{"More synchronous items?"}
         E -->|Yes| A
         E -->|No| F["Finish UID registration; resolve queued ownerReferences"]
-        F --> G["GET, merge and PATCH children with bounded retries"]
+        F --> G["GET, merge and PATCH accepted references with bounded retries"]
         G --> H["Record successful patches and errors for all unfinished requests"]
         H --> I["Publish diagnostics and commit next restore phase"]
     end
@@ -90,7 +98,7 @@ flowchart TD
     K --> L["Completed or PartiallyFailed under normal error rules"]
 ```
 
-The diagram shows the successful create path; eligible existing resources also register parent identities through their existing update/merge/skip paths. There is one relinking stage after the synchronous item loop, regardless of resource creation order. Async controllers and the finalizer do not reload or retry relinking requests.
+The active branch shows the successful create path; eligible existing resources also register parent identities through their existing update/merge/skip paths. There is one relinking stage after the synchronous item loop, regardless of resource creation order. Async controllers and the finalizer do not reload or retry relinking requests.
 
 ### Worked Example: Child Created Before Parent
 
@@ -99,7 +107,7 @@ Consider a backup containing a namespaced `WidgetSet` named `workers` (UID `pare
 1. **Child Restored First:** `worker-1` (backup UID `child-old`) is restored with ownerReferences stripped and receives live UID `child-new`. Velero records `uidMap[child-old]` with `LiveUID: child-new`, even though the object is being described as a child: another object may reference it as a parent. Independently, because this newly created child is eligible under the allowlist, Velero enqueues an `OwnerPatchRequest` with its target identity, `RestoredUID: child-new`, discovered scope, and original ownerReference still containing `parent-old`.
 2. **Parent Restored Later:** `workers` is created with live UID `parent-new`. Velero records `uidMap[parent-old]` with live UID `parent-new`, GroupKind `workloads.example.io/WidgetSet`, name `workers`, target namespace, and namespaced scope.
 3. **Relink Child:** After synchronous restoration completes, the relinking stage resolves the queued owner UID `parent-old` to `parent-new`, performs a live GET on `worker-1`, merges ownerReferences, and patches the object using its current `resourceVersion`.
-4. **Outcome / Retry:** A successful patch increments `OwnerRefsRelinked` by 1. A transient failure such as 429 or timeout is retried in place. If the retry limit or stage deadline is reached, record a restore error identifying `worker-1` and the unfinished relinking operation; no later relinking attempt is scheduled. Existing async work and finalization still proceed, carrying the error toward `PartiallyFailed`.
+4. **Outcome / Retry:** A successful patch increments `OwnerRefsRelinked` by 1. A transient failure such as 429 or timeout is retried in place. If the retry limit or [stage deadline](#retry-and-timeout-contract) is reached, record a restore error identifying `worker-1` and the unfinished relinking operation; no later relinking attempt is scheduled. Existing async work and finalization still proceed, carrying the error toward `PartiallyFailed`.
 
 This architecture decouples restoration order from resource creation priorities: parents and children resolve naturally without topological sorting.
 
@@ -138,7 +146,7 @@ type UIDMappingRecord struct {
 
 For example, `uidMap["parent-old"].LiveUID == "parent-new"`. The map is not keyed by the new UID.
 
-`Namespace` is the actual destination namespace; `Scope` is the resource kind's scope obtained from discovery. Empty namespace alone does not prove cluster scope. The three-state field has zero value `ScopeUnknown`, which never authorizes a relationship. A namespaced owner must share its child's destination namespace, and a cluster-scoped child may only have cluster-scoped owners.
+`Namespace` is the actual destination namespace; `Scope` is the resource kind's scope obtained from discovery. If discovery cannot determine scope, record `ScopeUnknown` and omit affected relationships with warnings; do not infer cluster scope from an empty `Namespace` field. The three-state field has zero value `ScopeUnknown`, which never authorizes a relationship. A namespaced owner must share its child's destination namespace, and a cluster-scoped child may only have cluster-scoped owners.
 
 ### In-Memory Child Queue
 
@@ -159,7 +167,7 @@ type OwnerPatchRequest struct {
 
 At enqueue time, `OwnerReferences` is a copy of the original backup references and therefore contains **backup parent UIDs**. The other identity fields identify the destination child. The relinking stage resolves the parent UIDs through `uidMap` after synchronous registration is complete. Resolved references remain in memory for the current request and its retries; the backup UID map and queue are not serialized.
 
-`RestoredUID` identifies the **child** created by this restore; the UIDs in ownerReferences identify its **parents**. Comparing a fetched child's UID with `RestoredUID` detects deletion and recreation under the same name. Under the [replacement policy](#replacement-child-policy), a mismatch causes a warning and patching proceeds against the replacement. This is a diagnostic identity check, not a precondition requiring the original child UID to survive.
+`RestoredUID` is the UID returned when Velero successfully creates the **child**; the UIDs in ownerReferences identify its **parents**. Comparing a fetched child's UID with `RestoredUID` detects deletion and recreation under the same name after creation, including between retry attempts. Under the [replacement policy](#replacement-child-policy), a mismatch on a Namespace is a permanent relinking error and no patch is submitted. A Namespace request requires a non-empty created UID. For other kinds, the comparison is diagnostic: warn and allow the replacement to proceed through the normal merge rules. Parent-reference resolution does not depend on the child's `RestoredUID`.
 
 ### Restore API Extensions
 
@@ -175,7 +183,7 @@ type RestoreStatus struct {
 }
 ```
 
-`OwnerRefsRelinked` counts successfully patched **children**, rather than individual entries in their ownerReferences arrays. Increment once for a child whose PATCH is acknowledged successful, regardless of its reference count or retry count. It is a diagnostic counter, not a durable per-child completion ledger. Relinking warnings and errors use existing restore reporting; there is no pending queue in Restore status.
+`OwnerRefsRelinked` counts successfully patched **children**, rather than individual entries in their ownerReferences arrays. Increment once for a child whose PATCH is acknowledged successful, regardless of its reference count or retry count. If all incoming references are skipped during merge, submit no PATCH and leave the counter unchanged. It is a diagnostic counter, not a durable per-child completion ledger. Relinking warnings and errors use existing restore reporting; there is no pending queue in Restore status.
 
 The data lifecycle is: register destination identities and queue original child requests, resolve parent identities, GET/merge/PATCH with retries, then retain only the ordinary results and diagnostics. Internal state can be released after the relinking stage has reported its outcomes.
 
@@ -185,22 +193,26 @@ The data lifecycle is: register destination identities and queue original child 
 
 ### Synchronous Restoration: Create and Register UIDs
 
-In `restoreItem()`:
+During restore validation, load and validate the selected configuration once and compute the effective child allowlist. Create relinking state only if eligible inclusions remain. A dormant restore passes no relinking state into the item loop, retains no extra metadata for relinking, and skips UID registration and the relinking stage. Configuration warnings still enter ordinary restore reporting.
+
+When active, in `restoreItem()`:
 
 1. Retain `itemFromBackup` unchanged and copy its original UID and ownerReferences before invoking `resetMetadataAndStatus()`.
 2. Execute existing restore item actions and ResourceModifiers on `obj`.
 3. Immediately after a successful `resourceClient.Create(obj)`, register `uidMap[backupUID]` with the created object's live identity, whether or not its GroupKind is allowlisted as a child. If the newly created child has backup ownerReferences and is eligible under the [effective relinking allowlist](#effective-scope-evaluation), enqueue an `OwnerPatchRequest` containing the target child identity, created child UID, discovered resource scope, and original backup ownerReferences. Register before status updates, managedFields patches, or hooks that might exit early.
 4. Obtain resource scope from RESTMapper metadata during synchronous restoration and cache it in `UIDMappingRecord` and, where queued, `OwnerPatchRequest`. Record `ScopeUnknown` if discovery cannot determine scope; affected relationships are omissions with warnings.
 5. For update, ServiceAccount merge, and equal-skip paths, record target identity records only; do not enqueue ownerReference patches against existing objects.
-6. For Namespaces, register backup-to-live UID mappings for newly created or eligible existing Namespaces so dependent resources can resolve them. Namespaces themselves are never queued as children.
+6. Namespaces bypass the normal item restore path. In both the normal namespace ensure path and the path used for additional items, retain the server Namespace returned by GET or Create. Register backup-to-live UID mappings for newly created or eligible existing Namespaces independently of child opt-in. For newly created, opted-in Namespace children with original backup ownerReferences, enqueue the destination name, empty namespace, created UID, discovered cluster scope, and original references. Read source metadata from the archive because `getNamespace()` strips UID and ownerReferences. Capture a created Namespace's identity from the Create response, never a later GET that might observe a replacement. Deduplicate registration and enqueueing for repeated ensures of the same source/destination pair.
+
+Existing Namespaces are never queued, including under `existingResourcePolicy: update`. Implicitly created Namespaces for selected or additional items follow the same opt-in rule, even when Namespace resources were not explicitly selected. Synthesized Namespaces without archive metadata have no original ownership to reconstruct. Registration failures for newly created, opted-in Namespace children are restore errors; parent-only registration failures remain warnings. A missing created Namespace UID fails closed and never queues a child request.
 
 ### OwnerReference Relinking Stage
 
-`RestoreController` invokes `ApplyOwnerRefRelinking()` immediately after synchronous `RestoreWithResolvers` completes, before publishing the results and committing the phase that leads to async waiting or finalization. A stage-local timeout or child failure is returned through the normal warning/error result path, so it does not bypass the remaining restore lifecycle.
+When relinking state is active, `RestoreController` invokes `ApplyOwnerRefRelinking()` immediately after synchronous `RestoreWithResolvers` completes, before publishing the results and committing the phase that leads to async waiting or finalization. A stage-local timeout or child failure is returned through the normal warning/error result path, so it does not bypass the remaining restore lifecycle.
 
 1. **Finish UID Registration:** Complete all synchronous registration, then treat the map as read-only. This is a lifecycle boundary, not a separate Restore phase, a required map copy, or a persistence operation.
 2. **Resolve Queued References:** For each queued child, look up each backup parent UID in the completed map and validate GroupKind, name, destination namespace, discovered scope, and a destination-served API version. Omit invalid, missing, or excluded owners with warnings. Perform no parent GETs or separate parent UID refresh. If no original references resolve, submit no child patch.
-3. **GET, Merge, and PATCH:** GET the live child, compare its UID with `RestoredUID`, merge its live references with the resolved references in memory, and PATCH the resulting array with the live resourceVersion. “Merge” is the local calculation; “PATCH” is the API write. Preserve live controller precedence and the defined replacement-child policy.
+3. **GET, Merge, and PATCH:** GET the live child, compare its UID with `RestoredUID`, merge its live references with the resolved references in memory, and PATCH the resulting array with the live resourceVersion. “Merge” is the local calculation; “PATCH” is the API write. Preserve live controller precedence and the defined replacement-child policy. If no incoming references are accepted during merge, complete that child with warnings, without a PATCH or counter increment.
 4. **Retry Within Bounds:** Retry conflicts and transient API failures in place. Every retry starts with a fresh child GET and recomputes the merge, because a concurrent controller may have changed the child or a previous PATCH may have succeeded despite a lost response. Reuse resolved parent identities from the completed map. Treat all Forbidden responses as permanent failures; never weaken ownerReference flags automatically.
 5. **Record Each Outcome:** Increment `OwnerRefsRelinked` once for an acknowledged successful child patch. Missing or invalid owner omissions remain warnings. Permanent child errors and exhausted retries become restore errors; continue other children while the stage budget permits.
 6. **Account for Unfinished Work:** On stage deadline expiry, report an error for the interrupted eligible request and every remaining child with resolvable references that could not be attempted. Identify each affected child in diagnostics and include a summary count. Requests whose references all resolve to omissions remain warning-only. Do not silently treat unprocessed work as successful.
@@ -223,6 +235,7 @@ A stage deadline means unfinished work is recorded as errors and the restore can
 | Outcome | Restore reporting | Later behavior |
 | :--- | :--- | :--- |
 | A parent is missing from the UID map, excluded, invalid, or cannot be safely resolved | Warning for the omitted relationship; patch other valid references | Normal completion rules apply; omissions alone do not force failure. |
+| Every incoming reference is skipped during merge because of controller precedence | Warnings for skipped references; no PATCH or counter increment | Continue other children; skips alone do not force failure. |
 | Child patch succeeds | Increment successful child-patch count | Continue other children and normal restore processing. |
 | Child operation fails permanently | Restore error with child identity and cause | Continue remaining work; carry the error through async waiting/finalization. |
 | Child retries exhaust | Restore error with child identity and last failure | No deferred retry; normal error rules lead to `PartiallyFailed`. |
@@ -251,14 +264,14 @@ For example, if a backup refers to `example.io/v1beta1` but the destination only
 
 - **Full Array Replacement:** Kubernetes merge patches replace the entire `ownerReferences` slice. Velero fetches live references, merges them in memory, and submits the unified array with the live `resourceVersion`.
 - **Identity Matching:** Match incoming and live entries by `(Group, Kind, Name)`, ignoring the API version suffix.
-- **Live Controller Precedence:** Preserve an existing live controlling owner (`controller: true`). If a different eligible incoming restored owner also specifies `controller: true`, retain that incoming reference with `controller: false` and log a demotion warning. The conflict concerns control, not the validity of the ownership link. Skipping the entry would lose the link; demotion preserves the relationship and its garbage-collection participation while avoiding a second controlling owner. A matching reference to the same owner is not this conflict case.
+- **Live Controller Precedence:** Preserve an existing live controlling owner (`controller: true`). If a different incoming restored owner specifies `controller: true`, skip that incoming ownerReference entirely and log a warning identifying both owners. Check the incoming controller flag before applying matching-entry field precedence; if a matching live non-controlling reference exists, leave its UID, API version, and flags untouched. Continue merging other eligible references. A reference to the same controlling owner, matched by `(Group, Kind, Name)`, follows the normal merge rules. Skipping respects live ownership without introducing a non-controlling relationship whose garbage-collection and `blockOwnerDeletion` semantics might no longer be appropriate.
 - **Forbidden:** Treat every 403 as a permanent child error and retain the requested flags. Do not strip `blockOwnerDeletion` or reinterpret a rejection by matching its message. Administrators must provide the required permissions or explicitly change their restore policy; the engine never weakens foreground-deletion semantics after an authorization failure.
-- **Conflict Handling:** On HTTP 409 Conflict, re-fetch the live child, reassess replacement identity, re-merge references, and retry within the stage budget.
+- **Conflict Handling:** On HTTP 409 Conflict, re-fetch the live child, reassess replacement identity and controller precedence, re-merge references, and retry within the stage budget. If a different controller has claimed the child, skip the conflicting incoming reference. If all incoming references are skipped, finish with warnings and no further PATCH.
 - **Transient API Failures:** Retry 429, timeouts, and recoverable network failures in place with bounded backoff. A timeout or network reset can leave PATCH success uncertain, so re-read the child and re-merge rather than replaying a stale array. Retry exhaustion and stage timeout are restore errors. Every retry consumes the same attempt/time limits; no separate permission retry loop exists.
 
 ### Merge Field Precedence
 
-Logical identity is `(Group, Kind, Name)`; the UID identifies a particular instance of that logical owner. Resolve the incoming UID before merging. Preserve unrelated live entries byte-for-byte, including their flags and API versions. For a matching logical owner:
+Logical identity is `(Group, Kind, Name)`; the UID identifies a particular instance of that logical owner. Resolve the incoming UID before merging. Preserve unrelated live entries byte-for-byte, including their flags and API versions. Apply controller-conflict skipping before the matching-entry rules below. For a matching logical owner whose incoming entry is accepted:
 
 | Field or condition | Result |
 | :--- | :--- |
@@ -268,10 +281,12 @@ Logical identity is `(Group, Kind, Name)`; the UID identifies a particular insta
 | Same UID, live blockOwnerDeletion explicitly true or false | Preserve that live value; nil alone permits using the incoming blocking value. |
 | Different UID, live controller is true | Preserve controller:true for that logical owner while replacing its stale UID. |
 | Different UID, other flags | Use incoming flags; do not inherit blocking flags or explicit controller:false from the previous UID. |
-| Different incoming controlling owner while a controller already exists in the merged array | Retain its ownership link and set controller:false with a warning. |
+| Different incoming controlling owner while a controller already exists in the merged array | Skip the incoming reference with a warning; preserve any matching live entry unchanged. |
 | Repeated incoming logical identity | Keep the first resolved entry in backup order and warn for later duplicates. |
 
-When no live controlling owner exists, the first incoming controlling owner in backup order remains controlling and later conflicting controlling owners are demoted. Nil and explicit false are preserved according to the table. Merge operates on copies and must be idempotent: a fresh GET after an uncertain PATCH response must not duplicate references or change precedence. Acknowledged success increments the child count once, irrespective of how many attempts were made.
+When no live controlling owner exists, the first accepted incoming reference whose merged `controller` value is `true` becomes controlling. Later incoming controlling references to different owners are skipped with warnings. Nil and explicit false are preserved according to the table. Repeated incoming identities still produce duplicate warnings, including when the first entry was skipped. Merge operates on copies and must be idempotent: a fresh GET after an uncertain PATCH response must not duplicate references or change precedence.
+
+If all incoming references are skipped, the child completes with warnings, no PATCH, and no counter increment. If at least one reference is accepted, PATCH the merged array and count the child once after acknowledged success. This is not a general unchanged-array optimization: an accepted reference still goes through PATCH even if it already matches the live entry, preserving acknowledgement behavior after a lost PATCH response.
 
 ### Why blockOwnerDeletion Can Produce Forbidden
 
@@ -284,8 +299,10 @@ A generic Forbidden response does not provide a stable, field-specific signal fo
 | Condition | Classification | Behavior |
 | :--- | :--- | :--- |
 | Backup owner UID absent from the completed map, or parent excluded | Omission | Omit with warning; patch other resolved references. |
-| Unknown scope, mismatched parent identity/namespace, no destination-served version, or denied PVC parent | Invalid Reference | Omit with warning; do not retry the invalid relationship. |
-| Fetched child UID differs from RestoredUID | Replacement Child | Warn and continue against the replacement with its current resourceVersion. |
+| Unknown scope, mismatched parent identity/namespace, or no destination-served version | Invalid Reference | Omit with warning; do not retry the invalid relationship. |
+| Namespace request has no created UID, or fetched Namespace UID differs from RestoredUID | Permanent Child Error | Submit no patch, record a restore error, and continue other children; do not increment the successful-patch count. |
+| Other child UID differs from RestoredUID | Replacement Child | Warn and continue against the replacement with its current resourceVersion. |
+| Incoming controlling owner conflicts with the selected controller | Omission | Skip that incoming reference with a warning and preserve live references; PATCH other accepted references, or submit no PATCH if none are accepted. |
 | Child PATCH returns 409 Conflict | Transient Conflict | Back off, GET the current child, re-merge, and PATCH within attempt/time bounds. |
 | Child GET/PATCH returns 429, timeout, 500/503, unexpected server failure, or recoverable network failure | Transient API Failure | Retry in place within attempt/time bounds; on exhaustion report a restore error. |
 | Child GET/PATCH returns 400, 401, 403, 404, or 422 | Permanent Child Error | Report a restore error, stop this child's retries, and continue other requests. |
@@ -301,10 +318,15 @@ Each entry in a child's original `ownerReferences` is resolved independently:
 - If Parent A resolves successfully and Parent B was excluded or missing, Parent A is included, Parent B is omitted with a warning, and the patch proceeds.
 - If transient patch failures exhaust the allowed attempts or stage budget, record a restore error for the child's unfinished patch. Keep other successful patches; no rollback or deferred replay is introduced.
 - If no original references resolve, no patch is submitted and live references remain untouched.
+- If references resolve but every incoming entry is skipped during merge, record warnings, submit no patch, and leave the successful-patch count unchanged. Mixed requests patch the accepted references while preserving live entries. Skips alone do not force `PartiallyFailed`.
 
 ### Replacement Child Policy
 
-If a child resource was deleted and recreated under the same `(GroupKind, Namespace, Name)` prior to relinking, Velero treats the recreated object as the legitimate restore target:
+Velero queues a child only after successfully creating it and records the returned UID as `RestoredUID`. A controller, operator, or user may subsequently delete that child and recreate an object under the same `(GroupKind, Namespace, Name)` with a different UID. This can occur before the relinking stage or between retry attempts; it is a possible concurrent change, not an expected restore step.
+
+The same API path then addresses a different object instance. Comparing the fetched UID with `RestoredUID` detects replacement since creation. The PATCH's live `resourceVersion` protects against changes after that GET; it does not establish that the fetched object is the instance Velero originally created.
+
+For kinds other than `core/Namespace`, the policy allows relinking the replacement by logical identity. This is an explicit policy assumption: matching names do not prove that the replacement was intended to receive the restored ownership. `RestoredUID` makes the replacement observable through a warning:
 
 1. Velero compares the fetched child's live UID against `RestoredUID`.
 2. If the UIDs differ, Velero logs a warning identifying the expected and observed UIDs:
@@ -312,9 +334,11 @@ If a child resource was deleted and recreated under the same `(GroupKind, Namesp
    Relinking ownerReferences on replacement Machine default/worker-1:
    originally created UID A, current UID B.
    ```
-3. The merge patch proceeds against the replacement object using its current `resourceVersion`. Successful patching increments `OwnerRefsRelinked`.
+3. Apply the normal merge rules to the replacement, including skipping incoming controlling references that conflict with its live controller. If at least one incoming reference is accepted, PATCH using the replacement's current `resourceVersion`; acknowledged success increments `OwnerRefsRelinked`. If all incoming references are skipped, submit no PATCH and leave the counter unchanged.
 
-`RestoredUID` is used for this diagnostic comparison; resolved ownerReference UIDs identify parents and cannot replace it. The child UID comparison is not a requirement that the fetched child still have the originally created UID. The comparison is used only during the current relinking stage and its retries; no child identity record is persisted for replay.
+For `core/Namespace`, `RestoredUID` is a safety requirement. Before every patch attempt, including retries after conflicts or uncertain responses, require the fetched Namespace UID to match the non-empty UID captured from Create. On mismatch, report a permanent relinking error identifying the expected and observed UIDs and leave the replacement's ownership untouched. Do not increment `OwnerRefsRelinked`; continue other children under the existing stage budget. This stricter policy prevents restored ownership from being attached to a replacement namespace with potentially unrelated contents.
+
+Resolved ownerReference UIDs identify parents and cannot replace the child's `RestoredUID`. These checks apply only during the current relinking stage; no child identity record is persisted for replay.
 
 ---
 
@@ -322,7 +346,11 @@ If a child resource was deleted and recreated under the same `(GroupKind, Namesp
 
 ### In-Memory State and Capacity
 
-The UID map and child queue exist only during synchronous restore execution. They are not written to ConfigMaps, Restore status, or backup archives. Their memory usage scales with registered objects and queued ownerReferences, as part of the restore workload. There is no compressed-queue size limit or inherited 10,000-pending-request cap. Large restores remain subject to normal process memory constraints and the shared stage deadline; timeout must produce diagnostics for unfinished work rather than silent truncation.
+The UID map and child queue are allocated only when configuration produces a nonempty effective child allowlist, and exist only during synchronous restore execution. They are not written to ConfigMaps, Restore status, or backup archives.
+
+Dormant restores still look up configuration but allocate no relinking state, register no UIDs, and retain no additional ownerReferences for relinking. They incur no relinking memory cost proportional to restored objects.
+
+While active, parent UID registration covers created objects and eligible existing identities independently of child selection, so the map can be much larger than the child queue. Memory usage scales with registered objects and queued ownerReferences. There is no compressed-queue size limit or inherited 10,000-pending-request cap. Large restores remain subject to normal process memory constraints and the shared stage deadline; timeout must produce diagnostics for unfinished work rather than silent truncation.
 
 Scope-configuration ConfigMaps select eligible children; they are not work queues or checkpoints. This feature needs no snapshot ConfigMap naming, hashes, ownership labels, load/validation, replacement protocol, or garbage-collection logic.
 
@@ -350,7 +378,7 @@ An administrator must inspect the normal restore diagnostics before deciding how
 
 ### ConfigMap Scope Schema
 
-The child relinking allowlist is configured via a ConfigMap in the Velero namespace. Configuration “scope” means GroupKind selection, separate from the namespaced/cluster resource scope discovered through RESTMapper. The server baseline defaults to `velero-ownerref-config` (or `--owner-ref-configmap`). Individual restores can override or augment scope via `Restore.Spec.OwnerRefConfigMap` (`--owner-ref-restore-configmap`).
+The child relinking allowlist is configured via a ConfigMap in the Velero namespace. Configuration “scope” means GroupKind selection, separate from the namespaced/cluster resource scope discovered through RESTMapper. The server baseline defaults to `velero-ownerref-config`; `--owner-ref-configmap` selects a different baseline without falling back to the conventional name. Individual restores can override or augment scope via `Restore.Spec.OwnerRefConfigMap` (`--owner-ref-restore-configmap`). Configuration is loaded and evaluated once during validation of each restore; later ConfigMap changes apply to subsequent restores, not the running restore.
 
 ```yaml
 apiVersion: v1
@@ -374,7 +402,7 @@ data:
 
 Both `inScope` and `outOfScope` match target **child (dependent)** resources that hold `metadata.ownerReferences`, not the referenced parents.
 
-A child is queued only if it was newly created by this restore, has original backup ownerReferences, and is included by the union of baseline/per-restore `inScope` after subtracting per-restore `outOfScope` and applying built-in denied-kind and PVC opt-in rules. Existing objects on update, merge, or skip paths are never queued. This eligibility rule is what “child matches scope” means; it does not mean merely having known namespaced or cluster scope.
+A child is queued only if it was newly created by this restore, has original backup ownerReferences, and is included by the union of baseline/per-restore `inScope` after subtracting per-restore `outOfScope` and applying built-in child denied-kind and Namespace opt-in rules. Existing objects on update, merge, or skip paths are never queued. This eligibility rule is what “child matches scope” means; it does not mean merely having known namespaced or cluster scope.
 
 ```
 [Baseline inScope]  ──┐
@@ -385,7 +413,11 @@ A child is queued only if it was newly created by this restore, has original bac
                                             │
                                             ▼
                                   Minus: [Built-in Denied Kinds]
-                                         (Pod, ReplicaSet, RC, Job, Namespace)
+                                         (Pod, ReplicaSet, RC, Job)
+                                            │
+                                            ▼
+                                  Apply Explicit Per-Restore Opt-In
+                                         (Namespace only)
                                             │
                                             ▼
                                   = Effective Child Scope
@@ -393,49 +425,85 @@ A child is queued only if it was newly created by this restore, has original bac
 
 - **Inclusions (`inScope`):** Baseline and per-restore `inScope` entries are unioned.
 - **Exclusions (`outOfScope`):** Per-restore `outOfScope` matches are subtracted. Exclusions always win over inclusions (including group-wide exclusions against exact-kind inclusions). Baseline ConfigMaps must not contain `outOfScope`.
-- **Parents:** Parents do not need to be in the child allowlist to supply live UIDs. Register every newly created object's identity and eligible existing identities independently; an object may be both a relinking child and a parent of another child.
-- **PVC Opt-In:** Broad group matches do not substitute for an explicit per-restore `group: ""`, `kind: PersistentVolumeClaim` inclusion. PVCs remain excluded unless that opt-in is present, and exclusions still win.
+- **Parents:** When relinking is active, parents do not need to be in the child allowlist to supply live UIDs. Register every newly created object's identity and eligible existing identities independently; an object may be both a relinking child and a parent of another child. The built-in deny list restricts child patching, not parent eligibility: a Pod can supply a parent UID for a selected PVC even though the Pod's own ownerReferences are not relinked.
+- **PVC Selection:** PVCs follow ordinary child allowlist rules: an exact `group: ""`, `kind: PersistentVolumeClaim` entry may appear in baseline or per-restore `inScope`, and per-restore `outOfScope` wins. PVCs are absent from the shipped baseline example and remain excluded unless selected.
+- **Namespace Opt-In:** Require an exact per-restore `group: ""`, `kind: Namespace` inclusion. Track this source-aware opt-in separately from merged inclusions; neither a server baseline nor a broad match can grant it. Matching per-restore `outOfScope` entries still win. Namespace child selection never restricts Namespace parent UID registration.
 
-### Feature Gating and Precedence
+### Configuration-Driven Activation and Precedence
 
 | Configuration State | System Behavior |
 | :--- | :--- |
-| Feature flag disabled, no ConfigMap referenced | Legacy behavior preserved; relinking engine is dormant. |
-| Feature flag disabled, ConfigMap referenced | Validation error before restore starts. |
-| Explicit server baseline ConfigMap missing/unreadable | Logs warning and proceeds with empty baseline. Invalid syntax fails validation. |
-| Server flag unset, conventional ConfigMap missing | Logs warning and proceeds with empty baseline. |
-| Per-restore ConfigMap specified | ConfigMap must be valid and readable. Unions `inScope`, applies `outOfScope`. |
+| Default `velero-ownerref-config` absent, no per-restore ConfigMap selected | Dormant: legacy strip behavior, no UID registration, child queue, or relinking stage. No missing-default warning. |
+| Valid baseline only, valid per-restore ConfigMap only, or both | Union `inScope`, subtract per-restore `outOfScope`, and apply child safety rules. Activate only if eligible inclusions remain. |
+| Empty configuration, exclusions without inclusions, or all inclusions excluded | Dormant, even though a ConfigMap exists. No relinking UID map or child queue is allocated. |
+| Explicit server baseline missing/unreadable | Report a warning and use an empty baseline; per-restore configuration can still activate relinking. Without eligible inclusions, remain dormant and retain the warning. |
+| Conventional baseline read fails for a reason other than `NotFound` | Report a warning and use an empty baseline; evaluate per-restore configuration normally. |
+| Readable baseline or per-restore configuration is invalid | Fail restore validation, even if exclusions would otherwise leave no eligible children. |
+| Selected per-restore ConfigMap missing/unreadable | Fail restore validation; per-restore configuration is required when referenced. |
+
+Emptiness is determined from configuration without discovery or a backup pre-scan. An exact-kind inclusion must survive exclusions and child safety rules. A group-wide inclusion remains potentially eligible unless the entire group is excluded; individual kind exclusions do not exhaust a group wildcard. Thus a nonempty allowlist activates registration even if a particular backup ultimately contains no matching children. Activation never expands the child allowlist automatically.
 
 ### Scope and Safety Boundaries
 
 | Resource Class | Configuration Rule | Engine Relink Behavior |
 | :--- | :--- | :--- |
 | **Denied Workloads**<br>(`core/Pod`, `apps/ReplicaSet`, `core/ReplicationController`, `batch/Job`) | Forbidden in `inScope` (validation error) | **Always stripped.** Relinking disabled to preserve native controller selector adoption. |
-| **Namespaces**<br>(`core/Namespace`) | Forbidden in `inScope` (validation error); permitted in `outOfScope` | **Always stripped on creation.** Never queued as children. Registered live UIDs remain available for dependent resources. |
-| **PersistentVolumeClaims**<br>(`core/PersistentVolumeClaim`) | Allowed in per-restore `inScope` only; forbidden in server baseline | **Stripped by default.** When opted in, relinks eligible owners while filtering out Pod, ReplicaSet, RC, and Job parents. |
+| **Namespaces**<br>(`core/Namespace`) | Exact per-restore `inScope` opt-in only; forbidden in server baseline; `outOfScope` wins | **Stripped on creation, then relinked when opted in and newly created with original ownerReferences and a known created UID.** Existing and synthesized Namespaces are never queued. Replacement Namespace identity is a permanent error. Parent UID registration remains independent. |
+| **PersistentVolumeClaims**<br>(`core/PersistentVolumeClaim`) | Included in baseline or per-restore `inScope`, not excluded | **Created stripped, then relinked when selected and newly created with original ownerReferences.** Owners follow generic parent-resolution rules, independently of the child deny list. Existing PVCs are never queued. |
 | **Allowlisted Resources**<br>(e.g., CAPI CRDs, `Deployment`, `StatefulSet`) | Included in baseline or restore `inScope`, not excluded | **Created stripped, then relinked** in the synchronous relinking stage. |
 | **Unlisted or Excluded Resources** | Omitted from `inScope` or matched by `outOfScope` | **Legacy strip behavior.** Created stripped, never queued for relinking. UIDs remain available for children. |
 
-### PersistentVolumeClaim Opt-In Nuances
+### Namespace Opt-In and Lifecycle
 
-PVC relinking supports operator-managed storage (e.g., KubeVirt DataVolume-owned disks or Tekton workspace PVCs) where ownership-based garbage collection is critical. The special handling is a conservative **Velero policy**, not a Kubernetes requirement: restoring an ownership relationship can cause owner deletion to delete the PVC and potentially its backing storage, depending on the reclaim policy. Per-restore opt-in makes that lifecycle choice explicit instead of inheriting it from a server baseline.
+A Namespace is cluster-scoped and can have ownerReferences to cluster-scoped resources, including another Namespace. A namespaced owner is invalid even if it resides inside the child Namespace. A concrete use case is a Capsule cluster-scoped `Tenant` owning its Namespaces; restoring the tenant with a new UID requires relinking those Namespace references. Merely residing in a namespace does not create an explicit ownerReference to it. See [Kubernetes owner scope rules](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications) and [Capsule's tenant model](https://clastix.io/faq/capsule/).
 
-This revision retains the initial per-restore opt-in proposal. The baseline restriction and the PVC parent filter are separate policy decisions; either can be reconsidered without assuming the other must change.
+Relinking a Namespace's own ownerReferences requires explicit per-restore opt-in. Registering a Namespace's UID so other resources can reference it remains independent of this setting. Administrators opt in through the existing per-restore ConfigMap:
 
-- **Explicit Per-Restore Opt-In Required:** To prevent unintended data loss, PVCs cannot be included in server baselines. They must be explicitly listed in the per-restore `inScope`:
-  ```yaml
-  apiVersion: v1
-  kind: ConfigMap
-  metadata:
-    name: restore-pvc-ownerrefs
-    namespace: velero
-  data:
-    inScope: |
-      - group: ""
-        kind: PersistentVolumeClaim
-  ```
-- **PVC Parent Filter:** Backed-up references pointing to Pod, ReplicaSet, ReplicationController, or Job are omitted with warnings. This is a deliberate lifecycle restriction, not proof that these are invalid Kubernetes ownership relationships.
-- **StatefulSet Retention Limitation:** With `persistentVolumeClaimRetentionPolicy.whenDeleted: Delete`, StatefulSet ownership controls deletion and can be relinked when present in the backup. With `whenScaled: Delete`, the StatefulSet controller makes condemned Pods owners of the associated PVCs. Filtering Pod owners means this engine intentionally does not restore that latter relationship from the backup; it does not preserve all StatefulSet retention semantics. Subsequent controller reconciliation may manage those references independently. See [StatefulSet PVC retention](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention).
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: restore-namespace-ownerrefs
+  namespace: velero
+data:
+  inScope: |
+    - group: ""
+      kind: Namespace
+```
+
+For example, a backed-up Namespace `team-a` can refer to a cluster-scoped Tenant `team-a` with UID `tenant-old`. If the restore records the Tenant's destination UID as `tenant-new`, the relinking stage patches the newly created Namespace's reference to `tenant-new`. The parent need not be in the child allowlist and may be restored after the Namespace; its identity must be present in the completed map.
+
+Opt-in also covers Namespaces implicitly created for restored resources and additional items when original Namespace metadata is available. It never changes the ownership of an existing destination Namespace, including under the update policy. A [synthesized Namespace](#terminology--glossary) has no backed-up references to recover. The shared discovery rules omit namespaced or unknown-scope owners with warnings; partial owner resolution follows the generic policy.
+
+This is a deliberate lifecycle choice: deleting an owner can cascade to the Namespace, and Namespace deletion removes its contents, including objects whose own ownerReferences were not relinked. See [Namespace deletion](https://kubernetes.io/docs/tasks/administer-cluster/namespaces/#deleting-a-namespace). If the Namespace's UID changes before patching, Velero reports a relinking error and leaves the replacement untouched. The separate **Parent Identity Stability** limitation under [Open Issues and Limits](#open-issues-and-limits) still applies.
+
+Namespace patches require the same permissions described under [Why blockOwnerDeletion Can Produce Forbidden](#why-blockownerdeletion-can-produce-forbidden): patch and delete permission on the Namespace, plus update permission on the referenced owner's `finalizers` subresource when setting `blockOwnerDeletion: true`. Ownership patches do not modify Namespace finalizers, spec, or status.
+
+Namespace remapping affects the child's destination name. A renamed Namespace child can reference an unchanged cluster-scoped owner. References **to** a renamed Namespace remain omitted by the existing parent-name identity check; this feature does not rewrite parent names.
+
+### PersistentVolumeClaim Ownership
+
+PVCs follow the ordinary child allowlist: select `group: ""`, `kind: PersistentVolumeClaim` in either the server baseline or the per-restore ConfigMap. Per-restore `outOfScope` always wins. The shipped baseline example does not select PVCs; PVC relinking remains disabled unless PVCs are selected. This entry is valid in either configuration source:
+
+```yaml
+data:
+  inScope: |
+    - group: ""
+      kind: PersistentVolumeClaim
+```
+
+Only newly created, selected PVCs with original backup ownerReferences are queued. Existing PVCs are never queued, including under `existingResourcePolicy: update`. Relinking reconstructs backed-up relationships; it does not invent ownership for PVCs without references. Valid examples include KubeVirt DataVolume-owned disks and Tekton workspace PVCs.
+
+PVC parents use the generic UID, identity, scope, namespace, and API-version resolution rules. Pod, ReplicaSet, ReplicationController, and Job remain denied as relinking children, but that does not prevent their registered identities from supplying PVC owner UIDs. Missing or invalid parents are omitted with warnings; parent lookup never guesses by name. A controller-created parent with no registered backup-to-live UID mapping cannot be resolved through this mechanism.
+
+Restoring ownership also restores deletion behavior: deleting an owner can garbage-collect its PVC and potentially delete the backing storage, depending on the reclaim policy. Baseline selection applies to every restore using that baseline; use per-restore selection or exclusion when that choice should vary between restores.
+
+Two Kubernetes lifecycle examples illustrate why Pod ownership is not categorically filtered:
+
+- **StatefulSet retention:** `whenDeleted: Delete` uses StatefulSet ownership. With `whenScaled: Delete`, the controller assigns condemned Pods as owners of their PVCs before deleting the Pods. Such backed-up references are eligible for generic resolution. PVCs without backed-up ownership references, as normally expected under default `Retain`, receive no invented relationships. See [StatefulSet PVC retention](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention).
+- **Generic ephemeral volumes:** A Pod owns its generated PVC, and Kubernetes checks that ownership before using an existing PVC for the ephemeral volume. Omitting that relationship can prevent Pod startup. See [generic ephemeral volume ownership and naming](https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/#persistentvolumeclaim-naming).
+
+These examples describe intended ownership relationships, not a guarantee that this single-pass stage preserves every controller lifecycle during restore. POC and API-backed tests validate selection, UID resolution, merging, concurrency, and status counting. Real-cluster validation of StatefulSet retention and generic ephemeral volume behavior remains separate. Controllers can act before relinking; live controller conflicts follow the generic skip policy. Registered parent UIDs can become stale after deletion or replacement, and this design neither suspends controllers nor refreshes parent identities.
 
 ---
 
@@ -443,11 +511,11 @@ This revision retains the initial per-restore opt-in proposal. The baseline rest
 
 ### Validation Rules
 
-- Verify `--features=OwnerRefRelink` is active if `ownerRefConfigMap` is specified.
+- Load and validate each selected configuration source before deciding whether relinking is active. Missing conventional baseline configuration is optional and silent; an explicitly referenced per-restore ConfigMap must exist and be readable.
 - Verify ConfigMap references point to the Velero namespace.
 - Reject invalid YAML, unknown keys, binary data, or unsupported sections.
-- Reject explicit denied workloads and `core/Namespace` in `inScope`.
-- Reject `PersistentVolumeClaim` in server baseline ConfigMaps.
+- Reject explicit denied workloads in `inScope`.
+- Reject `core/Namespace` in server baseline ConfigMaps; Namespace requires an exact per-restore inclusion. PVCs are permitted in either baseline or per-restore `inScope`.
 - Reject `outOfScope` in server baseline ConfigMaps.
 
 ### CLI Inspection
@@ -533,7 +601,7 @@ velero restore create cluster-restore \
 
 ### Compatibility
 
-- The feature is disabled by default behind the `OwnerRefRelink` feature flag.
+- Relinking is configuration-driven. Installations without a baseline or per-restore ConfigMap retain legacy behavior without UID registration or a missing-default warning. Valid configuration with an empty effective allowlist is also dormant.
 - Backups created by older Velero versions remain fully compatible without modification.
 
 ### Key Distinctions from Prior Proposal
@@ -559,11 +627,12 @@ The earlier [proposal](https://github.com/velero-io/velero/pull/10556) attempted
 
 ## Open Issues and Limits
 
-- **Live Controller Interference:** Controllers can act before relinking and may create duplicate dependents. Live precedence avoids multiple controlling owners but cannot prevent those external actions; susceptible workloads need external suspension.
+- **Live Controller Interference:** Controllers can act before relinking and may create duplicate dependents. Live precedence preserves the live controller and skips conflicting incoming controlling references, but cannot prevent those external actions; susceptible workloads need external suspension.
 - **Parent Identity Stability:** Parent UIDs are captured during synchronous registration and reused throughout relinking. If an owner is deleted/recreated after registration, a reference can become stale; this design does not re-GET parents or refresh successful links later. Parent stability during the operation is an operational assumption, not a guarantee supplied by in-place child retries.
 - **Partial Results and Crash Boundary:** Successful patches remain applied when other patches fail. The feature offers no rollback, durable pending work, or automatic resumption of an interrupted InProgress restore.
 - **Scale and Shared Deadline:** A large queue can exhaust the stage budget before all children are patched. Diagnostics must identify unfinished eligible work, and operators may need to narrow the allowlist or adjust the existing timeout for their restore scale.
-- **PVC Policy:** Per-restore opt-in and the parent filter remain the initial policy. Filtering Pod ownership intentionally does not restore StatefulSet scale-down retention links from backup; that policy can be reconsidered independently of the dropped finalizer pass.
+- **Namespace Policy:** Per-restore opt-in applies only to newly created Namespace children with archive ownership metadata and a known Create-response UID. Existing or replacement Namespaces are never relinked. Cascading deletion can affect all namespace contents. References to renamed Namespace parents are omitted.
+- **PVC Lifecycle Validation:** PVCs use ordinary child selection and parent resolution. API-backed tests establish metadata patching behavior, not StatefulSet retention, generic ephemeral volume controller behavior, or storage deletion outcomes. Those lifecycle scenarios require separate real-cluster validation. Parent deletion/replacement races remain subject to the parent identity stability limitation above.
 - **Forbidden Responses:** All authorization/admission Forbidden failures are permanent for the affected child. Automatic flag removal is excluded from the initial implementation so restore semantics do not depend on parsing server error messages.
 - **Retry Policy Integration:** Use client-go `retry.DefaultBackoff` and the explicit error classification above; align future shared-policy changes with [#10754](https://github.com/velero-io/velero/issues/10754). This feature's retry handling does not replace broader resilience work for other API or object-store operations.
 - **UID-Bearing Spec References:** UIDs embedded inside resource spec/status remain unchanged and may refer to old backup UIDs.
