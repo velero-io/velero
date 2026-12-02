@@ -637,7 +637,10 @@ func (ctx *finalizerContext) updateVolumeInfos() (errs results.Result) {
 		errs.Add("cluster", errors.Wrapf(err, "error closing gzip writer for restore %s", ctx.restore.Name))
 		return errs
 	}
-	if err := ctx.backupStore.PutRestoreVolumeInfo(ctx.restore.Name, buffer); err != nil {
+	payload := buffer.Bytes()
+	if err := retry.OnError(objectStorageBackoff, func(err error) bool { return err != nil }, func() error {
+		return ctx.backupStore.PutRestoreVolumeInfo(ctx.restore.Name, bytes.NewReader(payload))
+	}); err != nil {
 		errs.Add("cluster", errors.Wrapf(err, "failed to put restore volume info for restore %s", ctx.restore.Name))
 		return errs
 	}
