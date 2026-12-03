@@ -957,12 +957,14 @@ func TestCleanupStubVGSC(t *testing.T) {
 	longRestoreName := "restore-" + strings.Repeat("b", 58) // 66 characters
 
 	tests := []struct {
-		name              string
-		restore           *velerov1api.Restore
-		existingVGSCs     []*volumegroupsnapshotv1.VolumeGroupSnapshotContent
-		existingVSCs      []*snapshotv1api.VolumeSnapshotContent
-		expectedRemaining int
-		expectedWarnings  bool
+		name                     string
+		restore                  *velerov1api.Restore
+		existingVGSCs            []*volumegroupsnapshotv1.VolumeGroupSnapshotContent
+		existingVSCs             []*snapshotv1api.VolumeSnapshotContent
+		resourceTimeout          time.Duration
+		expectedRemaining        int
+		expectedWarnings         bool
+		expectedWarningSubstring string
 	}{
 		{
 			name:              "no stub VGSCs to clean up",
@@ -1209,6 +1211,57 @@ func TestCleanupStubVGSC(t *testing.T) {
 			expectedRemaining: 0,
 			expectedWarnings:  false,
 		},
+		{
+			name:    "long restore name with not-ready VSC times out and warns",
+			restore: builder.ForRestore(velerov1api.DefaultNamespace, longRestoreName).Result(),
+			existingVGSCs: []*volumegroupsnapshotv1.VolumeGroupSnapshotContent{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "vgsc-stub-long-name-not-ready",
+						Labels: map[string]string{
+							velerov1api.RestoreNameLabel: label.GetValidName(longRestoreName),
+						},
+					},
+					Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
+						Driver: "rbd.csi.ceph.com",
+						Source: volumegroupsnapshotv1.VolumeGroupSnapshotContentSource{
+							GroupSnapshotHandles: &volumegroupsnapshotv1.GroupSnapshotHandles{
+								VolumeGroupSnapshotHandle: "vgs-handle-long-name-not-ready",
+								VolumeSnapshotHandles:     []string{snapshotHandle1},
+							},
+						},
+					},
+				},
+			},
+			existingVSCs: []*snapshotv1api.VolumeSnapshotContent{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "vsc-long-name-not-ready",
+						Labels: map[string]string{
+							velerov1api.RestoreNameLabel: label.GetValidName(longRestoreName),
+						},
+					},
+					Spec: snapshotv1api.VolumeSnapshotContentSpec{
+						Driver:         "rbd.csi.ceph.com",
+						DeletionPolicy: snapshotv1api.VolumeSnapshotContentRetain,
+						Source: snapshotv1api.VolumeSnapshotContentSource{
+							SnapshotHandle: &snapshotHandle1,
+						},
+						VolumeSnapshotRef: corev1api.ObjectReference{
+							Name:      "vs-long-name-not-ready",
+							Namespace: "ns-1",
+						},
+					},
+					Status: &snapshotv1api.VolumeSnapshotContentStatus{
+						ReadyToUse: ptr.To(false),
+					},
+				},
+			},
+			resourceTimeout:          1 * time.Second,
+			expectedRemaining:        0,
+			expectedWarnings:         true,
+			expectedWarningSubstring: "timed out waiting for VSCs related to VGSC",
+		},
 	}
 
 	for _, tc := range tests {
@@ -1227,17 +1280,25 @@ func TestCleanupStubVGSC(t *testing.T) {
 			}
 			crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t, seed...)
 
+			resourceTimeout := tc.resourceTimeout
+			if resourceTimeout == 0 {
+				resourceTimeout = 10 * time.Second
+			}
 			ctx := &finalizerContext{
 				logger:          logger,
 				crClient:        crClient,
 				restore:         tc.restore,
-				resourceTimeout: 10 * time.Second,
+				resourceTimeout: resourceTimeout,
 			}
 
 			warnings := ctx.cleanupStubVGSC()
 
 			if tc.expectedWarnings {
 				assert.False(t, warnings.IsEmpty())
+				if tc.expectedWarningSubstring != "" {
+					require.NotEmpty(t, warnings.Namespaces["cluster"])
+					assert.Contains(t, warnings.Namespaces["cluster"][0], tc.expectedWarningSubstring)
+				}
 			} else {
 				assert.True(t, warnings.IsEmpty(), "expected no warnings")
 			}
