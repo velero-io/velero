@@ -1280,6 +1280,13 @@ func TestCleanupStubVGSC(t *testing.T) {
 			}
 			crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t, seed...)
 
+			// Verify the seeded VSC fixtures exist independently of the selector
+			// under test. This makes a broken fixture fail with a clear message
+			// instead of looking like a selector regression.
+			for _, vsc := range tc.existingVSCs {
+				require.NoError(t, crClient.Get(t.Context(), crclient.ObjectKey{Name: vsc.Name}, &snapshotv1api.VolumeSnapshotContent{}))
+			}
+
 			resourceTimeout := tc.resourceTimeout
 			if resourceTimeout == 0 {
 				resourceTimeout = 10 * time.Second
