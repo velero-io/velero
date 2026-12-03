@@ -1460,7 +1460,7 @@ func TestUpdateVolumeInfos(t *testing.T) {
 
 func TestUpdateVolumeInfosLongRestoreName(t *testing.T) {
 	// A Restore name can be up to 253 characters, but a label value is capped
-	// at 63 bytes. DataDownloads are labelled with
+	// at 63 bytes. DataDownloads are labeled with
 	// label.GetValidName(restore.Name), so the finalizer's list selector must
 	// use the same sanitized value or it will not find them (and a real API
 	// server will reject the selector outright).
