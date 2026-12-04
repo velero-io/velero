@@ -984,11 +984,30 @@ func (p *pvcBackupItemAction) determineVGSClass(
 
 	if len(matched) == 1 {
 		return matched[0], nil
-	} else if len(matched) == 0 {
-		return "", errors.Errorf("no VolumeGroupSnapshotClass found for driver %q for PVC %s", driver, pvc.Name)
-	} else {
-		return "", errors.Errorf("multiple VolumeGroupSnapshotClasses found for driver %q with label velero.io/csi-volumegroupsnapshot-class=true", driver)
 	}
+
+	// Fall back to the single class for the driver, labeled or not, when no
+	// labeled default exists — the same fallback
+	// GetVolumeSnapshotClassForStorageClass applies for plain snapshots, so a
+	// cluster with exactly one VolumeGroupSnapshotClass per driver works
+	// without labeling it.
+	if len(matched) == 0 {
+		var forDriver []string
+		for _, class := range vgsClassList.Items {
+			if class.Driver == driver {
+				forDriver = append(forDriver, class.Name)
+			}
+		}
+		if len(forDriver) == 1 {
+			return forDriver[0], nil
+		}
+		if len(forDriver) == 0 {
+			return "", errors.Errorf("no VolumeGroupSnapshotClass found for driver %q for PVC %s", driver, pvc.Name)
+		}
+		return "", errors.Errorf("multiple VolumeGroupSnapshotClasses found for driver %q and none carries label %s=true; label one to disambiguate", driver, velerov1api.VolumeGroupSnapshotClassDefaultLabel)
+	}
+
+	return "", errors.Errorf("multiple VolumeGroupSnapshotClasses found for driver %q with label velero.io/csi-volumegroupsnapshot-class=true", driver)
 }
 
 func (p *pvcBackupItemAction) createVolumeGroupSnapshot(

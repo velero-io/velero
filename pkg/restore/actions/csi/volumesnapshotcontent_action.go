@@ -90,7 +90,7 @@ func (p *volumeSnapshotContentRestoreItemAction) Execute(
 	}
 
 	// Reset VSC name to align with VS.
-	vsc.Name = util.GenerateSha256FromRestoreUIDAndVsName(
+	vsc.Name = util.GenerateSha256FromTwoStrings(
 		string(input.Restore.UID), vscFromBackup.Spec.VolumeSnapshotRef.Name)
 	// Also reset the referenced VS name.
 	vsc.Spec.VolumeSnapshotRef.Name = vsc.Name

@@ -1430,6 +1430,68 @@ func TestDetermineVGSClass(t *testing.T) {
 			expectResult: "default-class",
 		},
 		{
+			// Mirrors GetVolumeSnapshotClassForStorageClass for plain
+			// snapshots: a cluster with exactly one class for the driver
+			// works without labeling it.
+			name:   "Single unlabeled class for driver",
+			pvc:    &corev1api.PersistentVolumeClaim{},
+			backup: &velerov1api.Backup{},
+			existingVGSClass: []volumegroupsnapshotv1.VolumeGroupSnapshotClass{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "only-class"},
+					Driver:     testDriver,
+				},
+			},
+			expectResult: "only-class",
+		},
+		{
+			name:   "Labeled default wins over the single-class fallback",
+			pvc:    &corev1api.PersistentVolumeClaim{},
+			backup: &velerov1api.Backup{},
+			existingVGSClass: []volumegroupsnapshotv1.VolumeGroupSnapshotClass{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "labeled-class",
+						Labels: map[string]string{velerov1api.VolumeGroupSnapshotClassDefaultLabel: "true"},
+					},
+					Driver: testDriver,
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "unlabeled-class"},
+					Driver:     testDriver,
+				},
+			},
+			expectResult: "labeled-class",
+		},
+		{
+			name:   "Multiple unlabeled classes are ambiguous",
+			pvc:    &corev1api.PersistentVolumeClaim{},
+			backup: &velerov1api.Backup{},
+			existingVGSClass: []volumegroupsnapshotv1.VolumeGroupSnapshotClass{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "class1"},
+					Driver:     testDriver,
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "class2"},
+					Driver:     testDriver,
+				},
+			},
+			expectError: true,
+		},
+		{
+			name:        "Single class for a different driver does not count",
+			pvc:         &corev1api.PersistentVolumeClaim{},
+			backup:      &velerov1api.Backup{},
+			expectError: true,
+			existingVGSClass: []volumegroupsnapshotv1.VolumeGroupSnapshotClass{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "other-driver-class"},
+					Driver:     "other.csi.driver",
+				},
+			},
+		},
+		{
 			name:        "No matching VGS class",
 			pvc:         &corev1api.PersistentVolumeClaim{},
 			backup:      &velerov1api.Backup{},

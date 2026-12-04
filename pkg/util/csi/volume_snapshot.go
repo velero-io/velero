@@ -49,7 +49,22 @@ const (
 	volumeSnapshotContentProtectFinalizer = "velero.io/volume-snapshot-content-protect-finalizer"
 	VolumeSnapshotInGroupFinalizer        = "snapshot.storage.kubernetes.io/volumesnapshot-in-group-protection"
 	VolumeSnapshotAsSourceFinalizer       = "snapshot.storage.kubernetes.io/volumesnapshot-as-source-protection"
+
+	// TempContentCreateDeleteGap is the time waited between creating a
+	// temporary VolumeSnapshotContent and deleting it, so the CSI snapshotter
+	// sidecar observes the content and promotes the spec's snapshot handle
+	// into its status before the deletion arrives: the sidecar only issues
+	// the real DeleteSnapshot for a content whose status carries the handle,
+	// so a delete that lands first removes the object without the backend
+	// call. This is a heuristic, not a confirmation — the group-snapshot
+	// release flow instead waits for the sidecar's own readyToUse
+	// confirmation (waitForVGSCReady, with an explicit exit for a group the
+	// driver reports as not found) and does not use this gap.
+	TempContentCreateDeleteGap = 2 * time.Second
 )
+
+// SleepBetweenTempContentCreateAndDelete is injectable for tests.
+var SleepBetweenTempContentCreateAndDelete = time.Sleep
 
 // WaitVolumeSnapshotReady waits a VS to become ready to use until the timeout reaches
 func WaitVolumeSnapshotReady(
@@ -144,6 +159,21 @@ func RetainVSC(ctx context.Context, snapshotClient snapshotter.SnapshotV1Interfa
 	return patchVSC(ctx, snapshotClient, vsc, func(updated *snapshotv1api.VolumeSnapshotContent) {
 		updated.Spec.DeletionPolicy = snapshotv1api.VolumeSnapshotContentRetain
 	})
+}
+
+// DeleteVolumeSnapshotContentObject deletes the VolumeSnapshotContent API
+// object by name without waiting for it to disappear: the CSI snapshotter
+// sidecar may hold the content finalizer until the bound VolumeSnapshot is
+// deleted, e.g. for VolumeGroupSnapshot members. The underlying storage
+// snapshot is not touched; that is governed by the content's DeletionPolicy.
+// A content that is already gone is treated as deleted.
+func DeleteVolumeSnapshotContentObject(ctx context.Context, crClient crclient.Client, vscName string) error {
+	if err := crClient.Delete(ctx, &snapshotv1api.VolumeSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: vscName},
+	}); err != nil && !apierrors.IsNotFound(err) {
+		return errors.Wrapf(err, "error to delete volume snapshot content %s", vscName)
+	}
+	return nil
 }
 
 // DeleteVolumeSnapshotContentIfAny deletes a VSC by name if it exists,
@@ -688,7 +718,7 @@ func DeleteReadyVolumeSnapshot(
 			return
 		}
 
-		if err := client.Delete(ctx, vsc); err != nil {
+		if err := DeleteVolumeSnapshotContentObject(ctx, client, vsc.Name); err != nil {
 			logger.WithError(err).Warnf("Failed to delete the VolumeSnapshotContent %s", vsc.Name)
 		}
 	}

@@ -124,7 +124,7 @@ func TestResetVolumeSnapshotAnnotation(t *testing.T) {
 }
 
 func TestVSExecute(t *testing.T) {
-	newVscName := util.GenerateSha256FromRestoreUIDAndVsName("restoreUID", "vsName")
+	newVscName := util.GenerateSha256FromTwoStrings("restoreUID", "vsName")
 	tests := []struct {
 		name       string
 		item       runtime.Unstructured
@@ -361,7 +361,7 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 			restore: builder.ForRestore("velero", "restore").ObjectMeta(builder.WithUID("restore-uid")).Result(),
 			existingVGSC: &volumegroupsnapshotv1.VolumeGroupSnapshotContent{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: util.GenerateSha256FromRestoreUIDAndVsName("restore-uid", testVGSHandle),
+					Name: util.GenerateSha256FromTwoStrings("restore-uid", testVGSHandle),
 				},
 				Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
 					Driver:         testDriver,
@@ -402,7 +402,7 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 			require.NoError(t, err)
 
 			// Check if VGSC was created/updated
-			vgscName := util.GenerateSha256FromRestoreUIDAndVsName(string(tc.restore.UID), tc.vs.Annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation])
+			vgscName := util.GenerateSha256FromTwoStrings(string(tc.restore.UID), tc.vs.Annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation])
 			vgsc, getErr := csiutil.GetVGSC(context.Background(), crClient, vgscName)
 
 			if tc.expectVGSC {
