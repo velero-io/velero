@@ -86,6 +86,7 @@ import (
 	"github.com/velero-io/velero/pkg/restore"
 	velerotypes "github.com/velero-io/velero/pkg/types"
 	"github.com/velero-io/velero/pkg/uploader"
+	"github.com/velero-io/velero/pkg/util/csi"
 	"github.com/velero-io/velero/pkg/util/filesystem"
 	"github.com/velero-io/velero/pkg/util/kube"
 	"github.com/velero-io/velero/pkg/util/logging"
@@ -1021,6 +1022,10 @@ func markInProgressBackupsFailed(ctx context.Context, client ctrlclient.Client, 
 		m.RegisterBackupLastStatus(backupScheduleName, metrics.BackupLastStatusFailure)
 		markDataUploadsCancel(ctx, client, backup, log)
 		markPodVolumeBackupsCancel(ctx, client, backup, log)
+		// Delete the VolumeSnapshots the backup created: it never reaches Finalizing, where they are normally removed.
+		if err := csi.CleanupBackupVolumeSnapshots(ctx, updated, client, log.WithField("backup", backup.GetName())); err != nil {
+			log.WithError(err).Warnf("failed to clean up the VolumeSnapshots of backup %q", backup.GetName())
+		}
 	}
 }
 
