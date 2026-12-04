@@ -1,5 +1,5 @@
 /*
-Copyright 2020 the Velero contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -391,7 +391,7 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 		restore.Spec.SkipDefaultResourceModifier = boolptr.True()
 	}
 
-	if len([]string(o.StatusIncludeResources)) > 0 {
+	if len(o.StatusIncludeResources) > 0 || len(o.StatusExcludeResources) > 0 {
 		restore.Spec.RestoreStatus = &api.RestoreStatusSpec{
 			IncludedResources: o.StatusIncludeResources,
 			ExcludedResources: o.StatusExcludeResources,
