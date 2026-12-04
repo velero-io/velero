@@ -1,5 +1,5 @@
 /*
-Copyright The Velero Contributors.
+Copyright the Velero contributors.
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
@@ -57,7 +57,7 @@ func mockBackupRepoReconciler(t *testing.T, mockOn string, arg any, ret ...any) 
 	t.Helper()
 	mgr := &repomokes.Manager{}
 	if mockOn != "" {
-		mgr.On(mockOn, arg).Return(ret...)
+		mgr.On(mockOn, mock.Anything, arg).Return(ret...)
 	}
 	return NewBackupRepoReconciler(
 		velerov1api.DefaultNamespace,
@@ -1566,7 +1566,7 @@ func TestInitializeRepoWithRepositoryTypes(t *testing.T) {
 
 		fakeClient := clientFake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(rr, location).Build()
 		mgr := &repomokes.Manager{}
-		mgr.On("PrepareRepo", rr).Return(nil)
+		mgr.On("PrepareRepo", mock.Anything, rr).Return(nil)
 
 		reconciler := NewBackupRepoReconciler(
 			velerov1api.DefaultNamespace,
@@ -1898,4 +1898,51 @@ func TestInvalidateBackupReposForBSL(t *testing.T) {
 		reqs := r.invalidateBackupReposForBSL(t.Context(), bsl)
 		require.Empty(t, reqs)
 	})
+}
+
+func TestBackupRepoReconcile_RepoManagerCallsUseReconcileContext(t *testing.T) {
+	type ctxKey struct{}
+
+	rr := mockBackupRepositoryCR()
+	rr.Spec.BackupStorageLocation = "default"
+	rr.Spec.RepositoryType = velerov1api.BackupRepositoryTypeKopia
+	rr.Status.Phase = velerov1api.BackupRepositoryPhaseNotReady
+
+	var unlockCtx, prepareCtx context.Context
+	mgr := &repomokes.Manager{}
+	mgr.On("UnlockRepo", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		unlockCtx = args.Get(0).(context.Context)
+	}).Return(nil)
+	// failing PrepareRepo keeps the repository NotReady and ends the reconcile
+	mgr.On("PrepareRepo", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		prepareCtx = args.Get(0).(context.Context)
+	}).Return(errors.New("fake-prepare-error"))
+
+	reconciler := NewBackupRepoReconciler(
+		velerov1api.DefaultNamespace,
+		velerotest.NewLogger(),
+		velerotest.NewFakeControllerRuntimeClient(t, rr, builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "default").Result()),
+		mgr,
+		testMaintenanceFrequency,
+		"fake-repo-config",
+		"",
+		logrus.InfoLevel,
+		nil,
+		nil,
+	)
+
+	ctx := context.WithValue(t.Context(), ctxKey{}, "sentinel")
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rr.Namespace, Name: rr.Name}})
+	require.NoError(t, err)
+	mgr.AssertExpectations(t)
+
+	require.NotNil(t, unlockCtx)
+	require.NotNil(t, prepareCtx)
+	assert.Equal(t, "sentinel", unlockCtx.Value(ctxKey{}), "UnlockRepo should get the reconcile context")
+	assert.Equal(t, "sentinel", prepareCtx.Value(ctxKey{}), "PrepareRepo should get the reconcile context")
+
+	updated := &velerov1api.BackupRepository{}
+	require.NoError(t, reconciler.Get(t.Context(), types.NamespacedName{Namespace: rr.Namespace, Name: rr.Name}, updated))
+	assert.Equal(t, velerov1api.BackupRepositoryPhaseNotReady, updated.Status.Phase)
+	assert.Equal(t, "fake-prepare-error", updated.Status.Message)
 }
