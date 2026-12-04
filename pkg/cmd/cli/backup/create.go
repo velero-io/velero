@@ -1,5 +1,5 @@
 /*
-Copyright The Velero Contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -320,12 +320,30 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 		fmt.Println("Creating backup from schedule, all other filters are ignored.")
 	}
 
-	var updates chan *velerov1api.Backup
+	type operationUpdate struct {
+		backup  *velerov1api.Backup
+		deleted bool
+	}
+	var updates chan operationUpdate
 	if o.Wait {
 		stop := make(chan struct{})
 		defer close(stop)
 
-		updates = make(chan *velerov1api.Backup)
+		updates = make(chan operationUpdate)
+
+		notify := func(obj any, deleted bool) {
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
+			backup, ok := obj.(*velerov1api.Backup)
+			if !ok {
+				return
+			}
+			select {
+			case updates <- operationUpdate{backup: backup, deleted: deleted}:
+			case <-stop:
+			}
+		}
 
 		lw := kube.InternalLW{
 			Client:     o.client,
@@ -336,6 +354,9 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 		_, _ = backupInformer.AddEventHandler(
 			cache.FilteringResourceEventHandler{
 				FilterFunc: func(obj any) bool {
+					if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+						obj = tombstone.Obj
+					}
 					backup, ok := obj.(*velerov1api.Backup)
 
 					if !ok {
@@ -345,18 +366,10 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 				},
 				Handler: cache.ResourceEventHandlerFuncs{
 					UpdateFunc: func(_, obj any) {
-						backup, ok := obj.(*velerov1api.Backup)
-						if !ok {
-							return
-						}
-						updates <- backup
+						notify(obj, false)
 					},
 					DeleteFunc: func(obj any) {
-						backup, ok := obj.(*velerov1api.Backup)
-						if !ok {
-							return
-						}
-						updates <- backup
+						notify(obj, true)
 					},
 				},
 			},
@@ -380,16 +393,21 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 			select {
 			case <-ticker.C:
 				fmt.Print(".")
-			case backup, ok := <-updates:
+			case update, ok := <-updates:
 				if !ok {
 					fmt.Println("\nError waiting: unable to watch backups.")
 					return nil
 				}
 
+				backup := update.backup
+
 				if backup.Status.Phase == velerov1api.BackupPhaseFailedValidation || backup.Status.Phase == velerov1api.BackupPhaseCompleted ||
 					backup.Status.Phase == velerov1api.BackupPhasePartiallyFailed || backup.Status.Phase == velerov1api.BackupPhaseFailed {
 					fmt.Printf("\nBackup completed with status: %s. You may check for more information using the commands `velero backup describe %s` and `velero backup logs %s`.\n", backup.Status.Phase, backup.Name, backup.Name)
 					return nil
+				}
+				if update.deleted {
+					return fmt.Errorf("backup %q was deleted before completion", backup.Name)
 				}
 			}
 		}
