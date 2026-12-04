@@ -40,6 +40,12 @@ import (
 )
 
 func TestDownloadPreservesDestination(t *testing.T) {
+	t.Run("in process", func(t *testing.T) { testDownloadPreservesDestination(t, false) })
+	t.Run("subprocess", func(t *testing.T) { testDownloadPreservesDestination(t, true) })
+}
+
+func testDownloadPreservesDestination(t *testing.T, subprocess bool) {
+	t.Helper()
 	for _, test := range []struct {
 		name     string
 		force    bool
@@ -60,16 +66,23 @@ func TestDownloadPreservesDestination(t *testing.T) {
 			if test.existing {
 				require.NoError(t, os.WriteFile(output, []byte("previous archive"), 0600))
 			}
-			command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDownloadOutputHelper$")
-			command.Env = append(os.Environ(),
-				"VELERO_DOWNLOAD_TEST_OUTPUT="+output,
-				"VELERO_DOWNLOAD_TEST_RESPONSE="+test.response,
-				fmt.Sprintf("VELERO_DOWNLOAD_TEST_FORCE=%t", test.force))
-			logs, err := command.CombinedOutput()
-			if test.success {
-				require.NoError(t, err, "%s", logs)
+			var err error
+			if subprocess {
+				command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDownloadOutputHelper$")
+				command.Env = append(os.Environ(),
+					"VELERO_DOWNLOAD_TEST_OUTPUT="+output,
+					"VELERO_DOWNLOAD_TEST_RESPONSE="+test.response,
+					fmt.Sprintf("VELERO_DOWNLOAD_TEST_FORCE=%t", test.force))
+				logs, commandErr := command.CombinedOutput()
+				t.Logf("%s", logs)
+				err = commandErr
 			} else {
-				require.Error(t, err, "%s", logs)
+				err = runDownloadOutput(t, output, test.response, test.force)
+			}
+			if test.success {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
 			}
 			if test.existing || test.success {
 				content, err := os.ReadFile(output)
@@ -97,8 +110,17 @@ func TestDownloadOutputHelper(t *testing.T) {
 	if output == "" {
 		t.Skip("subprocess helper")
 	}
+	if err := runDownloadOutput(t, output, os.Getenv("VELERO_DOWNLOAD_TEST_RESPONSE"), os.Getenv("VELERO_DOWNLOAD_TEST_FORCE") == "true"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+// Exercise the same download path in process so package coverage includes it.
+func runDownloadOutput(t *testing.T, output, response string, force bool) error {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		switch os.Getenv("VELERO_DOWNLOAD_TEST_RESPONSE") {
+		switch response {
 		case "http-error":
 			http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		case "partial":
@@ -123,11 +145,8 @@ func TestDownloadOutputHelper(t *testing.T) {
 	factory.On("KubebuilderClient").Return(client, nil)
 	options := NewDownloadOptions()
 	options.Output = output
-	options.Force = os.Getenv("VELERO_DOWNLOAD_TEST_FORCE") == "true"
+	options.Force = force
 	options.Timeout = time.Second
 	require.NoError(t, options.Complete([]string{"backup"}))
-	if err := options.Run(&cobra.Command{}, factory); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	return options.Run(&cobra.Command{}, factory)
 }
