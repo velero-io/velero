@@ -31,6 +31,11 @@ name: Backport merged pull request
 # changelog file), that label is copied to the backport PR so it isn't
 # flagged as missing a changelog either.
 #
+# The source PR's release-scoped labels (e.g. `target/1.19.1`,
+# `v1.19-defer`) are reapplied on the backport PR when they match its base
+# branch (e.g. on a backport to `release-1.19`), so patch-release tracking
+# carries over automatically. Labels scoped to other releases are skipped.
+#
 # Every commit on a backport branch (the cherry-picked commit(s), even from
 # the original author, plus the changelog rename commit) is re-signed with
 # the bot's Signed-off-by trailer via `git rebase --signoff`, so the DCO
@@ -153,6 +158,7 @@ jobs:
     permissions:
       contents: write # push backport branches and comment
       pull-requests: write # open backport PRs
+      issues: write # reapply target/<x> labels on backport PRs (PRs share the issues API)
     steps:
       - name: Parse target branches from comment
         id: parse
@@ -199,12 +205,17 @@ jobs:
           target_branches: ${{ steps.parse.outputs.branches }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Rename changelog file(s) and ensure DCO signoff
+      - name: Rename changelog file(s), reapply release labels, and ensure DCO signoff
         # The cherry-picked commit(s) still carry the source PR's changelog
         # filename (e.g. changelogs/unreleased/9795-kaovilai), which no
         # longer matches the new backport PR's number. Rename it on each
         # created backport branch so hack/changelog-check.sh passes and the
         # release notes cite the correct PR.
+        #
+        # Also reapply the source PR's release-scoped labels (target/<x>,
+        # v<x>-*) matching each backport PR's base branch (e.g.
+        # target/1.19.1 and v1.19-defer -> release-1.19) so patch-release
+        # tracking carries over automatically.
         #
         # Also ensure every commit on the backport branch passes the DCO
         # check by re-signing it with the bot's Signed-off-by trailer via
@@ -232,6 +243,27 @@ jobs:
             base_branch=$(gh pr view "$new_pr" --repo "$REPO" --json baseRefName -q .baseRefName)
             git fetch origin "$branch" "$base_branch"
             git checkout -B "$branch" "origin/${branch}"
+
+            # Reapply the source PR's release-scoped labels that match this
+            # backport's base branch, so patch-release tracking carries over
+            # without a manual step. A source PR may target several releases
+            # (e.g. target/1.17.3, target/1.18.1, target/1.19.1,
+            # v1.19-defer); only the labels scoped to this backport's base
+            # version are copied (e.g. target/1.19.1 and v1.19-defer on a
+            # backport PR whose base is release-1.19), the rest are skipped.
+            base_ver="${base_branch#release-}"
+            while IFS= read -r label; do
+              [ -n "$label" ] || continue
+              case "$label" in
+                "target/${base_ver}"|"target/${base_ver}".*|"v${base_ver}"|"v${base_ver}"-*)
+                  echo "Reapplying label '${label}' on PR #${new_pr}"
+                  gh issue edit "$new_pr" --repo "$REPO" --add-label "$label"
+                  ;;
+                *)
+                  echo "Skipping label '${label}': not scoped to ${base_branch}."
+                  ;;
+              esac
+            done < <(gh pr view "$SOURCE_PR_NUMBER" --repo "$REPO" --json labels -q '.labels[].name' | grep -E '^(target/|v[0-9])' || true)
 
             files=(changelogs/unreleased/"${SOURCE_PR_NUMBER}"-*)
             if [ ${#files[@]} -gt 0 ]; then
