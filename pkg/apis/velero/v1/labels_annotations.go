@@ -206,6 +206,12 @@ const (
 	// backed-up volume. The annotation is always stripped by the restore engine; it never lands
 	// on the cluster.
 	InplaceRestoreVolumeHandleAnnotation = "restore.velero.io/inplace-restore-volume-handle"
+
+	// InplaceRestoreOriginalReclaimPolicyAnnotation is set by the PVC CSI RestoreItemAction on the
+	// existing PV of an in-place restore. It records the reclaim policy the PV had before it was set
+	// to Retain, so the data mover can set it back. It is removed once the policy is restored.
+	InplaceRestoreOriginalReclaimPolicyAnnotation = "restore.velero.io/inplace-restore-original-reclaim-policy"
+
 	// SkippedNoCSIPVAnnotation - Velero checks this annotation on processed PVC to
 	// find out if the snapshot was skipped b/c the PV is not provisioned via CSI
 	SkippedNoCSIPVAnnotation = "backup.velero.io/skipped-no-csi-pv"

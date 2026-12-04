@@ -38,6 +38,8 @@ import (
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	storagev1api "k8s.io/api/storage/v1"
 	storagev1 "k8s.io/client-go/kubernetes/typed/storage/v1"
+
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 )
 
 const (
@@ -461,13 +463,57 @@ func SetPVReclaimPolicy(ctx context.Context, pvGetter corev1client.CoreV1Interfa
 		return nil, nil
 	}
 
-	origBytes, err := json.Marshal(pv)
-	if err != nil {
-		return nil, errors.Wrap(err, "error marshaling original PV")
+	updated := pv.DeepCopy()
+	updated.Spec.PersistentVolumeReclaimPolicy = policy
+
+	return patchPV(ctx, pvGetter, pv, updated)
+}
+
+// RetainPVForInplaceRestore sets the reclaim policy of a PV to Retain and records the original policy in an annotation.
+// An existing annotation is kept, as it was left by a previous in-place restore that did not complete.
+func RetainPVForInplaceRestore(ctx context.Context, pvGetter corev1client.CoreV1Interface,
+	pv *corev1api.PersistentVolume) (*corev1api.PersistentVolume, error) {
+	updated := pv.DeepCopy()
+	if _, ok := updated.Annotations[velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation]; !ok {
+		if updated.Annotations == nil {
+			updated.Annotations = map[string]string{}
+		}
+		updated.Annotations[velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation] = string(pv.Spec.PersistentVolumeReclaimPolicy)
+	}
+	updated.Spec.PersistentVolumeReclaimPolicy = corev1api.PersistentVolumeReclaimRetain
+
+	return patchPV(ctx, pvGetter, pv, updated)
+}
+
+// GetPVOriginalReclaimPolicy returns the reclaim policy recorded by RetainPVForInplaceRestore, or the current one
+func GetPVOriginalReclaimPolicy(pv *corev1api.PersistentVolume) corev1api.PersistentVolumeReclaimPolicy {
+	if policy := pv.Annotations[velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation]; policy != "" {
+		return corev1api.PersistentVolumeReclaimPolicy(policy)
+	}
+
+	return pv.Spec.PersistentVolumeReclaimPolicy
+}
+
+// ResetPVReclaimPolicy sets the specified reclaim policy to a PV and removes the annotation set by RetainPVForInplaceRestore
+func ResetPVReclaimPolicy(ctx context.Context, pvGetter corev1client.CoreV1Interface, pv *corev1api.PersistentVolume,
+	policy corev1api.PersistentVolumeReclaimPolicy) (*corev1api.PersistentVolume, error) {
+	_, annotated := pv.Annotations[velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation]
+	if !annotated {
+		return SetPVReclaimPolicy(ctx, pvGetter, pv, policy)
 	}
 
 	updated := pv.DeepCopy()
+	delete(updated.Annotations, velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation)
 	updated.Spec.PersistentVolumeReclaimPolicy = policy
+
+	return patchPV(ctx, pvGetter, pv, updated)
+}
+
+func patchPV(ctx context.Context, pvGetter corev1client.CoreV1Interface, orig, updated *corev1api.PersistentVolume) (*corev1api.PersistentVolume, error) {
+	origBytes, err := json.Marshal(orig)
+	if err != nil {
+		return nil, errors.Wrap(err, "error marshaling original PV")
+	}
 
 	updatedBytes, err := json.Marshal(updated)
 	if err != nil {
@@ -479,12 +525,12 @@ func SetPVReclaimPolicy(ctx context.Context, pvGetter corev1client.CoreV1Interfa
 		return nil, errors.Wrap(err, "error creating json merge patch for PV")
 	}
 
-	updated, err = pvGetter.PersistentVolumes().Patch(ctx, pv.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+	result, err := pvGetter.PersistentVolumes().Patch(ctx, orig.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
 	if err != nil {
 		return nil, errors.Wrap(err, "error patching PV")
 	}
 
-	return updated, nil
+	return result, nil
 }
 
 // WaitPVCConsumed waits for a PVC to be consumed by a pod so that the selected node is set by the pod scheduling; or does

@@ -506,6 +506,7 @@ func TestExecute(t *testing.T) {
 			preCreatePVC:     true,
 			kubeClientObj: []runtime.Object{
 				builder.ForPersistentVolumeClaim("velero", "testPVC").VolumeName("testPV").Phase(corev1api.ClaimBound).ObjectMeta(builder.WithAnnotations(velerov1api.VolumeSnapshotLabel, "vsName", velerov1api.VolumeSnapshotRestoreSize, "10Gi", velerov1api.DataUploadNameAnnotation, "velero/")).Result(),
+				builder.ForPersistentVolume("testPV").ReclaimPolicy(corev1api.PersistentVolumeReclaimRetain).Result(),
 			},
 			expectedDataDownload: func() *velerov2alpha1.DataDownload {
 				d := builder.ForDataDownload("velero", "name").TargetVolume(velerov2alpha1.TargetVolumeSpec{PVC: "testPVC", Namespace: "velero", PV: "testPV"}).
@@ -526,6 +527,7 @@ func TestExecute(t *testing.T) {
 			preCreatePVC:     true,
 			kubeClientObj: []runtime.Object{
 				builder.ForPersistentVolumeClaim("velero", "testPVC").VolumeName("testPV").Phase(corev1api.ClaimBound).ObjectMeta(builder.WithAnnotations(velerov1api.VolumeSnapshotLabel, "vsName", velerov1api.VolumeSnapshotRestoreSize, "10Gi", velerov1api.DataUploadNameAnnotation, "velero/")).Result(),
+				builder.ForPersistentVolume("testPV").ReclaimPolicy(corev1api.PersistentVolumeReclaimRetain).Result(),
 			},
 			expectedDataDownload: func() *velerov2alpha1.DataDownload {
 				d := builder.ForDataDownload("velero", "name").TargetVolume(velerov2alpha1.TargetVolumeSpec{PVC: "testPVC", Namespace: "velero", PV: "testPV"}).
@@ -741,7 +743,7 @@ func TestPrepareForInplaceRestoreSelectedNode(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			pv := builder.ForPersistentVolume("pv-1").Result()
+			pv := builder.ForPersistentVolume("pv-1").ReclaimPolicy(corev1api.PersistentVolumeReclaimDelete).Result()
 			kubeClient := fake.NewSimpleClientset(tc.existingPVC, pv)
 			pvcRIA := pvcRestoreItemAction{
 				log:        logrus.New(),
@@ -755,6 +757,8 @@ func TestPrepareForInplaceRestoreSelectedNode(t *testing.T) {
 				targetPVC, tc.existingPVC, time.Minute)
 			require.NoError(t, err)
 			require.Equal(t, "pv-1", returnedPV.Name)
+			require.Equal(t, corev1api.PersistentVolumeReclaimRetain, returnedPV.Spec.PersistentVolumeReclaimPolicy)
+			require.Equal(t, string(corev1api.PersistentVolumeReclaimDelete), returnedPV.Annotations[velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation])
 
 			carrier, carrierOK := targetPVC.Annotations[velerov1api.InplaceRestoreSelectedNodeAnnotation]
 			require.Equal(t, tc.expectCarrierSet, carrierOK)

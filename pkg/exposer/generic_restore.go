@@ -548,7 +548,7 @@ func (e *genericRestoreExposer) rebindVolumeChangeMode(ctx context.Context, owne
 	restorePodName := ownerObject.Name
 	restorePVCName := ownerObject.Name
 
-	orgReclaim := restorePV.Spec.PersistentVolumeReclaimPolicy
+	orgReclaim := kube.GetPVOriginalReclaimPolicy(restorePV)
 
 	curLog.WithField("restore PV", restorePV.Name).Info("Restore PV is retrieved")
 
@@ -635,7 +635,7 @@ func (e *genericRestoreExposer) rebindVolumeSameMode(ctx context.Context, ownerO
 	restorePodName := ownerObject.Name
 	restorePVCName := ownerObject.Name
 
-	orgReclaim := restorePV.Spec.PersistentVolumeReclaimPolicy
+	orgReclaim := kube.GetPVOriginalReclaimPolicy(restorePV)
 
 	curLog.WithField("restore PV", restorePV.Name).Info("Restore PV is retrieved")
 
@@ -705,7 +705,7 @@ func (e *genericRestoreExposer) rebindVolumeSameMode(ctx context.Context, ownerO
 
 	retained = nil
 
-	_, err = kube.SetPVReclaimPolicy(ctx, e.kubeClient.CoreV1(), restorePV, orgReclaim)
+	_, err = kube.ResetPVReclaimPolicy(ctx, e.kubeClient.CoreV1(), restorePV, orgReclaim)
 	if err != nil {
 		curLog.WithField("restore PV", restorePV.Name).WithError(err).Warn("Restore PV's reclaim policy is not restored")
 	} else {

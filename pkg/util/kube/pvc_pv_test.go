@@ -36,6 +36,7 @@ import (
 
 	clientTesting "k8s.io/client-go/testing"
 
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/builder"
 	velerotest "github.com/velero-io/velero/pkg/test"
 )
@@ -2607,6 +2608,129 @@ func TestWaitVolumeDetached(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestRetainPVForInplaceRestore(t *testing.T) {
+	tests := []struct {
+		name               string
+		policy             corev1api.PersistentVolumeReclaimPolicy
+		annotations        map[string]string
+		expectedAnnotation string
+	}{
+		{
+			name:               "delete policy is recorded",
+			policy:             corev1api.PersistentVolumeReclaimDelete,
+			expectedAnnotation: string(corev1api.PersistentVolumeReclaimDelete),
+		},
+		{
+			name:               "retain policy is recorded",
+			policy:             corev1api.PersistentVolumeReclaimRetain,
+			expectedAnnotation: string(corev1api.PersistentVolumeReclaimRetain),
+		},
+		{
+			name:   "annotation left by a previous restore is kept",
+			policy: corev1api.PersistentVolumeReclaimRetain,
+			annotations: map[string]string{
+				velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation: string(corev1api.PersistentVolumeReclaimDelete),
+			},
+			expectedAnnotation: string(corev1api.PersistentVolumeReclaimDelete),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pv := &corev1api.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "fake-pv", Annotations: test.annotations},
+				Spec:       corev1api.PersistentVolumeSpec{PersistentVolumeReclaimPolicy: test.policy},
+			}
+			kubeClient := fake.NewSimpleClientset(pv)
+
+			result, err := RetainPVForInplaceRestore(t.Context(), kubeClient.CoreV1(), pv)
+			require.NoError(t, err)
+			assert.Equal(t, corev1api.PersistentVolumeReclaimRetain, result.Spec.PersistentVolumeReclaimPolicy)
+			assert.Equal(t, test.expectedAnnotation, result.Annotations[velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation])
+		})
+	}
+
+	t.Run("patch fail", func(t *testing.T) {
+		pv := &corev1api.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "fake-pv"}}
+		kubeClient := fake.NewSimpleClientset(pv)
+		kubeClient.Fake.PrependReactor("patch", "persistentvolumes", func(action clientTesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("fake-patch-error")
+		})
+
+		_, err := RetainPVForInplaceRestore(t.Context(), kubeClient.CoreV1(), pv)
+		require.EqualError(t, err, "error patching PV: fake-patch-error")
+	})
+}
+
+func TestGetPVOriginalReclaimPolicy(t *testing.T) {
+	pv := &corev1api.PersistentVolume{
+		Spec: corev1api.PersistentVolumeSpec{PersistentVolumeReclaimPolicy: corev1api.PersistentVolumeReclaimRetain},
+	}
+	assert.Equal(t, corev1api.PersistentVolumeReclaimRetain, GetPVOriginalReclaimPolicy(pv))
+
+	pv.Annotations = map[string]string{
+		velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation: string(corev1api.PersistentVolumeReclaimDelete),
+	}
+	assert.Equal(t, corev1api.PersistentVolumeReclaimDelete, GetPVOriginalReclaimPolicy(pv))
+}
+
+func TestResetPVReclaimPolicy(t *testing.T) {
+	tests := []struct {
+		name        string
+		policy      corev1api.PersistentVolumeReclaimPolicy
+		annotations map[string]string
+		target      corev1api.PersistentVolumeReclaimPolicy
+		expectNil   bool
+	}{
+		{
+			name:   "policy changed and annotation removed",
+			policy: corev1api.PersistentVolumeReclaimRetain,
+			annotations: map[string]string{
+				velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation: string(corev1api.PersistentVolumeReclaimDelete),
+			},
+			target: corev1api.PersistentVolumeReclaimDelete,
+		},
+		{
+			name:   "annotation removed when policy is unchanged",
+			policy: corev1api.PersistentVolumeReclaimRetain,
+			annotations: map[string]string{
+				velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation: string(corev1api.PersistentVolumeReclaimRetain),
+			},
+			target: corev1api.PersistentVolumeReclaimRetain,
+		},
+		{
+			name:   "no annotation, policy changed",
+			policy: corev1api.PersistentVolumeReclaimRetain,
+			target: corev1api.PersistentVolumeReclaimDelete,
+		},
+		{
+			name:      "no annotation, nothing to change",
+			policy:    corev1api.PersistentVolumeReclaimDelete,
+			target:    corev1api.PersistentVolumeReclaimDelete,
+			expectNil: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pv := &corev1api.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "fake-pv", Annotations: test.annotations},
+				Spec:       corev1api.PersistentVolumeSpec{PersistentVolumeReclaimPolicy: test.policy},
+			}
+			kubeClient := fake.NewSimpleClientset(pv)
+
+			result, err := ResetPVReclaimPolicy(t.Context(), kubeClient.CoreV1(), pv, test.target)
+			require.NoError(t, err)
+			if test.expectNil {
+				assert.Nil(t, result)
+				return
+			}
+			assert.Equal(t, test.target, result.Spec.PersistentVolumeReclaimPolicy)
+			assert.NotContains(t, result.Annotations, velerov1api.InplaceRestoreOriginalReclaimPolicyAnnotation)
 		})
 	}
 }
