@@ -44,6 +44,24 @@ import (
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
+func TestLoadAffinityString(t *testing.T) {
+	affinity := &LoadAffinity{
+		NodeSelector: metav1.LabelSelector{
+			MatchLabels: map[string]string{"kubernetes.io/hostname": "node-1"},
+		},
+		StorageClass: "gp3",
+	}
+
+	// The node-agent logs a []*LoadAffinity; without Stringer, fmt prints
+	// pointer addresses for the elements even with the %+v verb.
+	logged := fmt.Sprintf("%+v", []*LoadAffinity{affinity})
+	assert.Contains(t, logged, "node-1")
+	assert.Contains(t, logged, "gp3")
+	assert.NotContains(t, logged, "0x")
+
+	assert.Equal(t, "<nil>", fmt.Sprintf("%v", (*LoadAffinity)(nil)))
+}
+
 func TestEnsureDeletePod(t *testing.T) {
 	podObject := &corev1api.Pod{
 		ObjectMeta: metav1.ObjectMeta{
