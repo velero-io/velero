@@ -30,9 +30,12 @@ func Contains(slice []string, key string) bool {
 	return false
 }
 
-// GenerateSha256FromRestoreUIDAndVsName Use the restore UID and the VS Name to generate
-// the new VSC and VS name. By this way, VS and VSC RIA action can get the same VSC name.
-func GenerateSha256FromRestoreUIDAndVsName(restoreUID string, vsName string) string {
-	sha256Bytes := sha256.Sum256([]byte(restoreUID + "/" + vsName))
+// GenerateSha256FromTwoStrings deterministically derives a hex-encoded SHA256
+// digest from two strings, for callers that need a stable, collision-resistant
+// name suffix derived from two identifiers (e.g. restore UID + VS name, so a
+// VS and VSC RIA action can agree on the same VSC name; or backup UID + a VGS
+// handle, so repeated processing derives the same object name).
+func GenerateSha256FromTwoStrings(a, b string) string {
+	sha256Bytes := sha256.Sum256([]byte(a + "/" + b))
 	return hex.EncodeToString(sha256Bytes[:])
 }

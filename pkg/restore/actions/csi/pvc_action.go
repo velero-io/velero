@@ -171,7 +171,7 @@ func (p *pvcRestoreItemAction) executeWithoutDataMove(logger *logrus.Entry, inpu
 
 	//To avoid confilcs, vs and vsc get a new uniq name based in restore UID
 	// and vs name old name
-	newVSName := util.GenerateSha256FromRestoreUIDAndVsName(string(input.Restore.UID), vsName)
+	newVSName := util.GenerateSha256FromTwoStrings(string(input.Restore.UID), vsName)
 
 	logger.Debugf("Setting PVC source to VolumeSnapshot new name: %s", newVSName)
 	resetPVCSourceToVolumeSnapshot(pvc, newVSName)

@@ -370,7 +370,7 @@ func TestCancel(t *testing.T) {
 }
 
 func TestExecute(t *testing.T) {
-	vsName := util.GenerateSha256FromRestoreUIDAndVsName("restoreUID", "vsName")
+	vsName := util.GenerateSha256FromTwoStrings("restoreUID", "vsName")
 	tests := []struct {
 		name                 string
 		backup               *velerov1api.Backup

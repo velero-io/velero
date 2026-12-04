@@ -118,6 +118,7 @@ func (r *backupDeletionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // +kubebuilder:rbac:groups=velero.io,resources=deletebackuprequests,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=velero.io,resources=deletebackuprequests/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=velero.io,resources=backups,verbs=delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=get;list
 
 func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.logger.WithFields(logrus.Fields{
@@ -279,6 +280,18 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			// failure is permanent and not retryable, so we let deletion proceed.
 			// For transient errors (throttling, auth failures, network issues), record
 			// the error to fail the deletion so it can be retried later.
+			//
+			// KNOWN LIMITATION on the 404 path: the DeleteItemActions never
+			// run, so the VolumeGroupSnapshot member ConfigMaps are never
+			// accumulated and ReleaseBackupVolumeGroupSnapshots below no-ops
+			// — the backend group snapshots (and, for plain CSI backups, the
+			// temporary-content release path) leak with no error reported.
+			// The tarball being deleted out-of-band while the Backup object
+			// remains is the pre-existing trigger; the offline cleanup above
+			// only reaches CSI objects still live in this cluster, and the
+			// backed-up handle lists needed to release the backend live only
+			// in the missing tarball. Releasing them would require recording
+			// the handles somewhere that outlives the tarball.
 			if !isTarballNotFoundError(err) {
 				errs = append(errs, errors.Wrapf(err, "error downloading backup tarball, CSI snapshot cleanup was skipped").Error())
 			}
@@ -302,6 +315,18 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				return ctrl.Result{}, err2
 			}
 		}
+	}
+
+	// Release group snapshots accumulated by the VolumeSnapshotContent delete
+	// item action before the generic VGS cleanup: for each group, one
+	// temporary static VolumeGroupSnapshotContent with the complete member
+	// handle list is created and deleted, which makes the CSI snapshotter
+	// sidecar call DeleteVolumeGroupSnapshot for the group and all of its
+	// member snapshots. Fail the deletion so a transient error is retried
+	// instead of leaking the backend snapshots.
+	if err := csi.ReleaseBackupVolumeGroupSnapshots(ctx, backup, r.Client, log); err != nil {
+		log.WithError(err).Error("Could not release backup VolumeGroupSnapshots")
+		return ctrl.Result{}, err
 	}
 
 	// VGS/VGSC resources are not stored in the Backup tarball, so clean them

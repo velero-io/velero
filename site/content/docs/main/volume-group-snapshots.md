@@ -114,7 +114,23 @@ Here is a visual representation of the backup workflow:
 
 Restoring from a VGS backup is simple and flexible. During backup, Velero creates individual `VolumeSnapshots` from the `VolumeGroupSnapshot`, so the restore process works with standard volume snapshot restoration.
 
-> **Good to know:** No special VGS-related logic is needed during the restore. This means you can restore your data to a cluster that doesn't have VGS support enabled, providing excellent portability.
+> **Good to know:** No special VGS-related logic is needed during the restore. This means you can restore your data to a cluster that doesn't have VGS support enabled, providing excellent portability. Deleting the backup, however, must happen from a cluster with VGS support — normally the cluster that took the backup — because releasing the backend group snapshots requires creating a temporary VolumeGroupSnapshotContent.
+
+### Backup Deletion
+
+Deleting a backup that used a VolumeGroupSnapshot releases the backend group snapshot as a single unit, the same way it was created: the CSI spec forbids deleting an individual member snapshot directly, so Velero must trigger `DeleteVolumeGroupSnapshot` for the whole group rather than deleting each member on its own.
+
+To do this, Velero briefly materializes one temporary `VolumeGroupSnapshotContent` per group, carrying the complete list of member snapshot handles. Before deleting that temporary content, Velero waits for the CSI snapshotter sidecar to validate it — the sidecar calls `GetVolumeGroupSnapshot` against the driver and promotes the group handle into the content's status — because that promoted handle is what makes the sidecar carry out the real `DeleteVolumeGroupSnapshot` when the content is deleted. If the driver reports the group as not found (a deletion retried after a previous attempt already released it), the wait exits early and the delete completes as a no-op, so the retry succeeds. Velero then waits for the sidecar to confirm the group was actually released; if that confirmation doesn't arrive within the backup's `csiSnapshotTimeout`, the deletion attempt fails and is retried on the next attempt rather than being reported as successful while the backend snapshots remain.
+
+> **Important:** the sidecar resolves the credentials for the `GetVolumeGroupSnapshot` validation call only from the VolumeGroupSnapshotClass recorded on the temporary content. Add the following parameters to your VolumeGroupSnapshotClass, or the validation cannot promote the handle and the backend group snapshot will not be released:
+>
+> ```yaml
+> parameters:
+>   csi.storage.k8s.io/group-snapshotter-get-secret-name: <secret with credentials for the driver>
+>   csi.storage.k8s.io/group-snapshotter-get-secret-namespace: <namespace of that secret>
+> ```
+>
+> These are separate from the deletion credentials (`group-snapshotter-secret-name`/`-namespace`, used by the actual delete). Normal group snapshot lifecycle never needs the get parameters, so many installations do not configure them — check with your storage provider's CSI driver documentation whether its `GetVolumeGroupSnapshot` requires credentials.
 
 ## Prerequisites
 

@@ -37,7 +37,7 @@ import (
 
 func TestVSCExecute(t *testing.T) {
 	snapshotHandleName := "testHandle"
-	newVscName := util.GenerateSha256FromRestoreUIDAndVsName("restoreUID", "vsName")
+	newVscName := util.GenerateSha256FromTwoStrings("restoreUID", "vsName")
 	tests := []struct {
 		name          string
 		item          runtime.Unstructured
