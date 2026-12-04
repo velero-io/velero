@@ -135,18 +135,38 @@ func (o *DownloadOptions) Run(c *cobra.Command, f client.Factory) error {
 		bslCACert = ""
 	}
 
-	backupDest, err := os.OpenFile(o.Output, o.writeOptions, 0600)
+	var backupDest *os.File
+	if o.Force {
+		// Keep an existing archive intact until its replacement is complete.
+		backupDest, err = os.CreateTemp(filepath.Dir(o.Output), ".velero-download-*")
+	} else {
+		backupDest, err = os.OpenFile(o.Output, o.writeOptions, 0600)
+	}
 	if err != nil {
 		return err
 	}
-	defer backupDest.Close()
+	completed := false
+	defer func() {
+		backupDest.Close()
+		if !completed {
+			os.Remove(backupDest.Name())
+		}
+	}()
 
 	err = downloadrequest.StreamWithBSLCACert(context.Background(), kbClient, f.Namespace(), o.Name, velerov1api.DownloadTargetKindBackupContents, backupDest, o.Timeout, o.InsecureSkipTLSVerify, o.caCertFile, bslCACert)
 	if err != nil {
-		os.Remove(o.Output)
-		cmd.CheckError(err)
+		return err
 	}
+	if err := backupDest.Close(); err != nil {
+		return err
+	}
+	if o.Force {
+		if err := os.Rename(backupDest.Name(), o.Output); err != nil {
+			return err
+		}
+	}
+	completed = true
 
-	fmt.Printf("Backup %s has been successfully downloaded to %s\n", o.Name, backupDest.Name())
+	fmt.Printf("Backup %s has been successfully downloaded to %s\n", o.Name, o.Output)
 	return nil
 }
