@@ -1391,7 +1391,8 @@ func (ctx *restoreContext) getResource(groupResource schema.GroupResource, obj *
 		return nil, fmt.Errorf("expected *unstructured.Unstructured but got %T", u)
 	}
 	ctx.log.Debugf("get %s, %s/%s from informer cache", groupResource, namespace, obj.GetName())
-	return u, nil
+	// The informer owns u and keeps reading it; callers modify the result.
+	return u.DeepCopy(), nil
 }
 
 func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupResource schema.GroupResource, namespace string, mustInclude bool) (results.Result, results.Result, bool) {

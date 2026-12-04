@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/dynamic/dynamicinformer"
 	kubetesting "k8s.io/client-go/testing"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -5681,4 +5682,43 @@ func TestRestoreInplaceSourceSizeCarrierAnnotation(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, got.GetAnnotations(), velerov1api.InplaceRestoreSourceSizeAnnotation)
 	})
+}
+
+// recordingDynamicFactory keeps the informer factory a restore creates, so a
+// test can read the informer cache after the restore.
+type recordingDynamicFactory struct {
+	client.DynamicFactory
+	informers dynamicinformer.DynamicSharedInformerFactory
+}
+
+func (f *recordingDynamicFactory) DynamicSharedInformerFactory() dynamicinformer.DynamicSharedInformerFactory {
+	f.informers = f.DynamicFactory.DynamicSharedInformerFactory()
+	return f.informers
+}
+
+func TestRestoreDoesNotModifyInformerCacheObject(t *testing.T) {
+	h := newHarness(t)
+	h.AddItems(t, test.Pods(
+		builder.ForPod("ns-1", "pod-1").ObjectMeta(builder.WithUID("uid-1")).Result(),
+	))
+	factory := &recordingDynamicFactory{DynamicFactory: h.restorer.dynamicFactory}
+	h.restorer.dynamicFactory = factory
+
+	warnings, errs := h.restorer.Restore(
+		&Request{
+			Log:          h.log,
+			Restore:      defaultRestore().Result(),
+			Backup:       defaultBackup().Result(),
+			BackupReader: test.NewTarWriter(t).AddItems("pods", builder.ForPod("ns-1", "pod-1").Result()).Done(),
+		},
+		nil,
+		nil,
+	)
+	assertEmptyResults(t, warnings, errs)
+
+	cached, err := factory.informers.ForResource(test.Pods().GVR()).Lister().ByNamespace("ns-1").Get("pod-1")
+	require.NoError(t, err)
+	pod := cached.(*unstructured.Unstructured)
+	assert.Equal(t, "uid-1", string(pod.GetUID()))
+	assert.NotContains(t, pod.GetLabels(), velerov1api.RestoreNameLabel)
 }
