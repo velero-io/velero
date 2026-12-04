@@ -20,12 +20,14 @@ import (
 	"errors"
 	"testing"
 
+	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	corev1api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
@@ -457,4 +459,52 @@ func Test_setDefaultBackupLocation(t *testing.T) {
 	// no default location created
 	err = setDefaultBackupLocation(t.Context(), c, "velero", "default", logrus.New())
 	assert.NoError(t, err)
+}
+
+func Test_markInProgressBackupsFailed_cleansUpVolumeSnapshots(t *testing.T) {
+	vscName := "vs-1-vsc"
+	labels := func(backup, uid string) map[string]string {
+		return map[string]string{velerov1api.BackupNameLabel: backup, velerov1api.BackupUIDLabel: uid}
+	}
+	c := velerotest.NewFakeControllerRuntimeClient(t,
+		&velerov1api.Backup{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "backup01", UID: "uid-1"},
+			Status:     velerov1api.BackupStatus{Phase: velerov1api.BackupPhaseInProgress},
+		},
+		&velerov1api.Backup{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "backup02", UID: "uid-2"},
+			Status:     velerov1api.BackupStatus{Phase: velerov1api.BackupPhaseCompleted},
+		},
+		&snapshotv1api.VolumeSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "vs-1", Labels: labels("backup01", "uid-1")},
+			Status:     &snapshotv1api.VolumeSnapshotStatus{BoundVolumeSnapshotContentName: &vscName},
+		},
+		&snapshotv1api.VolumeSnapshotContent{
+			ObjectMeta: metav1.ObjectMeta{Name: vscName},
+			Spec:       snapshotv1api.VolumeSnapshotContentSpec{DeletionPolicy: snapshotv1api.VolumeSnapshotContentRetain},
+		},
+		&snapshotv1api.VolumeSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "vs-2", Labels: labels("backup02", "uid-2")},
+		},
+		&snapshotv1api.VolumeSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "vs-3", Labels: labels("backup01", "other-uid")},
+		},
+	)
+
+	markInProgressBackupsFailed(t.Context(), c, "velero", velerotest.NewLogger(), metrics.NewServerMetrics())
+
+	backup01 := &velerov1api.Backup{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "velero", Name: "backup01"}, backup01))
+	assert.Equal(t, velerov1api.BackupPhaseFailed, backup01.Status.Phase)
+
+	// The failed backup's VolumeSnapshot goes, and its content is set to Delete so the storage snapshot goes too.
+	err := c.Get(t.Context(), client.ObjectKey{Namespace: "app", Name: "vs-1"}, &snapshotv1api.VolumeSnapshot{})
+	assert.True(t, apierrors.IsNotFound(err), "expected vs-1 to be deleted, got %v", err)
+	vsc := &snapshotv1api.VolumeSnapshotContent{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: vscName}, vsc))
+	assert.Equal(t, snapshotv1api.VolumeSnapshotContentDelete, vsc.Spec.DeletionPolicy)
+
+	// The completed backup's VolumeSnapshot and a same-named backup's from another installation stay.
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "app", Name: "vs-2"}, &snapshotv1api.VolumeSnapshot{}))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "app", Name: "vs-3"}, &snapshotv1api.VolumeSnapshot{}))
 }
