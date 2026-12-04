@@ -685,7 +685,7 @@ func (p *pvcRestoreItemAction) deleteExistingPVC(ctx context.Context, logger *lo
 	}
 
 	// set reclaim policy to retain
-	updatedPV, err := kube.SetPVReclaimPolicy(ctx, p.kubeClient.CoreV1(), pv, corev1api.PersistentVolumeReclaimRetain)
+	updatedPV, err := kube.RetainPVForInplaceRestore(ctx, p.kubeClient.CoreV1(), pv)
 	if err != nil {
 		return nil, errors.Wrapf(err, "fail to set PV reclaim policy to retain for PV %s", pv.Name)
 	}

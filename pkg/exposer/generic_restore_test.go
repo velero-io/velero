@@ -2442,3 +2442,60 @@ func TestGenericRestoreCleanUp(t *testing.T) {
 		})
 	}
 }
+
+func TestRebindVolumeSameModeInplaceReclaimPolicy(t *testing.T) {
+	modeFilesystem := corev1api.PersistentVolumeFilesystem
+
+	ownerObject := corev1api.ObjectReference{
+		Kind:       "Restore",
+		Namespace:  velerov1.DefaultNamespace,
+		Name:       "fake-restore",
+		UID:        "fake-uid",
+		APIVersion: velerov1.SchemeGroupVersion.String(),
+	}
+
+	targetPVC := &corev1api.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "fake-ns", Name: "fake-target-pvc"},
+		Spec:       corev1api.PersistentVolumeClaimSpec{VolumeMode: &modeFilesystem},
+	}
+
+	restorePVC := &corev1api.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: velerov1.DefaultNamespace, Name: "fake-restore"},
+		Spec:       corev1api.PersistentVolumeClaimSpec{VolumeName: "fake-existing-pv"},
+		Status:     corev1api.PersistentVolumeClaimStatus{Phase: corev1api.ClaimBound},
+	}
+
+	// existing PV of an in-place restore: already retained by the PVC RestoreItemAction
+	existingPV := &corev1api.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fake-existing-pv",
+			Annotations: map[string]string{
+				velerov1.InplaceRestoreOriginalReclaimPolicyAnnotation: string(corev1api.PersistentVolumeReclaimDelete),
+			},
+		},
+		Spec: corev1api.PersistentVolumeSpec{
+			PersistentVolumeReclaimPolicy: corev1api.PersistentVolumeReclaimRetain,
+			VolumeMode:                    &modeFilesystem,
+		},
+		Status: corev1api.PersistentVolumeStatus{Phase: corev1api.VolumeBound},
+	}
+
+	restorePod := &corev1api.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: velerov1.DefaultNamespace, Name: "fake-restore"},
+	}
+
+	fakeKubeClient := fake.NewSimpleClientset(targetPVC, restorePVC, existingPV, restorePod)
+	exposer := genericRestoreExposer{kubeClient: fakeKubeClient, log: velerotest.NewLogger()}
+
+	err := exposer.RebindVolume(t.Context(), ownerObject, GenericRestoreRebindVolumeParam{
+		TargetPVCName:    targetPVC.Name,
+		TargetNamespace:  targetPVC.Namespace,
+		OperationTimeout: time.Second,
+	})
+	require.NoError(t, err)
+
+	pv, err := fakeKubeClient.CoreV1().PersistentVolumes().Get(t.Context(), existingPV.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, corev1api.PersistentVolumeReclaimDelete, pv.Spec.PersistentVolumeReclaimPolicy)
+	assert.NotContains(t, pv.Annotations, velerov1.InplaceRestoreOriginalReclaimPolicyAnnotation)
+}
