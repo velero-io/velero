@@ -183,6 +183,10 @@ func download(
 		return err
 	}
 
+	// Preserve the stored object bytes; gzip artifacts are decoded explicitly below.
+	// An explicit header prevents the HTTP transport from transparently decompressing them.
+	httpReq.Header.Set("Accept-Encoding", "gzip")
+
 	if encryptionKey != "" {
 		httpReq.Header.Set("x-amz-server-side-encryption-customer-algorithm", "AES256")
 		httpReq.Header.Set("x-amz-server-side-encryption-customer-key", base64.StdEncoding.EncodeToString([]byte(encryptionKey)))
