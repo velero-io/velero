@@ -48,7 +48,7 @@ func CleanupBackupVolumeGroupSnapshots(ctx context.Context, backup *velerov1.Bac
 		}
 		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "listing backup VolumeGroupSnapshots"))
 	}
-	contents, err := ListVGSC(ctx, client, map[string]string{velerov1.BackupUIDLabel: string(backup.UID)})
+	contents, err := ListVGSC(ctx, client, crclient.MatchingLabels{velerov1.BackupUIDLabel: string(backup.UID)})
 	if err != nil && !errors.Is(err, ErrVGSAPINotAvailable) {
 		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "listing backup VolumeGroupSnapshotContents"))
 	}

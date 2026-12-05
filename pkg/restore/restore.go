@@ -2597,7 +2597,9 @@ func addRestoreLabels(obj metav1.Object, restoreName, backupName string) {
 	}
 
 	labels[velerov1api.BackupNameLabel] = label.GetValidName(backupName)
-	labels[velerov1api.RestoreNameLabel] = label.GetValidName(restoreName)
+	for key, value := range label.NewLabelsForRestore(restoreName) {
+		labels[key] = value
+	}
 
 	obj.SetLabels(labels)
 }

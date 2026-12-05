@@ -1310,7 +1310,7 @@ func TestCleanupStubVGSC(t *testing.T) {
 				assert.True(t, warnings.IsEmpty(), "expected no warnings")
 			}
 
-			remainingList, err := csiutil.ListVGSC(t.Context(), crClient, nil)
+			remainingList, err := csiutil.ListVGSC(t.Context(), crClient)
 			require.NoError(t, err)
 			assert.Len(t, remainingList.Items, tc.expectedRemaining)
 

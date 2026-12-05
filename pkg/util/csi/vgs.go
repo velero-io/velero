@@ -253,18 +253,14 @@ func GetVGSC(ctx context.Context, c client.Client, name string) (*volumegroupsna
 	return out, nil
 }
 
-// ListVGSC lists VolumeGroupSnapshotContents matching the given labels.
-func ListVGSC(ctx context.Context, c client.Client, matchLabels map[string]string) (*volumegroupsnapshotv1.VolumeGroupSnapshotContentList, error) {
+// ListVGSC lists VolumeGroupSnapshotContents using the supplied list options.
+func ListVGSC(ctx context.Context, c client.Client, opts ...client.ListOption) (*volumegroupsnapshotv1.VolumeGroupSnapshotContentList, error) {
 	gv, err := ResolveVGSGroupVersion(c.RESTMapper())
 	if err != nil {
 		return nil, err
 	}
 	ul := &unstructured.UnstructuredList{}
 	ul.SetGroupVersionKind(gv.WithKind(kindVGSContentList))
-	var opts []client.ListOption
-	if len(matchLabels) > 0 {
-		opts = append(opts, client.MatchingLabels(matchLabels))
-	}
 	if err := c.List(ctx, ul, opts...); err != nil {
 		return nil, err
 	}
