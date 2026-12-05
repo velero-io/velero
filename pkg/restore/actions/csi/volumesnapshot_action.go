@@ -142,10 +142,8 @@ func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 
 	vgsc := &volumegroupsnapshotv1.VolumeGroupSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: vgscName,
-			Labels: map[string]string{
-				velerov1api.RestoreNameLabel: label.GetValidName(restore.Name),
-			},
+			Name:        vgscName,
+			Labels:      label.NewLabelsForRestore(restore.Name),
 			Annotations: vgscAnnotations,
 		},
 		Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
