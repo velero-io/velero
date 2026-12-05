@@ -52,7 +52,7 @@ const (
 	defaultMaxConcurrentK8SConnections = 30
 	defaultDisableInformerCache        = false
 
-	DefaultItemBlockWorkerCount = 1
+	DefaultItemBlockWorkerCount = 4
 	DefaultConcurrentBackups    = 1
 )
 
@@ -278,13 +278,13 @@ func (c *Config) BindFlags(flags *pflag.FlagSet) {
 		&c.ItemBlockWorkerCount,
 		"item-block-worker-count",
 		c.ItemBlockWorkerCount,
-		"Number of worker threads to process ItemBlocks. Default is one. Optional.",
+		fmt.Sprintf("Number of worker threads to process ItemBlocks. Default is %d. Optional.", DefaultItemBlockWorkerCount),
 	)
 	flags.IntVar(
 		&c.ConcurrentBackups,
 		"concurrent-backups",
 		c.ConcurrentBackups,
-		"Number of backups to process concurrently. Default is one. Optional.",
+		fmt.Sprintf("Number of backups to process concurrently. Default is %d. Optional.", DefaultConcurrentBackups),
 	)
 	flags.StringVar(
 		&c.GlobalBackupVolumePoliciesConfigMap,
