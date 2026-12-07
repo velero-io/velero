@@ -36,6 +36,7 @@ import (
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/client"
 	"github.com/velero-io/velero/pkg/kuberesource"
+	"github.com/velero-io/velero/pkg/label"
 	plugincommon "github.com/velero-io/velero/pkg/plugin/framework/common"
 	"github.com/velero-io/velero/pkg/plugin/velero"
 	"github.com/velero-io/velero/pkg/util"
@@ -143,7 +144,7 @@ func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 		ObjectMeta: metav1.ObjectMeta{
 			Name: vgscName,
 			Labels: map[string]string{
-				velerov1api.RestoreNameLabel: restore.Name,
+				velerov1api.RestoreNameLabel: label.GetValidName(restore.Name),
 			},
 			Annotations: vgscAnnotations,
 		},
