@@ -186,6 +186,7 @@ func TestBackupOldResourceFiltering(t *testing.T) {
 		backup       *velerov1.Backup
 		apiResources []*test.APIResource
 		want         []string
+		wantErr      string
 		actions      []biav2.BackupItemAction
 	}{
 		{
@@ -657,7 +658,7 @@ func TestBackupOldResourceFiltering(t *testing.T) {
 			},
 		},
 		{
-			name: "wildcard excludes are ignored",
+			name: "wildcard excludes return an error",
 			backup: defaultBackup().
 				ExcludedResources("*").
 				Result(),
@@ -671,16 +672,7 @@ func TestBackupOldResourceFiltering(t *testing.T) {
 					builder.ForDeployment("zoo", "raz").Result(),
 				),
 			},
-			want: []string{
-				"resources/pods/namespaces/foo/bar.json",
-				"resources/pods/namespaces/zoo/raz.json",
-				"resources/deployments.apps/namespaces/foo/bar.json",
-				"resources/deployments.apps/namespaces/zoo/raz.json",
-				"resources/pods/v1-preferredversion/namespaces/foo/bar.json",
-				"resources/pods/v1-preferredversion/namespaces/zoo/raz.json",
-				"resources/deployments.apps/v1-preferredversion/namespaces/foo/bar.json",
-				"resources/deployments.apps/v1-preferredversion/namespaces/zoo/raz.json",
-			},
+			wantErr: "excludes list cannot contain '*'",
 		},
 		{
 			name: "unresolvable included resources are ignored",
@@ -894,7 +886,13 @@ func TestBackupOldResourceFiltering(t *testing.T) {
 				h.addItems(t, resource)
 			}
 
-			h.backupper.Backup(h.log, req, backupFile, tc.actions, nil, nil)
+			err := h.backupper.Backup(h.log, req, backupFile, tc.actions, nil, nil)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				assert.Nil(t, req.ResourceIncludesExcludes)
+				return
+			}
+			require.NoError(t, err)
 
 			assertTarballContents(t, backupFile, append(tc.want, "metadata/version")...)
 		})
@@ -6628,4 +6626,15 @@ func TestGetNamespaceFilter_CacheBypass(t *testing.T) {
 	// Since NamespacedFilterMap is empty, this would normally return nil,
 	// but the cache should return our cachedFilter.
 	assert.Same(t, cachedFilter, req.GetNamespaceFilter("cached-ns"))
+}
+
+func TestGetResourceHookExcludeWildcardError(t *testing.T) {
+	helper := test.NewFakeDiscoveryHelper(false, map[schema.GroupVersionResource]schema.GroupVersionResource{})
+	hookSpec := velerov1.BackupResourceHookSpec{
+		Name:              "hook-with-wildcard-exclude",
+		ExcludedResources: []string{"*"},
+	}
+
+	_, err := getResourceHook(hookSpec, helper)
+	require.ErrorContains(t, err, "excludes list cannot contain '*'")
 }
