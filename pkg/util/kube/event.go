@@ -123,7 +123,7 @@ func (er *eventRecorder) EndingEvent(object runtime.Object, warning bool, reason
 	er.lock.Unlock()
 
 	if sentinelEvent != "" {
-		er.Event(object, false, sentinelEvent, sentinelEvent)
+		er.Event(object, false, sentinelEvent, "%s", sentinelEvent)
 	} else {
 		er.log.Warn("More than one ending events, ignore")
 	}
