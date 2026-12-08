@@ -46,8 +46,9 @@ import (
 	"github.com/velero-io/velero/pkg/util/encode"
 )
 
-// objectStorageBackoff retries object storage writes (PutBackupMetadata,
-// PutBackupContents, and the restore finalizer's PutRestoreResults). Bounded
+// objectStorageBackoff retries object storage operations (PutBackupMetadata,
+// PutBackupContents, and the restore finalizer's PutRestoreVolumeInfo and
+// GetRestoreResults/PutRestoreResults). Bounded
 // (Steps) so a persistent failure surfaces as an error within a bounded time
 // rather than retrying forever; see the retry call sites below and in
 // restore_finalizer_controller.go for rationale. Var (not const) so tests can

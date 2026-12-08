@@ -241,29 +241,27 @@ func (r *restoreFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 func (r *restoreFinalizerReconciler) updateResults(backupStore persistence.BackupStore, restore *velerov1api.Restore, newWarnings *results.Result, newErrs *results.Result) error {
-	originResults, err := backupStore.GetRestoreResults(restore.Name)
-	if err != nil {
-		return errors.Wrap(err, "error getting restore results")
-	}
-	warnings := originResults["warnings"]
-	errs := originResults["errors"]
-	warnings.Merge(newWarnings)
-	errs.Merge(newErrs)
-
-	m := map[string]results.Result{
-		"warnings": warnings,
-		"errors":   errs,
-	}
-	// Retry with objectStorageBackoff so a transient object storage error does not
-	// fail the restore, while a persistent one (e.g. the bucket is over quota) is
-	// reported within a bounded time instead of blocking the reconcile.
-	if err := retry.OnError(objectStorageBackoff, func(err error) bool { return err != nil },
-		func() error { return putResults(restore, m, backupStore) },
-	); err != nil {
-		return errors.Wrap(err, "error putting restore results")
-	}
-
-	return nil
+	// Retry the complete read/merge/write operation within one bounded backoff.
+	return retry.OnError(objectStorageBackoff, func(err error) bool { return err != nil }, func() error {
+		originResults, err := backupStore.GetRestoreResults(restore.Name)
+		if err != nil {
+			return errors.Wrap(err, "error getting restore results")
+		}
+		// Build fresh results so retries never append to a previous attempt's data.
+		var warnings, errs results.Result
+		oldWarnings, oldErrs := originResults["warnings"], originResults["errors"]
+		warnings.Merge(&oldWarnings)
+		warnings.Merge(newWarnings)
+		errs.Merge(&oldErrs)
+		errs.Merge(newErrs)
+		if err := putResults(restore, map[string]results.Result{
+			"warnings": warnings,
+			"errors":   errs,
+		}, backupStore); err != nil {
+			return errors.Wrap(err, "error putting restore results")
+		}
+		return nil
+	})
 }
 
 func (r *restoreFinalizerReconciler) finishProcessing(restorePhase velerov1api.RestorePhase, restore *velerov1api.Restore, original *velerov1api.Restore) error {
