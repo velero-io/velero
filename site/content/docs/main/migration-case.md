@@ -21,15 +21,22 @@ Before migrating you should consider the following,
 
 This scenario uses the [AWS plugin](https://github.com/velero-io/velero-plugin-for-aws) to migrate resources and EBS volume snapshots between two clusters in the same AWS region. Follow the plugin's AWS setup instructions to prepare the S3 bucket and credentials. Use credentials on the destination that can access the source bucket and restore its EBS snapshots.
 
-These commands use the Velero v1.19.0 CLI and AWS plugin v1.15.0. If you use a different Velero release, choose the corresponding AWS plugin version from the [compatibility matrix](https://github.com/velero-io/velero-plugin-for-aws#compatibility). Replace the bucket name, region, and credentials file paths with your own values.
+Choose a supported Velero release and a matching AWS plugin release from the [compatibility matrix](https://github.com/velero-io/velero-plugin-for-aws#compatibility). Use the CLI for the chosen Velero release. In each shell where you run an install command, set these variables to the full version tags, including the leading `v`.
+
+```bash
+VELERO_VERSION=vX.Y.Z
+AWS_PLUGIN_VERSION=vA.B.C
+```
+
+Replace the bucket name, region, and credentials file paths with your own values.
 
 1. On Cluster 1, install Velero with a backup storage location and a volume snapshot location.
 
     ```bash
     velero install \
         --provider aws \
-        --image velero/velero:v1.19.0 \
-        --plugins velero/velero-plugin-for-aws:v1.15.0 \
+        --image "velero/velero:${VELERO_VERSION}" \
+        --plugins "velero/velero-plugin-for-aws:${AWS_PLUGIN_VERSION}" \
         --bucket velero-migration-demo \
         --secret-file ./aws-credentials-cluster1 \
         --backup-location-config region=us-east-2 \
@@ -55,8 +62,8 @@ These commands use the Velero v1.19.0 CLI and AWS plugin v1.15.0. If you use a d
     ```bash
     velero install \
         --provider aws \
-        --image velero/velero:v1.19.0 \
-        --plugins velero/velero-plugin-for-aws:v1.15.0 \
+        --image "velero/velero:${VELERO_VERSION}" \
+        --plugins "velero/velero-plugin-for-aws:${AWS_PLUGIN_VERSION}" \
         --secret-file ./aws-credentials-cluster2 \
         --snapshot-location-config region=us-east-2 \
         --no-default-backup-location \
