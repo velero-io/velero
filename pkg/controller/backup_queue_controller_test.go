@@ -402,4 +402,42 @@ func TestBackupQueueReconcilerConcurrencyWarning(t *testing.T) {
 		assert.Empty(t, countLogEntriesByLevel(hook, logrus.WarnLevel))
 		assert.NotEmpty(t, countLogEntriesByLevel(hook, logrus.InfoLevel))
 	})
+
+	t.Run("tracks by UID, lazily initializes map, and prunes entries for backups no longer queued", func(t *testing.T) {
+		running := builder.ForBackup(velerov1api.DefaultNamespace, "backup-running").Phase(velerov1api.BackupPhaseInProgress).Result()
+		queued1 := builder.ForBackup(velerov1api.DefaultNamespace, "backup-queued-1").Phase(velerov1api.BackupPhaseQueued).QueuePosition(1).Result()
+		queued1.UID = types.UID("uid-queued-1")
+		queued2 := builder.ForBackup(velerov1api.DefaultNamespace, "backup-queued-2").Phase(velerov1api.BackupPhaseQueued).QueuePosition(2).Result()
+		queued2.UID = types.UID("uid-queued-2")
+
+		backupTracker := NewBackupTracker()
+		backupTracker.Add(running.Namespace, running.Name)
+
+		fakeClient := velerotest.NewFakeControllerRuntimeClient(t, running, queued1, queued2)
+		logger, hook := logrustest.NewNullLogger()
+		// Construct with nil warnedQueued to exercise lazy map initialization.
+		r := &backupQueueReconciler{
+			Client:            fakeClient,
+			Scheme:            scheme,
+			logger:            logger,
+			concurrentBackups: 1,
+			backupTracker:     backupTracker,
+		}
+
+		req1 := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: queued1.Namespace, Name: queued1.Name}}
+		_, err := r.Reconcile(t.Context(), req1)
+		require.NoError(t, err)
+		require.Len(t, countLogEntriesByLevel(hook, logrus.WarnLevel), 1)
+		assert.Contains(t, r.warnedQueued, string(queued1.UID))
+
+		// Remove queued1 from the Queued phase without going through dequeue/clearQueuedWarning.
+		require.NoError(t, fakeClient.Delete(t.Context(), queued1))
+
+		req2 := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: queued2.Namespace, Name: queued2.Name}}
+		_, err = r.Reconcile(t.Context(), req2)
+		require.NoError(t, err)
+		assert.Len(t, countLogEntriesByLevel(hook, logrus.WarnLevel), 2)
+		assert.NotContains(t, r.warnedQueued, string(queued1.UID))
+		assert.Contains(t, r.warnedQueued, string(queued2.UID))
+	})
 }
