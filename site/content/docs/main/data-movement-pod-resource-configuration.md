@@ -203,6 +203,20 @@ The configurations work for DataUpload, DataDownload, PodVolumeBackup, and PodVo
 }
 ```
 
+#### Cluster Autoscaler scale-down
+
+Evicting a data mover pod during Cluster Autoscaler scale-down can interrupt the transfer and leave a backup in the `PartiallyFailed` phase. Set the [`cluster-autoscaler.kubernetes.io/safe-to-evict` annotation](https://kubernetes.io/docs/reference/labels-annotations-taints/#cluster-autoscaler-kubernetes-io-safe-to-evict) to `"false"` in the [node-agent ConfigMap](supported-configmaps/node-agent-configmap.md#pod-annotations-configuration-podannotations) to keep Cluster Autoscaler from evicting data mover pods during scale-down.
+
+```json
+{
+  "podAnnotations": {
+    "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
+  }
+}
+```
+
+Add this entry to any annotations you already configure in `podAnnotations`, and include any third-party annotations your data mover pods need. Restart the node-agent after updating its ConfigMap so it reads the new configuration.
+
 ## Related Documentation
 
 - [Node-agent Configuration](supported-configmaps/node-agent-configmap.md) - Complete reference for all configuration options
