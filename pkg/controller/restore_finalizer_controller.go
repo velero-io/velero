@@ -45,6 +45,7 @@ import (
 	serverconfig "github.com/velero-io/velero/pkg/cmd/server/config"
 	"github.com/velero-io/velero/pkg/constant"
 	"github.com/velero-io/velero/pkg/itemoperation"
+	"github.com/velero-io/velero/pkg/label"
 	"github.com/velero-io/velero/pkg/metrics"
 	"github.com/velero-io/velero/pkg/persistence"
 	"github.com/velero-io/velero/pkg/plugin/clientmgmt"
@@ -499,7 +500,7 @@ func (ctx *finalizerContext) cleanupStubVGSC() (warnings results.Result) {
 	vgscList, err := csiutil.ListVGSC(
 		context.Background(),
 		ctx.crClient,
-		map[string]string{velerov1api.RestoreNameLabel: ctx.restore.Name},
+		label.NewLabelsForRestore(ctx.restore.Name),
 	)
 	if err != nil {
 		if errors.Is(err, csiutil.ErrVGSAPINotAvailable) {
@@ -536,7 +537,7 @@ func (ctx *finalizerContext) cleanupStubVGSC() (warnings results.Result) {
 			log.Infof("waiting for %d related VolumeSnapshotContents to become ReadyToUse", len(snapshotHandles))
 			err := wait.PollUntilContextTimeout(context.Background(), 10*time.Second, ctx.resourceTimeout, true, func(context.Context) (bool, error) {
 				vscList := &snapshotv1api.VolumeSnapshotContentList{}
-				if err := ctx.crClient.List(context.Background(), vscList, client.MatchingLabels{velerov1api.RestoreNameLabel: ctx.restore.Name}); err != nil {
+				if err := ctx.crClient.List(context.Background(), vscList, client.MatchingLabelsSelector{Selector: label.NewSelectorForRestore(ctx.restore.Name)}); err != nil {
 					log.WithError(err).Warn("failed to list VolumeSnapshotContents")
 					return false, nil
 				}
@@ -596,7 +597,7 @@ func needPatch(newPV *corev1api.PersistentVolume, pvInfo *volume.PVInfo) bool {
 
 func (ctx *finalizerContext) updateVolumeInfos() (errs results.Result) {
 	dataDownloads := &velerov2alpha1.DataDownloadList{}
-	if err := ctx.crClient.List(context.Background(), dataDownloads, client.InNamespace(ctx.restore.Namespace), client.MatchingLabels{velerov1api.RestoreNameLabel: ctx.restore.Name}); err != nil {
+	if err := ctx.crClient.List(context.Background(), dataDownloads, client.InNamespace(ctx.restore.Namespace), client.MatchingLabelsSelector{Selector: label.NewSelectorForRestore(ctx.restore.Name)}); err != nil {
 		errs.Add("cluster", errors.Wrapf(err, "failed to list data downloads of restore %s", ctx.restore.Name))
 		return errs
 	}
