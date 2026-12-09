@@ -3,11 +3,11 @@ package volumehelper
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -21,8 +21,6 @@ import (
 	podvolumeutil "github.com/velero-io/velero/pkg/util/podvolume"
 	vhutil "github.com/velero-io/velero/pkg/util/volumehelper"
 )
-
-var errGetPVForPVC = errors.New("fail to get PV for PVC")
 
 type volumeHelperImpl struct {
 	volumePolicy             *resourcepolicies.Policies
@@ -146,100 +144,89 @@ func NewVolumeHelperImplWithCache(
 	}, nil
 }
 
-func (v *volumeHelperImpl) getPVAndMatchAction(obj runtime.Unstructured, groupResource schema.GroupResource) (*resourcepolicies.Action, *corev1api.PersistentVolume, error) {
-	pvc := new(corev1api.PersistentVolumeClaim)
-	pv := new(corev1api.PersistentVolume)
-	var err error
-	var getPVErr error
-
-	if groupResource == kuberesource.PersistentVolumeClaims {
-		if err = runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), &pvc); err != nil {
-			v.logger.WithError(err).Warn("fail to convert unstructured into PVC")
+// resolveObjects retains claim metadata for PV inputs too, so PVC conditions have
+// the same meaning in outer processing and in the data mover plugin.
+func (v *volumeHelperImpl) resolveObjects(obj runtime.Unstructured, gr schema.GroupResource) (*corev1api.PersistentVolume, *corev1api.PersistentVolumeClaim, error) {
+	var pv *corev1api.PersistentVolume
+	var pvc *corev1api.PersistentVolumeClaim
+	switch gr {
+	case kuberesource.PersistentVolumeClaims:
+		if kind, _ := obj.UnstructuredContent()["kind"].(string); kind != "" && kind != "PersistentVolumeClaim" {
+			return nil, nil, fmt.Errorf("expected PVC, got %s", kind)
+		}
+		pvc = new(corev1api.PersistentVolumeClaim)
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), pvc); err != nil {
 			return nil, nil, err
 		}
-
-		pv, err = kubeutil.GetPVForPVC(pvc, v.client)
+		if pvc.Name == "" {
+			return nil, nil, fmt.Errorf("PVC name is required")
+		}
+		var err error
+		pv, err = kubeutil.GetPVForVolumePolicy(pvc, v.client)
 		if err != nil {
-			v.logger.WithError(err).Warnf("failed to get PV for PVC %s", pvc.Namespace+"/"+pvc.Name)
-			getPVErr = fmt.Errorf("fail to get PV for PVC %s: %w", pvc.Namespace+"/"+pvc.Name, errGetPVForPVC)
-		}
-	} else if groupResource == kuberesource.PersistentVolumes {
-		if err = runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), &pv); err != nil {
-			v.logger.WithError(err).Warn("fail to convert unstructured into PV")
 			return nil, nil, err
+		}
+	case kuberesource.PersistentVolumes:
+		pv = new(corev1api.PersistentVolume)
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), pv); err != nil {
+			return nil, nil, err
+		}
+		if v.volumePolicy != nil && pv.Spec.ClaimRef != nil {
+			pvc = new(corev1api.PersistentVolumeClaim)
+			if err := v.client.Get(context.TODO(), crclient.ObjectKey{Namespace: pv.Spec.ClaimRef.Namespace, Name: pv.Spec.ClaimRef.Name}, pvc); err != nil {
+				// A PV may outlive its claim. Absence is different from an unreadable
+				// assigned PV: there is no live PVC metadata to match in this case.
+				if !apierrors.IsNotFound(err) {
+					return nil, nil, err
+				}
+				pvc = nil
+			}
+		}
+	default:
+		return nil, nil, fmt.Errorf("unsupported volume resource %s", gr)
+	}
+	return pv, pvc, nil
+}
+
+func (v *volumeHelperImpl) ResolveVolumePolicy(pv *corev1api.PersistentVolume, pvc *corev1api.PersistentVolumeClaim, movement bool) (*vhutil.VolumePolicyResolution, error) {
+	if pv == nil && pvc != nil {
+		var err error
+		pv, err = kubeutil.GetPVForVolumePolicy(pvc, v.client)
+		if err != nil {
+			return nil, err
 		}
 	}
+	return v.volumePolicy.ResolveVolumePolicy(resourcepolicies.NewVolumeFilterData(pv, nil, pvc), movement)
+}
 
-	if v.volumePolicy != nil {
-		vfd := resourcepolicies.NewVolumeFilterData(pv, nil, pvc)
-		action, err := v.volumePolicy.GetMatchAction(vfd)
-		if err != nil {
-			v.logger.WithError(err).Warnf("fail to get VolumePolicy match action for %+v", vfd)
-			return nil, nil, err
-		}
-
-		return action, pv, getPVErr
+func (v *volumeHelperImpl) getPVAndMatchAction(obj runtime.Unstructured, gr schema.GroupResource) (*resourcepolicies.Action, *corev1api.PersistentVolume, error) {
+	pv, pvc, err := v.resolveObjects(obj, gr)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	return nil, pv, getPVErr
+	if v.volumePolicy == nil {
+		return nil, pv, nil
+	}
+	action, err := v.volumePolicy.GetMatchAction(resourcepolicies.NewVolumeFilterData(pv, nil, pvc))
+	return action, pv, err
 }
 
 func (v *volumeHelperImpl) ShouldPerformSnapshot(obj runtime.Unstructured, groupResource schema.GroupResource) (bool, error) {
-	// check if volume policy exists and also check if the object(pv/pvc) fits a volume policy criteria and see if the associated action is snapshot
-	// if it is not snapshot then skip the code path for snapshotting the PV/PVC
-	pvc := new(corev1api.PersistentVolumeClaim)
-	pv := new(corev1api.PersistentVolume)
-	var err error
-
-	var pvNotFoundErr error
-	if groupResource == kuberesource.PersistentVolumeClaims {
-		if err = runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), &pvc); err != nil {
-			v.logger.WithError(err).Error("fail to convert unstructured into PVC")
-			return false, err
-		}
-
-		pv, err = kubeutil.GetPVForPVC(pvc, v.client)
-		if err != nil {
-			// Any error means PV not available - save to return later if no policy matches
-			v.logger.Debugf("PV not found for PVC %s: %v", pvc.Namespace+"/"+pvc.Name, err)
-			pvNotFoundErr = err
-			pv = nil
-		}
+	pv, pvc, err := v.resolveObjects(obj, groupResource)
+	if err != nil {
+		return false, err
 	}
-
-	if groupResource == kuberesource.PersistentVolumes {
-		if err = runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), &pv); err != nil {
-			v.logger.WithError(err).Error("fail to convert unstructured into PV")
-			return false, err
-		}
-	}
-
 	if v.volumePolicy != nil {
-		vfd := resourcepolicies.NewVolumeFilterData(pv, nil, pvc)
-		action, err := v.volumePolicy.GetMatchAction(vfd)
+		decision, err := v.volumePolicy.ResolveVolumePolicy(resourcepolicies.NewVolumeFilterData(pv, nil, pvc), false)
 		if err != nil {
-			v.logger.WithError(err).Errorf("fail to get VolumePolicy match action for %+v", vfd)
 			return false, err
 		}
-
-		// If there is a match action, and the action type is snapshot, return true,
-		// or the action type is not snapshot, then return false.
-		// If there is no match action, go on to the next check.
-		if action != nil {
-			if action.Type == resourcepolicies.Snapshot {
-				v.logger.Infof("performing snapshot action for %+v", vfd)
-				return true, nil
-			} else {
-				v.logger.Infof("Skip snapshot action for %+v as the action type is %s", vfd, action.Type)
-				return false, nil
-			}
+		if decision.Matched {
+			return decision.Action == string(resourcepolicies.Snapshot), nil
 		}
 	}
-
-	// If resource is PVC, and PV is nil (e.g., Pending/Lost PVC with no matching policy), return the original error
-	if groupResource == kuberesource.PersistentVolumeClaims && pv == nil && pvNotFoundErr != nil {
-		v.logger.WithError(pvNotFoundErr).Errorf("fail to get PV for PVC %s", pvc.Namespace+"/"+pvc.Name)
-		return false, pvNotFoundErr
+	if pv == nil {
+		return false, fmt.Errorf("PVC %s/%s has no volume backing this claim", pvc.Namespace, pvc.Name)
 	}
 
 	// If this PV is claimed, see if we've already taken a (pod volume backup)
@@ -285,56 +272,29 @@ func (v volumeHelperImpl) ShouldPerformFSBackup(volume corev1api.Volume, pod cor
 		return false, nil
 	}
 
-	var pvNotFoundErr error
 	if v.volumePolicy != nil {
-		var resource any
+		var pv *corev1api.PersistentVolume
+		var pvc *corev1api.PersistentVolumeClaim
 		var err error
-		resource = &volume
-		var pvc = &corev1api.PersistentVolumeClaim{}
-		if volume.VolumeSource.PersistentVolumeClaim != nil {
+		if volume.PersistentVolumeClaim != nil {
 			pvc, err = kubeutil.GetPVCForPodVolume(&volume, &pod, v.client)
 			if err != nil {
-				v.logger.WithError(err).Errorf("fail to get PVC for pod %s", pod.Namespace+"/"+pod.Name)
 				return false, err
 			}
-			pvResource, err := kubeutil.GetPVForPVC(pvc, v.client)
+			pv, err = kubeutil.GetPVForVolumePolicy(pvc, v.client)
 			if err != nil {
-				// Any error means PV not available - save to return later if no policy matches
-				v.logger.Debugf("PV not found for PVC %s: %v", pvc.Namespace+"/"+pvc.Name, err)
-				pvNotFoundErr = err
-			} else {
-				resource = pvResource
+				return false, err
 			}
 		}
-
-		pv, podVolume, err := v.getVolumeFromResource(resource)
+		decision, err := v.volumePolicy.ResolveVolumePolicy(resourcepolicies.NewVolumeFilterData(pv, &volume, pvc), false)
 		if err != nil {
 			return false, err
 		}
-
-		vfd := resourcepolicies.NewVolumeFilterData(pv, podVolume, pvc)
-		action, err := v.volumePolicy.GetMatchAction(vfd)
-		if err != nil {
-			v.logger.WithError(err).Error("fail to get VolumePolicy match action for volume")
-			return false, err
+		if decision.Matched {
+			return decision.Action == string(resourcepolicies.FSBackup), nil
 		}
-
-		if action != nil {
-			if action.Type == resourcepolicies.FSBackup {
-				v.logger.Infof("Perform fs-backup action for volume %s of pod %s due to volume policy match",
-					volume.Name, pod.Namespace+"/"+pod.Name)
-				return true, nil
-			} else {
-				v.logger.Infof("Skip fs-backup action for volume %s for pod %s because the action type is %s",
-					volume.Name, pod.Namespace+"/"+pod.Name, action.Type)
-				return false, nil
-			}
-		}
-
-		// If no policy matched and PV was not found, return the original error
-		if pvNotFoundErr != nil {
-			v.logger.WithError(pvNotFoundErr).Errorf("fail to get PV for PVC %s", pvc.Namespace+"/"+pvc.Name)
-			return false, pvNotFoundErr
+		if pvc != nil && pv == nil {
+			return false, fmt.Errorf("PVC %s/%s has no volume backing this claim", pvc.Namespace, pvc.Name)
 		}
 	}
 
@@ -377,8 +337,8 @@ func (v volumeHelperImpl) shouldPerformFSBackupLegacy(
 }
 
 func (v *volumeHelperImpl) ShouldPerformCustomAction(obj runtime.Unstructured, groupResource schema.GroupResource, matchParams map[string]any) (bool, error) {
-	action, pv, err := v.getPVAndMatchAction(obj, groupResource)
-	if err != nil && !errors.Is(err, errGetPVForPVC) {
+	action, _, err := v.getPVAndMatchAction(obj, groupResource)
+	if err != nil {
 		return false, err
 	}
 
@@ -409,10 +369,6 @@ func (v *volumeHelperImpl) ShouldPerformCustomAction(obj runtime.Unstructured, g
 		}
 	}
 
-	if (groupResource == kuberesource.PersistentVolumeClaims) && (pv == nil) && errors.Is(err, errGetPVForPVC) {
-		return false, nil
-	}
-
 	v.logger.Infof("skipping custom action for %s: %s due to no matching volume policy",
 		groupResource.String(), metadata.GetNamespace()+"/"+metadata.GetName())
 	return false, nil
@@ -422,10 +378,6 @@ func (v *volumeHelperImpl) ShouldPerformCustomAction(obj runtime.Unstructured, g
 func (v *volumeHelperImpl) GetActionParameters(obj runtime.Unstructured, groupResource schema.GroupResource) (bool, string, map[string]any, error) {
 	action, _, err := v.getPVAndMatchAction(obj, groupResource)
 	if err != nil {
-		if errors.Is(err, errGetPVForPVC) {
-			return false, "", nil, nil
-		}
-
 		return false, "", nil, err
 	}
 
@@ -463,38 +415,17 @@ func (v *volumeHelperImpl) GetSnapshotClass(obj runtime.Unstructured, groupResou
 }
 
 func (v *volumeHelperImpl) shouldIncludeVolumeInBackup(vol corev1api.Volume, pod corev1api.Pod) bool {
+	if !vhutil.IsPodVolumeDataSource(vol) {
+		return false
+	}
 	includeVolumeInBackup := true
-	// cannot backup hostpath volumes as they are not mounted into /var/lib/kubelet/pods
-	// and therefore not accessible to the node agent daemon set.
-	if vol.HostPath != nil {
-		includeVolumeInBackup = false
-	}
-	// don't backup volumes mounting secrets. Secrets will be backed up separately.
-	if vol.Secret != nil {
-		includeVolumeInBackup = false
-	}
-	// don't backup volumes mounting ConfigMaps. ConfigMaps will be backed up separately.
-	if vol.ConfigMap != nil {
-		includeVolumeInBackup = false
-	}
-	// don't backup volumes mounted as projected volumes, all data in those come from kube state.
-	if vol.Projected != nil {
-		includeVolumeInBackup = false
-	}
-	// don't backup DownwardAPI volumes, all data in those come from kube state.
-	if vol.DownwardAPI != nil {
-		includeVolumeInBackup = false
-	}
+
 	if vol.PersistentVolumeClaim != nil {
 		if v.backupExcludePVC {
 			if v.pvcMustInclusionTracker == nil || !v.pvcMustInclusionTracker.IsPVCIncluded(pod.Namespace, vol.PersistentVolumeClaim.ClaimName) {
 				includeVolumeInBackup = false
 			}
 		}
-	}
-	// don't include volumes that mount the default service account token.
-	if strings.HasPrefix(vol.Name, "default-token") {
-		includeVolumeInBackup = false
 	}
 	return includeVolumeInBackup
 }
@@ -508,6 +439,8 @@ func (v *volumeHelperImpl) getVolumeFromResource(resource any) (*corev1api.Persi
 	return nil, nil, fmt.Errorf("resource is not a PersistentVolume or Volume")
 }
 
+// Deprecated: backup preparation must use ResolveVolumePolicy so lookup errors
+// cannot be mistaken for an absent policy mover.
 func (v *volumeHelperImpl) GetDataMoverFromActionParameters(obj runtime.Unstructured, groupResource schema.GroupResource) string {
 	action, _, err := v.getPVAndMatchAction(obj, groupResource)
 	if err != nil {
@@ -533,4 +466,26 @@ func (v *volumeHelperImpl) GetDataMoverFromActionParameters(obj runtime.Unstruct
 	v.logger.Debugf("no matching volume policy found for %s: %s, no data mover parameter to return",
 		groupResource.String(), metadata.GetNamespace()+"/"+metadata.GetName())
 	return ""
+}
+
+func (v *volumeHelperImpl) GetEffectiveExclude(obj runtime.Unstructured, gr schema.GroupResource, movement bool) ([]string, bool, error) {
+	if v.volumePolicy == nil {
+		return nil, false, nil
+	}
+	pv, pvc, err := v.resolveObjects(obj, gr)
+	if err != nil {
+		return nil, false, err
+	}
+	decision, err := v.volumePolicy.ResolveVolumePolicy(resourcepolicies.NewVolumeFilterData(pv, nil, pvc), movement)
+	if err != nil {
+		return nil, false, err
+	}
+	if decision.IgnoreReason != "" {
+		metadata, err := meta.Accessor(obj)
+		if err != nil {
+			return nil, false, err
+		}
+		v.logger.WithField("exclude", decision.ResolvedPatterns).Warnf("Volume policy exclude patterns are ignored for %s %s/%s: %s", gr.Resource, metadata.GetNamespace(), metadata.GetName(), decision.IgnoreReason)
+	}
+	return decision.Patterns, decision.Dropped, nil
 }

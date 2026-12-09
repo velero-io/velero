@@ -53,6 +53,7 @@ import (
 	"github.com/velero-io/velero/pkg/podvolume"
 	"github.com/velero-io/velero/pkg/util/boolptr"
 	csiutil "github.com/velero-io/velero/pkg/util/csi"
+	kubeutil "github.com/velero-io/velero/pkg/util/kube"
 	"github.com/velero-io/velero/pkg/util/volumehelper"
 )
 
@@ -244,6 +245,25 @@ func (ib *itemBackupper) backupItemInternal(logger logrus.FieldLogger, obj runti
 			// already backed up (this would be in a read-write-many scenario,
 			// where it's been backed up from another pod), since we don't need >1 backup per PVC.
 			for _, volume := range pod.Spec.Volumes {
+				if ib.backupRequest.ResPolicies != nil && volumehelper.IsPodVolumeDataSource(volume) {
+					var pv *corev1api.PersistentVolume
+					var pvc *corev1api.PersistentVolumeClaim
+					var err error
+					if volume.PersistentVolumeClaim != nil {
+						pvc, err = kubeutil.GetPVCForPodVolume(&volume, pod, ib.kbClient)
+						if err == nil {
+							pv, err = kubeutil.GetPVForVolumePolicy(pvc, ib.kbClient)
+						}
+					}
+					if err != nil {
+						backupErrs = append(backupErrs, err)
+						continue
+					}
+					if err := ib.reportDroppedExclusions(resourcepolicies.NewVolumeFilterData(pv, &volume, pvc), pod.Namespace+"/"+pod.Name+"/"+volume.Name, log); err != nil {
+						backupErrs = append(backupErrs, err)
+						continue
+					}
+				}
 				shouldDoFSBackup, err := ib.volumeHelperImpl.ShouldPerformFSBackup(volume, *pod)
 
 				if err != nil {
@@ -268,6 +288,16 @@ func (ib *itemBackupper) backupItemInternal(logger logrus.FieldLogger, obj runti
 					ib.podVolumeSnapshotTracker.Optout(pod, volume.Name)
 				}
 			}
+		}
+	}
+
+	if ib.backupRequest.ResPolicies != nil && (groupResource == kuberesource.PersistentVolumeClaims || groupResource == kuberesource.PersistentVolumes) {
+		volume, err := ib.policyVolume(obj, groupResource)
+		if err != nil {
+			return false, itemFiles, err
+		}
+		if err := ib.reportDroppedExclusions(volume, name, log); err != nil {
+			return false, itemFiles, err
 		}
 	}
 
@@ -756,6 +786,23 @@ func (ib *itemBackupper) takePVSnapshot(obj runtime.Unstructured, log logrus.Fie
 		return errors.WithMessage(err, "error getting volume info")
 	}
 
+	if ib.backupRequest.ResPolicies != nil {
+		source, err := ib.policyVolume(obj, kuberesource.PersistentVolumes)
+		if err != nil {
+			return err
+		}
+		decision, err := ib.backupRequest.ResPolicies.ResolveVolumePolicy(source, false)
+		if err != nil {
+			return err
+		}
+		if len(decision.Patterns) > 0 {
+			key := policyVolumeKey(source, pv.Name) + "/native-snapshot"
+			if _, loaded := ib.backupRequest.exclusionWarnings.LoadOrStore(key, true); !loaded {
+				log.WithField("exclude", decision.Patterns).Warn("Volume policy exclude patterns are not applied: native snapshot has no data movement and captures the full volume")
+			}
+		}
+	}
+
 	log.Info("Snapshotting persistent volume")
 	snapshot := volumeSnapshot(ib.backupRequest.Backup, pv.Name, volumeID, volumeType, pvFailureDomainZone, location, iops)
 
@@ -789,12 +836,9 @@ func (ib *itemBackupper) getMatchAction(obj runtime.Unstructured, groupResource 
 			return nil, errors.WithStack(err)
 		}
 
-		var pv *corev1api.PersistentVolume
-		if pvName := pvc.Spec.VolumeName; pvName != "" {
-			pv = &corev1api.PersistentVolume{}
-			if err := ib.kbClient.Get(context.Background(), kbClient.ObjectKey{Name: pvName}, pv); err != nil {
-				return nil, errors.WithStack(err)
-			}
+		pv, err := kubeutil.GetPVForVolumePolicy(pvc, ib.kbClient)
+		if err != nil {
+			return nil, err
 		}
 		// If pv is nil for unbound PVCs - policy matching will use PVC-only conditions
 		vfd := resourcepolicies.NewVolumeFilterData(pv, nil, pvc)
@@ -944,4 +988,59 @@ func zoneFromPVNodeAffinity(res *corev1api.PersistentVolume, topologyKeys ...str
 	}
 
 	return "", ""
+}
+
+func (ib *itemBackupper) policyVolume(obj runtime.Unstructured, gr schema.GroupResource) (resourcepolicies.VolumeFilterData, error) {
+	var pv *corev1api.PersistentVolume
+	var pvc *corev1api.PersistentVolumeClaim
+	if gr == kuberesource.PersistentVolumeClaims {
+		pvc = new(corev1api.PersistentVolumeClaim)
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), pvc); err != nil {
+			return resourcepolicies.VolumeFilterData{}, err
+		}
+		var err error
+		pv, err = kubeutil.GetPVForVolumePolicy(pvc, ib.kbClient)
+		if err != nil {
+			return resourcepolicies.VolumeFilterData{}, err
+		}
+	} else {
+		pv = new(corev1api.PersistentVolume)
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), pv); err != nil {
+			return resourcepolicies.VolumeFilterData{}, err
+		}
+		if pv.Spec.ClaimRef != nil {
+			pvc = new(corev1api.PersistentVolumeClaim)
+			if err := ib.kbClient.Get(context.TODO(), kbClient.ObjectKey{Namespace: pv.Spec.ClaimRef.Namespace, Name: pv.Spec.ClaimRef.Name}, pvc); err != nil {
+				return resourcepolicies.VolumeFilterData{}, err
+			}
+		}
+	}
+	return resourcepolicies.NewVolumeFilterData(pv, nil, pvc), nil
+}
+
+func policyVolumeKey(source resourcepolicies.VolumeFilterData, fallback string) string {
+	if source.PVC != nil {
+		return "pvc/" + source.PVC.Namespace + "/" + source.PVC.Name
+	}
+	if source.PersistentVolume != nil {
+		if claim := source.PersistentVolume.Spec.ClaimRef; claim != nil {
+			return "pvc/" + claim.Namespace + "/" + claim.Name
+		}
+		return "pv/" + source.PersistentVolume.Name
+	}
+	return "pod-volume/" + fallback
+}
+
+func (ib *itemBackupper) reportDroppedExclusions(source resourcepolicies.VolumeFilterData, identity string, log logrus.FieldLogger) error {
+	decision, err := ib.backupRequest.ResPolicies.ResolveVolumePolicy(source, false)
+	if err != nil {
+		return err
+	}
+	if decision.Dropped {
+		key := policyVolumeKey(source, identity)
+		if _, loaded := ib.backupRequest.exclusionWarnings.LoadOrStore(key+"/inherited-drop", true); !loaded {
+			log.Warnf("Volume policy exclusions from global baseline were dropped for volume %s: winning action %q (data mover %q) cannot filter source data", key, decision.Action, decision.DataMover)
+		}
+	}
+	return nil
 }

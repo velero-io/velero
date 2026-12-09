@@ -18,10 +18,12 @@ package resourcepolicies
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/cockroachdb/errors"
 	"go.yaml.in/yaml/v3"
 
+	uploaderutil "github.com/velero-io/velero/pkg/uploader/util"
 	datamover "github.com/velero-io/velero/pkg/util/datamover"
 )
 
@@ -132,5 +134,134 @@ func (a *Action) validate() error {
 		}
 	}
 
+	if _, ok := a.Parameters[ExcludeParameter]; ok {
+		return fmt.Errorf("parameter %q is not supported in action.parameters; declare %q at the volume policy rule level", ExcludeParameter, ExcludeParameter)
+	}
+
+	if _, ok := a.Parameters[InheritExcludesParameter]; ok {
+		return fmt.Errorf("parameter %q is not supported in action.parameters; declare %q at the volume policy rule level", InheritExcludesParameter, InheritExcludesParameter)
+	}
+
+	return nil
+}
+
+func (v *volPolicy) validate() error {
+	if err := uploaderutil.ValidateExclude(v.exclude); err != nil {
+		return err
+	}
+	if v.exclude != nil {
+		for _, pat := range v.exclude {
+			if strings.TrimSpace(pat) == "" {
+				return fmt.Errorf("%s must not contain empty entries", ExcludeParameter)
+			}
+		}
+		if len(v.exclude) > 0 {
+			if err := v.validateExcludeForAction(); err != nil {
+				return err
+			}
+		}
+	}
+	if v.inheritExcludes != nil {
+		if err := v.validateInheritExcludesForAction(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v *volPolicy) validateExcludeForAction() error {
+	switch v.action.Type {
+	case Skip, Custom:
+		return fmt.Errorf("%s is not supported for action type %q", ExcludeParameter, v.action.Type)
+	case FSBackup:
+		return nil
+	case Snapshot:
+		dataMover, err := v.action.GetDataMover()
+		if err != nil {
+			return err
+		}
+		// GetDataMover already maps empty/"velero" to the default built-in (FS today).
+		if dataMover == datamover.DataMoverTypeVeleroBlock {
+			return fmt.Errorf("%s is not supported for data mover %q", ExcludeParameter, dataMover)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s is not supported for action type %q", ExcludeParameter, v.action.Type)
+	}
+}
+
+func (v *volPolicy) validateInheritExcludesForAction() error {
+	switch v.action.Type {
+	case Skip, Custom:
+		return fmt.Errorf("%s is not supported for action type %q", InheritExcludesParameter, v.action.Type)
+	case FSBackup:
+		return nil
+	case Snapshot:
+		dataMover, err := v.action.GetDataMover()
+		if err != nil {
+			return err
+		}
+		if dataMover == datamover.DataMoverTypeVeleroBlock {
+			return fmt.Errorf("%s is not supported for data mover %q", InheritExcludesParameter, dataMover)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s is not supported for action type %q", InheritExcludesParameter, v.action.Type)
+	}
+}
+
+// validateExcludeYAML checks original scalar types before typed decoding can
+// coerce numbers into strings or collapse explicit null into omission.
+func validateExcludeYAML(data string) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(data), &doc); err != nil {
+		return err
+	}
+	if len(doc.Content) == 0 {
+		return nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil
+	} // The typed decoder reports the shape.
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "volumePolicies" {
+			continue
+		}
+		rules := root.Content[i+1]
+		if rules.Kind != yaml.SequenceNode {
+			continue
+		}
+		for index, rule := range rules.Content {
+			if rule.Kind != yaml.MappingNode {
+				continue
+			}
+			for j := 0; j+1 < len(rule.Content); j += 2 {
+				key, value := rule.Content[j].Value, rule.Content[j+1]
+				// Resolve aliases without discarding their target's YAML type.
+				for value.Kind == yaml.AliasNode {
+					value = value.Alias
+				}
+				switch key {
+				case ExcludeParameter:
+					if value.Kind != yaml.SequenceNode {
+						return fmt.Errorf("volumePolicies[%d].exclude must be a list of YAML strings", index)
+					}
+					for k, entry := range value.Content {
+						for entry.Kind == yaml.AliasNode {
+							entry = entry.Alias
+						}
+						if entry.Kind != yaml.ScalarNode || entry.Tag != "!!str" {
+							return fmt.Errorf("volumePolicies[%d].exclude[%d] must be a YAML string", index, k)
+						}
+					}
+				case InheritExcludesParameter:
+					if value.Kind != yaml.ScalarNode || value.Tag != "!!bool" || (value.Value != "true" && value.Value != "false") {
+						return fmt.Errorf("volumePolicies[%d].inheritExcludes must be a YAML boolean (true or false)", index)
+					}
+				}
+			}
+		}
+	}
 	return nil
 }

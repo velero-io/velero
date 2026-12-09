@@ -2610,3 +2610,36 @@ func TestWaitVolumeDetached(t *testing.T) {
 		})
 	}
 }
+
+func TestGetPVForVolumePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		phase                     corev1api.PersistentVolumeClaimPhase
+		assigned, exists, wantErr bool
+	}{
+		{name: "unbound"}, {name: "bound without name", phase: corev1api.ClaimBound, wantErr: true},
+		{name: "pending assigned", phase: corev1api.ClaimPending, assigned: true, exists: true},
+		{name: "bound assigned", phase: corev1api.ClaimBound, assigned: true, exists: true},
+		{name: "missing assigned", assigned: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := builder.ForPersistentVolumeClaim("ns", "claim").Phase(tc.phase).Result()
+			if tc.assigned {
+				pvc.Spec.VolumeName = "assigned"
+			}
+			var objects []runtime.Object
+			if tc.exists {
+				objects = append(objects, builder.ForPersistentVolume("assigned").Result())
+			}
+			client := velerotest.NewFakeControllerRuntimeClient(t, objects...)
+			pv, err := GetPVForVolumePolicy(pvc, client)
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Nil(t, pv)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.exists, pv != nil)
+			}
+		})
+	}
+}

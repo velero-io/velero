@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sort"
 	"strings"
 	"sync"
@@ -6628,4 +6629,67 @@ func TestGetNamespaceFilter_CacheBypass(t *testing.T) {
 	// Since NamespacedFilterMap is empty, this would normally return nil,
 	// but the cache should return our cachedFilter.
 	assert.Same(t, cachedFilter, req.GetNamespaceFilter("cached-ns"))
+}
+
+func TestOuterExclusionWarnings(t *testing.T) {
+	for _, action := range []string{"skip", "custom"} {
+		t.Run(action, func(t *testing.T) {
+			pool := StartItemBlockWorkerPool(t.Context(), 2, logrus.New())
+			defer pool.Stop()
+			h := newHarness(t, pool)
+			pv := builder.ForPersistentVolume("pv").Result()
+			pv.Spec.ClaimRef = &corev1api.ObjectReference{Namespace: "ns", Name: "claim"}
+			pvc := builder.ForPersistentVolumeClaim("ns", "claim").VolumeName("pv").Phase(corev1api.ClaimBound).Result()
+			pod := builder.ForPod("ns", "pod").Result()
+			pod.Spec.Volumes = []corev1api.Volume{{Name: "data", VolumeSource: corev1api.VolumeSource{PersistentVolumeClaim: &corev1api.PersistentVolumeClaimVolumeSource{ClaimName: "claim"}}}} // Real pods receive a projected service-account volume automatically.
+			// It is not a policy data source and must not create a second warning.
+			pod.Spec.Volumes = append(pod.Spec.Volumes, corev1api.Volume{Name: "kube-api-access-token", VolumeSource: corev1api.VolumeSource{Projected: &corev1api.ProjectedVolumeSource{}}})
+
+			for _, obj := range []kbclient.Object{pv, pvc} {
+				require.NoError(t, h.backupper.kbClient.Create(t.Context(), obj))
+			}
+			h.addItems(t, test.PVs(pv))
+			h.addItems(t, test.PVCs(pvc))
+			h.addItems(t, test.Pods(pod))
+			another := pod.DeepCopy()
+			another.Name = "other-pod"
+			h.addItems(t, test.Pods(another))
+			global := builder.ForConfigMap("velero", "global").Data("policy", "version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: fs-backup}\n  exclude: ['*.tmp']\n").Result()
+			local := builder.ForConfigMap("velero", "local").Data("policy", "version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: "+action+"}\n").Result()
+			require.NoError(t, h.backupper.kbClient.Create(t.Context(), global))
+			require.NoError(t, h.backupper.kbClient.Create(t.Context(), local))
+			backup := defaultBackup().ResourcePolicies("local").Result()
+			p, err := resourcepolicies.GetResourcePoliciesFromBackupWithGlobal(*backup, h.backupper.kbClient, "global", "velero", h.log)
+			require.NoError(t, err)
+			req := &Request{Backup: backup, ResPolicies: p, SkippedVolumeTracker: NewSkipVolumeTracker(), BackedUpItems: NewBackedUpItemsMap(), WorkerPool: pool}
+			var logs bytes.Buffer
+			log := logrus.New()
+			log.SetOutput(&logs)
+			require.NoError(t, h.backupper.Backup(log, req, new(bytes.Buffer), nil, nil, nil))
+			assert.Equal(t, 1, strings.Count(logs.String(), "Volume policy exclusions from global baseline were dropped"), logs.String())
+			assert.Contains(t, logs.String(), "pvc/ns/claim")
+		})
+	}
+}
+
+func TestNativeSnapshotExclusionWarning(t *testing.T) {
+	for _, movement := range []bool{false, true} {
+		t.Run(fmt.Sprint(movement), func(t *testing.T) {
+			pool := StartItemBlockWorkerPool(t.Context(), 1, logrus.New())
+			defer pool.Stop()
+			h := newHarness(t, pool)
+			h.addItems(t, test.PVs(builder.ForPersistentVolume("pv").Result()))
+			p := &resourcepolicies.Policies{}
+			require.NoError(t, p.BuildPolicy(&resourcepolicies.ResourcePolicies{Version: "v1", VolumePolicies: []resourcepolicies.VolumePolicy{{Conditions: map[string]any{}, Action: resourcepolicies.Action{Type: resourcepolicies.Snapshot}, Exclude: []string{"*.tmp"}}}}))
+			req := &Request{Backup: defaultBackup().SnapshotMoveData(movement).Result(), ResPolicies: p, SnapshotLocations: []*velerov1.VolumeSnapshotLocation{newSnapshotLocation("velero", "default", "default")}, SkippedVolumeTracker: NewSkipVolumeTracker(), BackedUpItems: NewBackedUpItemsMap(), WorkerPool: pool}
+			provider := new(fakeVolumeSnapshotter).WithVolume("pv", "vol", "", "type", 100, false)
+			var logs bytes.Buffer
+			log := logrus.New()
+			log.SetOutput(&logs)
+			require.NoError(t, h.backupper.Backup(log, req, new(bytes.Buffer), nil, nil, volumeSnapshotterGetter{"default": provider}))
+			require.Len(t, req.VolumeSnapshots.Get(), 1)
+			assert.Equal(t, volume.SnapshotPhaseCompleted, req.VolumeSnapshots.Get()[0].Status.Phase)
+			assert.Contains(t, logs.String(), "native snapshot has no data movement")
+		})
+	}
 }
