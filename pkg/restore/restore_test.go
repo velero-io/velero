@@ -272,6 +272,7 @@ func TestRestoreResourceFiltering(t *testing.T) {
 		apiResources []*test.APIResource
 		tarball      io.Reader
 		want         map[*test.APIResource][]string
+		wantErr      string
 	}{
 		{
 			name:    "no filters restores everything",
@@ -750,7 +751,7 @@ func TestRestoreResourceFiltering(t *testing.T) {
 			},
 		},
 		{
-			name:    "wildcard excludes are ignored",
+			name:    "wildcard excludes return an error",
 			restore: defaultRestore().ExcludedResources("*").Result(),
 			backup:  defaultBackup().Result(),
 			tarball: test.NewTarWriter(t).
@@ -773,10 +774,34 @@ func TestRestoreResourceFiltering(t *testing.T) {
 				test.PVs(),
 			},
 			want: map[*test.APIResource][]string{
-				test.Pods():        {"ns-1/pod-1", "ns-2/pod-2"},
-				test.Deployments(): {"ns-1/deploy-1", "ns-2/deploy-2"},
-				test.PVs():         {"/pv-1", "/pv-2"},
+				test.Pods():        nil,
+				test.Deployments(): nil,
+				test.PVs():         nil,
 			},
+			wantErr: "excludes list cannot contain '*'",
+		},
+		{
+			name: "wildcard excludes in restore status return an error",
+			restore: func() *velerov1api.Restore {
+				r := defaultRestore().Result()
+				r.Spec.RestoreStatus = &velerov1api.RestoreStatusSpec{
+					ExcludedResources: []string{"*"},
+				}
+				return r
+			}(),
+			backup: defaultBackup().Result(),
+			tarball: test.NewTarWriter(t).
+				AddItems("pods",
+					builder.ForPod("ns-1", "pod-1").Result(),
+				).
+				Done(),
+			apiResources: []*test.APIResource{
+				test.Pods(),
+			},
+			want: map[*test.APIResource][]string{
+				test.Pods(): nil,
+			},
+			wantErr: "excludes list cannot contain '*'",
 		},
 		{
 			name:    "unresolvable included resources are ignored",
@@ -901,6 +926,13 @@ func TestRestoreResourceFiltering(t *testing.T) {
 				nil, // restoreItemActions
 				nil, // volume snapshotter getter
 			)
+
+			if tc.wantErr != "" {
+				assertEmptyResults(t, warnings)
+				assert.Equal(t, Result{Velero: []string{tc.wantErr}}, errs)
+				assertAPIContents(t, h, tc.want)
+				return
+			}
 
 			assertEmptyResults(t, warnings, errs)
 			assertAPIContents(t, h, tc.want)

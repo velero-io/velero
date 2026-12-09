@@ -296,9 +296,9 @@ func (ie *IncludesExcludes) IncludeEverything() bool {
 
 // GetResourceIncludesExcludes takes the lists of resources to include and exclude, uses the
 // discovery helper to resolve them to fully-qualified group-resource names, and returns an
-// IncludesExcludes list.
-func GetResourceIncludesExcludes(helper discovery.Helper, includes, excludes []string) *IncludesExcludes {
-	resources := generateIncludesExcludes(
+// IncludesExcludes list, or an error if excludes contains '*'.
+func GetResourceIncludesExcludes(helper discovery.Helper, includes, excludes []string) (*IncludesExcludes, error) {
+	return generateIncludesExcludes(
 		includes,
 		excludes,
 		func(item string) string {
@@ -314,8 +314,6 @@ func GetResourceIncludesExcludes(helper discovery.Helper, includes, excludes []s
 			return gr.String()
 		},
 	)
-
-	return resources
 }
 
 func asString(in []string, empty string) string {
@@ -408,9 +406,14 @@ func (ie *GlobalIncludesExcludes) ShouldExclude(typeName string) bool {
 	return false
 }
 
-func GetGlobalResourceIncludesExcludes(helper discovery.Helper, logger logrus.FieldLogger, includes, excludes []string, includeClusterResources *bool, nsIncludesExcludes NamespaceIncludesExcludes) *GlobalIncludesExcludes {
+func GetGlobalResourceIncludesExcludes(helper discovery.Helper, logger logrus.FieldLogger, includes, excludes []string, includeClusterResources *bool, nsIncludesExcludes NamespaceIncludesExcludes) (*GlobalIncludesExcludes, error) {
+	resourceFilter, err := GetResourceIncludesExcludes(helper, includes, excludes)
+	if err != nil {
+		return nil, err
+	}
+
 	ret := &GlobalIncludesExcludes{
-		resourceFilter:          *GetResourceIncludesExcludes(helper, includes, excludes),
+		resourceFilter:          *resourceFilter,
 		includeClusterResources: includeClusterResources,
 		namespaceFilter:         nsIncludesExcludes,
 		helper:                  helper,
@@ -419,7 +422,7 @@ func GetGlobalResourceIncludesExcludes(helper discovery.Helper, logger logrus.Fi
 
 	logger.Infof("Including resources: %s", ret.resourceFilter.IncludesString())
 	logger.Infof("Excluding resources: %s", ret.resourceFilter.ExcludesString())
-	return ret
+	return ret, nil
 }
 
 type ScopeIncludesExcludes struct {
@@ -754,8 +757,9 @@ func validateNamespaceName(ns string) []error {
 // generateIncludesExcludes constructs an IncludesExcludes struct by taking the provided
 // include/exclude slices, applying the specified mapping function to each item in them,
 // and adding the output of the function to the new struct. If the mapping function returns
-// an empty string for an item, it is omitted from the result.
-func generateIncludesExcludes(includes, excludes []string, mapFunc func(string) string) *IncludesExcludes {
+// an empty string for an item, it is omitted from the result. Returns an error if
+// excludes contains '*'.
+func generateIncludesExcludes(includes, excludes []string, mapFunc func(string) string) (*IncludesExcludes, error) {
 	res := NewIncludesExcludes()
 
 	for _, item := range includes {
@@ -772,10 +776,9 @@ func generateIncludesExcludes(includes, excludes []string, mapFunc func(string) 
 	}
 
 	for _, item := range excludes {
-		// wildcards are invalid for excludes,
-		// so ignore them.
+		// wildcards are invalid for excludes, so return an error.
 		if item == "*" {
-			continue
+			return nil, errors.New("excludes list cannot contain '*'")
 		}
 
 		key := mapFunc(item)
@@ -785,7 +788,7 @@ func generateIncludesExcludes(includes, excludes []string, mapFunc func(string) 
 		res.Excludes(key)
 	}
 
-	return res
+	return res, nil
 }
 
 // generateScopedIncludesExcludes function is similar with generateIncludesExcludes,
