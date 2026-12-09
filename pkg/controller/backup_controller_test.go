@@ -910,6 +910,7 @@ func TestDefaultBackupTTL(t *testing.T) {
 		backupLocation     *velerov1api.BackupStorageLocation
 		expectedTTL        metav1.Duration
 		expectedExpiration metav1.Time
+		expectTTLError     bool
 	}{
 		{
 			name:               "backup with no TTL specified",
@@ -922,6 +923,15 @@ func TestDefaultBackupTTL(t *testing.T) {
 			backup:             defaultBackup().TTL(time.Hour).Result(),
 			expectedTTL:        metav1.Duration{Duration: 1 * time.Hour},
 			expectedExpiration: metav1.NewTime(now.Add(1 * time.Hour)),
+		},
+		{
+			// A negative TTL fails validation and is not replaced by the default, but the
+			// expiration uses the default TTL so the backup is not deleted right away.
+			name:               "backup with negative TTL",
+			backup:             defaultBackup().TTL(-time.Hour).Result(),
+			expectedTTL:        metav1.Duration{Duration: -time.Hour},
+			expectedExpiration: metav1.NewTime(now.Add(defaultBackupTTL.Duration)),
+			expectTTLError:     true,
 		},
 	}
 
@@ -956,6 +966,12 @@ func TestDefaultBackupTTL(t *testing.T) {
 			assert.NotNil(t, res)
 			assert.Equal(t, test.expectedTTL, res.Spec.TTL)
 			assert.Equal(t, test.expectedExpiration, *res.Status.Expiration)
+			const ttlError = "invalid TTL -1h0m0s: TTL must be non-negative"
+			if test.expectTTLError {
+				assert.Contains(t, res.Status.ValidationErrors, ttlError)
+			} else {
+				assert.NotContains(t, res.Status.ValidationErrors, ttlError)
+			}
 		})
 	}
 }

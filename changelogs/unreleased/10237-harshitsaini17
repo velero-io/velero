@@ -1,0 +1,1 @@
+Reject negative backup TTLs in the CLI and the backup controller. Such backups fail validation and expire after the default TTL instead of being deleted right after creation
