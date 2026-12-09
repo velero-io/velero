@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -211,10 +212,17 @@ func (r *restoreFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if warningCnt > 0 || errCnt > 0 {
-		err := r.updateResults(backupStore, restore, &warnings, &errs)
-		if err != nil {
-			log.WithError(err).Error("error updating results")
-			return ctrl.Result{}, errors.Wrap(err, "error updating results")
+		if err := r.updateResults(backupStore, restore, &warnings, &errs); err != nil {
+			// The restored resources and volume data are already in place; only the
+			// results file could not be read or written in the backup storage
+			// location (for example because the bucket is over quota). Returning the
+			// error would hold the restore in Finalizing/FinalizingPartiallyFailed
+			// forever, since every requeue fails the same way. Record the failure as
+			// an error and let the restore reach a terminal phase instead, as the
+			// restore controller does when its own uploads fail.
+			log.WithError(err).Error("error updating restore results in backup storage, marking the restore as partially failed")
+			restore.Status.Errors++
+			restore.Status.Phase = velerov1api.RestorePhaseFinalizingPartiallyFailed
 		}
 	}
 
@@ -233,24 +241,27 @@ func (r *restoreFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 func (r *restoreFinalizerReconciler) updateResults(backupStore persistence.BackupStore, restore *velerov1api.Restore, newWarnings *results.Result, newErrs *results.Result) error {
-	originResults, err := backupStore.GetRestoreResults(restore.Name)
-	if err != nil {
-		return errors.Wrap(err, "error getting restore results")
-	}
-	warnings := originResults["warnings"]
-	errs := originResults["errors"]
-	warnings.Merge(newWarnings)
-	errs.Merge(newErrs)
-
-	m := map[string]results.Result{
-		"warnings": warnings,
-		"errors":   errs,
-	}
-	if err := putResults(restore, m, backupStore); err != nil {
-		return errors.Wrap(err, "error putting restore results")
-	}
-
-	return nil
+	// Retry the complete read/merge/write operation within one bounded backoff.
+	return retry.OnError(objectStorageBackoff, func(err error) bool { return err != nil }, func() error {
+		originResults, err := backupStore.GetRestoreResults(restore.Name)
+		if err != nil {
+			return errors.Wrap(err, "error getting restore results")
+		}
+		// Build fresh results so retries never append to a previous attempt's data.
+		var warnings, errs results.Result
+		oldWarnings, oldErrs := originResults["warnings"], originResults["errors"]
+		warnings.Merge(&oldWarnings)
+		warnings.Merge(newWarnings)
+		errs.Merge(&oldErrs)
+		errs.Merge(newErrs)
+		if err := putResults(restore, map[string]results.Result{
+			"warnings": warnings,
+			"errors":   errs,
+		}, backupStore); err != nil {
+			return errors.Wrap(err, "error putting restore results")
+		}
+		return nil
+	})
 }
 
 func (r *restoreFinalizerReconciler) finishProcessing(restorePhase velerov1api.RestorePhase, restore *velerov1api.Restore, original *velerov1api.Restore) error {
@@ -625,7 +636,10 @@ func (ctx *finalizerContext) updateVolumeInfos() (errs results.Result) {
 		errs.Add("cluster", errors.Wrapf(err, "error closing gzip writer for restore %s", ctx.restore.Name))
 		return errs
 	}
-	if err := ctx.backupStore.PutRestoreVolumeInfo(ctx.restore.Name, buffer); err != nil {
+	payload := buffer.Bytes()
+	if err := retry.OnError(objectStorageBackoff, func(err error) bool { return err != nil }, func() error {
+		return ctx.backupStore.PutRestoreVolumeInfo(ctx.restore.Name, bytes.NewReader(payload))
+	}); err != nil {
 		errs.Add("cluster", errors.Wrapf(err, "failed to put restore volume info for restore %s", ctx.restore.Name))
 		return errs
 	}

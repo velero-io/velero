@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	testclocks "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -217,6 +218,273 @@ func TestRestoreFinalizerReconcile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRestoreFinalizerReconcileResultsUploadFails(t *testing.T) {
+	// When the backup storage location rejects writes (e.g. the bucket is over
+	// quota), the restore must still reach a terminal phase instead of retrying
+	// the results upload in FinalizingPartiallyFailed forever.
+	origBackoff := objectStorageBackoff
+	objectStorageBackoff = wait.Backoff{Duration: time.Millisecond, Factor: 1.0, Steps: 3}
+	t.Cleanup(func() { objectStorageBackoff = origBackoff })
+
+	now := time.Now().Truncate(time.Second)
+	quotaErr := errors.New("PutObject: 403 QuotaExceeded")
+
+	var (
+		fakeClient    = velerotest.NewFakeControllerRuntimeClientBuilder(t).Build()
+		logger        = velerotest.NewLogger()
+		pluginManager = &pluginmocks.Manager{}
+		backupStore   = &persistencemocks.BackupStore{}
+	)
+
+	r := NewRestoreFinalizerReconciler(
+		logger,
+		velerov1api.DefaultNamespace,
+		fakeClient,
+		func(logrus.FieldLogger) clientmgmt.Manager { return pluginManager },
+		NewFakeSingleObjectBackupStoreGetter(backupStore),
+		metrics.NewServerMetrics(),
+		fakeClient,
+		hook.NewMultiHookTracker(),
+		10*time.Minute,
+	)
+	r.clock = testclocks.NewFakeClock(now)
+
+	restore := builder.ForRestore(velerov1api.DefaultNamespace, "restore-1").Phase(velerov1api.RestorePhaseFinalizing).Backup("backup-1").Result()
+	backup := defaultBackup().StorageLocation("default").Result()
+	location := builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "default").Provider("myCloud").Bucket("bucket").Result()
+
+	require.NoError(t, r.Client.Create(t.Context(), restore))
+	require.NoError(t, r.Client.Create(t.Context(), backup))
+	require.NoError(t, r.Client.Create(t.Context(), location))
+
+	backupStore.On("GetBackupVolumeInfos", backup.Name).Return(nil, nil)
+	backupStore.On("GetRestoreVolumeInfos", restore.Name).Return([]*volume.RestoreVolumeInfo{}, nil)
+	backupStore.On("GetRestoredResourceList", restore.Name).Return(map[string][]string{}, nil)
+	backupStore.On("GetRestoreItemOperations", restore.Name).Return([]*itemoperation.RestoreOperation{}, nil)
+	// Both writes the finalizer performs are rejected by the object store.
+	backupStore.On("PutRestoreVolumeInfo", restore.Name, mock.Anything).Return(quotaErr)
+	backupStore.On("GetRestoreResults", restore.Name).Return(map[string]results.Result{}, nil)
+	backupStore.On("PutRestoreResults", mock.Anything, restore.Name, mock.Anything).Return(quotaErr)
+	pluginManager.On("GetRestoreItemActionsV2").Return(nil, nil)
+	pluginManager.On("CleanupClients")
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: restore.Namespace,
+		Name:      restore.Name,
+	}})
+	require.NoError(t, err)
+
+	restoreAfter := velerov1api.Restore{}
+	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: restore.Namespace, Name: restore.Name}, &restoreAfter))
+	assert.Equal(t, velerov1api.RestorePhasePartiallyFailed, restoreAfter.Status.Phase)
+	// One error from the volume info upload, one from the results upload.
+	assert.Equal(t, 2, restoreAfter.Status.Errors)
+	require.NotNil(t, restoreAfter.Status.CompletionTimestamp)
+	expectedCompletedTime := metav1.NewTime(now)
+	require.True(t, expectedCompletedTime.Equal(restoreAfter.Status.CompletionTimestamp))
+	backupStore.AssertNumberOfCalls(t, "PutRestoreResults", objectStorageBackoff.Steps)
+}
+
+func TestRestoreFinalizerReconcileResultsReadFailsOnce(t *testing.T) {
+	origBackoff := objectStorageBackoff
+	objectStorageBackoff = wait.Backoff{Duration: time.Millisecond, Factor: 1.0, Steps: 3}
+	t.Cleanup(func() { objectStorageBackoff = origBackoff })
+
+	var (
+		fakeClient    = velerotest.NewFakeControllerRuntimeClientBuilder(t).Build()
+		logger        = velerotest.NewLogger()
+		pluginManager = &pluginmocks.Manager{}
+		backupStore   = &persistencemocks.BackupStore{}
+	)
+	r := NewRestoreFinalizerReconciler(logger, velerov1api.DefaultNamespace, fakeClient,
+		func(logrus.FieldLogger) clientmgmt.Manager { return pluginManager },
+		NewFakeSingleObjectBackupStoreGetter(backupStore), metrics.NewServerMetrics(), fakeClient,
+		hook.NewMultiHookTracker(), 10*time.Minute)
+	r.clock = testclocks.NewFakeClock(time.Now().Truncate(time.Second))
+
+	restore := builder.ForRestore(velerov1api.DefaultNamespace, "restore-1").Phase(velerov1api.RestorePhaseFinalizing).Backup("backup-1").Result()
+	backup := defaultBackup().StorageLocation("default").Result()
+	location := builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "default").Provider("myCloud").Bucket("bucket").Result()
+	require.NoError(t, r.Client.Create(t.Context(), restore))
+	require.NoError(t, r.Client.Create(t.Context(), backup))
+	require.NoError(t, r.Client.Create(t.Context(), location))
+
+	backupStore.On("GetBackupVolumeInfos", backup.Name).Return(nil, nil)
+	backupStore.On("GetRestoreVolumeInfos", restore.Name).Return([]*volume.RestoreVolumeInfo{}, nil)
+	backupStore.On("GetRestoredResourceList", restore.Name).Return(map[string][]string{}, nil)
+	backupStore.On("GetRestoreItemOperations", restore.Name).Return([]*itemoperation.RestoreOperation{}, nil)
+	// The volume info upload fails, so finalizing has one error to record.
+	backupStore.On("PutRestoreVolumeInfo", restore.Name, mock.Anything).Return(errors.New("volume info put failed"))
+	// The results read fails once, then storage works again.
+	backupStore.On("GetRestoreResults", restore.Name).Return(map[string]results.Result{}, errors.New("503 SlowDown")).Once()
+	backupStore.On("GetRestoreResults", restore.Name).Return(map[string]results.Result{}, nil)
+	backupStore.On("PutRestoreResults", mock.Anything, restore.Name, mock.Anything).Return(nil)
+	pluginManager.On("GetRestoreItemActionsV2").Return(nil, nil)
+	pluginManager.On("CleanupClients")
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: restore.Namespace, Name: restore.Name}})
+	require.NoError(t, err)
+
+	got := velerov1api.Restore{}
+	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: restore.Namespace, Name: restore.Name}, &got))
+	assert.Equal(t, velerov1api.RestorePhasePartiallyFailed, got.Status.Phase)
+	assert.Equal(t, 1, got.Status.Errors)
+	backupStore.AssertNumberOfCalls(t, "GetRestoreResults", 2)
+	backupStore.AssertNumberOfCalls(t, "PutRestoreResults", 1)
+}
+
+func TestRestoreFinalizerReconcileWarningsResultsUploadFails(t *testing.T) {
+	// A warning alone leaves the restore Finalizing; a failed results upload
+	// must still change the terminal phase to PartiallyFailed.
+	origBackoff := objectStorageBackoff
+	objectStorageBackoff = wait.Backoff{Duration: time.Millisecond, Factor: 1.0, Steps: 3}
+	t.Cleanup(func() { objectStorageBackoff = origBackoff })
+
+	now := time.Now().Truncate(time.Second)
+	quotaErr := errors.New("PutObject: 403 QuotaExceeded")
+
+	var (
+		fakeClient    = velerotest.NewFakeControllerRuntimeClientBuilder(t).Build()
+		logger        = velerotest.NewLogger()
+		pluginManager = &pluginmocks.Manager{}
+		backupStore   = &persistencemocks.BackupStore{}
+	)
+
+	warningsClient := velerotest.NewFakeControllerRuntimeClientBuilder(t).
+		WithRESTMapper(velerotest.VGSTestRESTMapper("v1")).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, _ crclient.WithWatch, obj crclient.Object, patch crclient.Patch, opts ...crclient.PatchOption) error {
+				return fakeClient.Patch(ctx, obj, patch, opts...)
+			},
+			List: func(ctx context.Context, client crclient.WithWatch, list crclient.ObjectList, opts ...crclient.ListOption) error {
+				if list.GetObjectKind().GroupVersionKind().Kind == "VolumeGroupSnapshotContentList" {
+					return errors.New("listing group snapshots failed")
+				}
+				return fakeClient.List(ctx, list, opts...)
+			},
+		}).Build()
+
+	r := NewRestoreFinalizerReconciler(
+		logger,
+		velerov1api.DefaultNamespace,
+		fakeClient,
+		func(logrus.FieldLogger) clientmgmt.Manager { return pluginManager },
+		NewFakeSingleObjectBackupStoreGetter(backupStore),
+		metrics.NewServerMetrics(),
+		warningsClient,
+		hook.NewMultiHookTracker(),
+		10*time.Minute,
+	)
+	r.clock = testclocks.NewFakeClock(now)
+
+	restore := builder.ForRestore(velerov1api.DefaultNamespace, "restore-1").Phase(velerov1api.RestorePhaseFinalizing).Backup("backup-1").Result()
+	backup := defaultBackup().StorageLocation("default").Result()
+	location := builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "default").Provider("myCloud").Bucket("bucket").Result()
+
+	require.NoError(t, r.Client.Create(t.Context(), restore))
+	require.NoError(t, r.Client.Create(t.Context(), backup))
+	require.NoError(t, r.Client.Create(t.Context(), location))
+
+	backupStore.On("GetBackupVolumeInfos", backup.Name).Return([]*volume.BackupVolumeInfo{{
+		CSISnapshotInfo: &volume.CSISnapshotInfo{VolumeGroupSnapshotHandle: "group-snapshot"},
+	}}, nil)
+	backupStore.On("GetRestoreVolumeInfos", restore.Name).Return([]*volume.RestoreVolumeInfo{}, nil)
+	backupStore.On("GetRestoredResourceList", restore.Name).Return(map[string][]string{}, nil)
+	backupStore.On("GetRestoreItemOperations", restore.Name).Return([]*itemoperation.RestoreOperation{}, nil)
+	// Volume information uploads successfully; only the results write fails.
+	backupStore.On("PutRestoreVolumeInfo", restore.Name, mock.Anything).Return(nil)
+	backupStore.On("GetRestoreResults", restore.Name).Return(map[string]results.Result{}, nil)
+	backupStore.On("PutRestoreResults", mock.Anything, restore.Name, mock.Anything).Return(quotaErr)
+	pluginManager.On("GetRestoreItemActionsV2").Return(nil, nil)
+	pluginManager.On("CleanupClients")
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: restore.Namespace,
+		Name:      restore.Name,
+	}})
+	require.NoError(t, err)
+
+	restoreAfter := velerov1api.Restore{}
+	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: restore.Namespace, Name: restore.Name}, &restoreAfter))
+	assert.Equal(t, velerov1api.RestorePhasePartiallyFailed, restoreAfter.Status.Phase)
+	// The warning is retained, and the failed results write is the only error.
+	assert.Equal(t, 1, restoreAfter.Status.Warnings)
+	assert.Equal(t, 1, restoreAfter.Status.Errors)
+	require.NotNil(t, restoreAfter.Status.CompletionTimestamp)
+	expectedCompletedTime := metav1.NewTime(now)
+	require.True(t, expectedCompletedTime.Equal(restoreAfter.Status.CompletionTimestamp))
+	backupStore.AssertNumberOfCalls(t, "PutRestoreResults", objectStorageBackoff.Steps)
+}
+
+// A transient object storage error must not fail the restore: the results
+// upload is retried, and because the retry succeeds the upload failure is not
+// counted in status.errors.
+func TestRestoreFinalizerReconcileResultsUploadRetried(t *testing.T) {
+	origBackoff := objectStorageBackoff
+	objectStorageBackoff = wait.Backoff{Duration: time.Millisecond, Factor: 1.0, Steps: 3}
+	t.Cleanup(func() { objectStorageBackoff = origBackoff })
+
+	now := time.Now().Truncate(time.Second)
+	quotaErr := errors.New("PutObject: 403 QuotaExceeded")
+
+	var (
+		fakeClient    = velerotest.NewFakeControllerRuntimeClientBuilder(t).Build()
+		logger        = velerotest.NewLogger()
+		pluginManager = &pluginmocks.Manager{}
+		backupStore   = &persistencemocks.BackupStore{}
+	)
+
+	r := NewRestoreFinalizerReconciler(
+		logger,
+		velerov1api.DefaultNamespace,
+		fakeClient,
+		func(logrus.FieldLogger) clientmgmt.Manager { return pluginManager },
+		NewFakeSingleObjectBackupStoreGetter(backupStore),
+		metrics.NewServerMetrics(),
+		fakeClient,
+		hook.NewMultiHookTracker(),
+		10*time.Minute,
+	)
+	r.clock = testclocks.NewFakeClock(now)
+
+	restore := builder.ForRestore(velerov1api.DefaultNamespace, "restore-1").Phase(velerov1api.RestorePhaseFinalizing).Backup("backup-1").Result()
+	backup := defaultBackup().StorageLocation("default").Result()
+	location := builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "default").Provider("myCloud").Bucket("bucket").Result()
+
+	require.NoError(t, r.Client.Create(t.Context(), restore))
+	require.NoError(t, r.Client.Create(t.Context(), backup))
+	require.NoError(t, r.Client.Create(t.Context(), location))
+
+	backupStore.On("GetBackupVolumeInfos", backup.Name).Return(nil, nil)
+	backupStore.On("GetRestoreVolumeInfos", restore.Name).Return([]*volume.RestoreVolumeInfo{}, nil)
+	backupStore.On("GetRestoredResourceList", restore.Name).Return(map[string][]string{}, nil)
+	backupStore.On("GetRestoreItemOperations", restore.Name).Return([]*itemoperation.RestoreOperation{}, nil)
+	// The volume info write fails, so finalization has one error and the
+	// results upload is attempted.
+	backupStore.On("PutRestoreVolumeInfo", restore.Name, mock.Anything).Return(quotaErr)
+	backupStore.On("GetRestoreResults", restore.Name).Return(map[string]results.Result{}, nil)
+	// First attempt fails, the retry succeeds.
+	backupStore.On("PutRestoreResults", mock.Anything, restore.Name, mock.Anything).Return(quotaErr).Once()
+	backupStore.On("PutRestoreResults", mock.Anything, restore.Name, mock.Anything).Return(nil).Once()
+	pluginManager.On("GetRestoreItemActionsV2").Return(nil, nil)
+	pluginManager.On("CleanupClients")
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: restore.Namespace,
+		Name:      restore.Name,
+	}})
+	require.NoError(t, err)
+
+	restoreAfter := velerov1api.Restore{}
+	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: restore.Namespace, Name: restore.Name}, &restoreAfter))
+	assert.Equal(t, velerov1api.RestorePhasePartiallyFailed, restoreAfter.Status.Phase)
+	// Only the volume info failure is counted: the results upload succeeded on
+	// retry, so it must not add a second error.
+	assert.Equal(t, 1, restoreAfter.Status.Errors)
+	require.NotNil(t, restoreAfter.Status.CompletionTimestamp)
+	backupStore.AssertNumberOfCalls(t, "PutRestoreResults", 2)
 }
 
 func TestUpdateResult(t *testing.T) {
@@ -1575,4 +1843,65 @@ func TestUpdateVolumeInfosLongRestoreName(t *testing.T) {
 	assert.Equal(t, velerov2alpha1.DataDownloadPhaseCompleted, ctx.restoreVolumeInfos[0].SnapshotDataMovementInfo.Phase)
 	assert.True(t, ctx.restoreVolumeInfos[0].FallbackFull)
 	backupStore.AssertExpectations(t)
+}
+
+func TestUpdateVolumeInfosRetriesTransientUploadError(t *testing.T) {
+	origBackoff := objectStorageBackoff
+	objectStorageBackoff = wait.Backoff{Duration: time.Millisecond, Factor: 1.0, Steps: 3}
+	t.Cleanup(func() { objectStorageBackoff = origBackoff })
+
+	fakeClient := velerotest.NewFakeControllerRuntimeClientBuilder(t).Build()
+	restore := builder.ForRestore("velero", "restore-1").Result()
+	volumeInfos := []*volume.RestoreVolumeInfo{
+		{
+			PVCName:      "pvc-1",
+			PVCNamespace: "ns-1",
+			SnapshotDataMovementInfo: &volume.RestoreSnapshotDataMovementInfo{
+				DataMover: "velero",
+			},
+		},
+	}
+
+	backupStore := &persistencemocks.BackupStore{}
+	var uploadedData []byte
+	attempts := 0
+	// First attempt drains the reader and returns a transient error; second
+	// attempt must still receive the complete gzip payload.
+	backupStore.On("PutRestoreVolumeInfo", restore.Name, mock.Anything).Run(func(args mock.Arguments) {
+		attempts++
+		reader, ok := args.Get(1).(io.Reader)
+		require.True(t, ok)
+		data, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		uploadedData = data
+	}).Return(errors.New("transient upload error")).Once()
+	backupStore.On("PutRestoreVolumeInfo", restore.Name, mock.Anything).Run(func(args mock.Arguments) {
+		attempts++
+		reader, ok := args.Get(1).(io.Reader)
+		require.True(t, ok)
+		data, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		uploadedData = data
+	}).Return(nil).Once()
+
+	ctx := &finalizerContext{
+		logger:             velerotest.NewLogger(),
+		restore:            restore,
+		crClient:           fakeClient,
+		backupStore:        backupStore,
+		restoreVolumeInfos: volumeInfos,
+	}
+
+	errs := ctx.updateVolumeInfos()
+	assert.True(t, errs.IsEmpty())
+	assert.Equal(t, 2, attempts)
+
+	require.NotEmpty(t, uploadedData)
+	gzr, err := gzip.NewReader(bytes.NewReader(uploadedData))
+	require.NoError(t, err)
+	defer gzr.Close()
+
+	var decoded []*volume.RestoreVolumeInfo
+	require.NoError(t, json.NewDecoder(gzr).Decode(&decoded))
+	assert.Equal(t, volumeInfos, decoded)
 }
