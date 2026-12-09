@@ -754,7 +754,7 @@ func (p *Policies) Validate() error {
 		return fmt.Errorf("incompatible version number %s with supported version %s", p.version, currentSupportDataVersion)
 	}
 
-	for _, policy := range p.volumePolicies {
+	for index, policy := range p.volumePolicies {
 		if err := policy.action.validate(); err != nil {
 			return errors.WithStack(err)
 		}
@@ -764,7 +764,7 @@ func (p *Policies) Validate() error {
 			}
 		}
 		if err := policy.validate(); err != nil {
-			return errors.WithStack(err)
+			return fmt.Errorf("volumePolicies[%d]: %w", index, err)
 		}
 	}
 
