@@ -31,7 +31,9 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/kopia/kopia/fs"
+	"github.com/kopia/kopia/fs/ignorefs"
 	"github.com/kopia/kopia/fs/localfs"
+	"github.com/kopia/kopia/fs/virtualfs"
 	"github.com/kopia/kopia/repo"
 	"github.com/kopia/kopia/repo/manifest"
 	"github.com/kopia/kopia/snapshot"
@@ -147,6 +149,15 @@ func setupPolicy(ctx context.Context, rep repo.RepositoryWriter, sourceInfo snap
 		return nil, errors.Wrap(err, "failed to read Exclude uploader config")
 	}
 	if len(patterns) > 0 {
+		// Kopia compiles ignore rules lazily while walking. A CACHEDIR.TAG at the
+		// source root can bypass that walk, so compile through the same public
+		// matcher on an empty virtual directory before touching the source tree.
+		validationPolicy := &policy.Policy{FilesPolicy: policy.FilesPolicy{IgnoreRules: patterns}}
+		validationTree := policy.BuildTree(map[string]*policy.Policy{".": validationPolicy}, policy.DefaultPolicy)
+		validationRoot := ignorefs.New(virtualfs.NewStaticDirectory("exclude-validation", nil), validationTree)
+		if _, err := fs.GetAllEntries(ctx, validationRoot); err != nil {
+			return nil, errors.Wrap(err, "invalid filesystem exclude patterns")
+		}
 		curPolicy.FilesPolicy.IgnoreRules = append(curPolicy.FilesPolicy.IgnoreRules, patterns...)
 	}
 	curPolicy.FilesPolicy.IgnoreRules = filesystemIgnoreRules(curPolicy.FilesPolicy.IgnoreRules, runtime.GOOS)

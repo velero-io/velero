@@ -1268,7 +1268,7 @@ func (traversingSnapshotUploader) Upload(ctx context.Context, root fs.Entry, tre
 	return nil, err
 }
 
-func TestMalformedExcludeFailsSnapshotUpload(t *testing.T) {
+func TestMalformedExcludeFailsBeforeCacheDirectoryCanBypassValidation(t *testing.T) {
 	oldSet, oldTree := setPolicyFunc, treeForSourceFunc
 	t.Cleanup(func() { setPolicyFunc, treeForSourceFunc = oldSet, oldTree })
 	var configured *policy.Policy
@@ -1282,9 +1282,24 @@ func TestMalformedExcludeFailsSnapshotUpload(t *testing.T) {
 	}
 	rep := &repomocks.RepositoryWriter{}
 	rep.On("Flush", mock.Anything).Return(nil)
-	root, err := getLocalFSEntry(t.TempDir())
+	sourcePath := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(sourcePath, "CACHEDIR.TAG"), []byte("Signature: 8a477f597d28d172789f06886806bc55\n"), 0600))
+	root, err := getLocalFSEntry(sourcePath)
 	require.NoError(t, err)
 	_, _, _, err = SnapshotSource(t.Context(), rep, traversingSnapshotUploader{}, snapshot.SourceInfo{}, root, true, "", nil, map[string]string{"Exclude": `["bad\\"]`}, &fakeProgressUpdater{}, logrus.New(), "invalid rules")
-	require.ErrorContains(t, err, "failed to upload the kopia snapshot")
+	require.ErrorContains(t, err, "invalid filesystem exclude patterns")
 	require.ErrorContains(t, err, "invalid pattern")
+}
+
+func TestCacheTaggedRootBypassesLazyMatcherCompilation(t *testing.T) {
+	path := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(path, "CACHEDIR.TAG"), []byte("Signature: 8a477f597d28d172789f06886806bc55\n"), 0600))
+	root, err := getLocalFSEntry(path)
+	require.NoError(t, err)
+	p := getDefaultPolicy()
+	p.FilesPolicy.IgnoreRules = []string{"bad\\"}
+	effective, _ := policy.MergePolicies([]*policy.Policy{p}, snapshot.SourceInfo{})
+	entries, err := fs.GetAllEntries(t.Context(), ignorefs.New(root.(fs.Directory), policy.BuildTree(map[string]*policy.Policy{".": effective}, policy.DefaultPolicy)))
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
