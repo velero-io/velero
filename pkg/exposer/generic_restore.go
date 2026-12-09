@@ -959,10 +959,11 @@ func (e *genericRestoreExposer) createRestorePVC(ctx context.Context, ownerObjec
 			},
 		},
 		Spec: corev1api.PersistentVolumeClaimSpec{
-			AccessModes:      targetPVC.Spec.AccessModes,
-			StorageClassName: targetPVC.Spec.StorageClassName,
-			VolumeMode:       targetPVC.Spec.VolumeMode,
-			Resources:        targetPVC.Spec.Resources,
+			AccessModes:               targetPVC.Spec.AccessModes,
+			StorageClassName:          targetPVC.Spec.StorageClassName,
+			VolumeMode:                targetPVC.Spec.VolumeMode,
+			Resources:                 targetPVC.Spec.Resources,
+			VolumeAttributesClassName: e.getRestorePVCVolumeAttributesClass(ctx, targetPVC, targetPV),
 		},
 	}
 
@@ -1041,6 +1042,51 @@ func (e *genericRestoreExposer) createRestorePVC(ctx context.Context, ownerObjec
 	}
 
 	return restorePVC, nil
+}
+
+// getRestorePVCVolumeAttributesClass returns the VolumeAttributesClass for the restorePVC.
+// For an in-place restore the restorePVC binds to the existing volume, so it takes the VAC the volume already has
+// and never triggers a modification through the short-lived restorePVC.
+// For a new volume it takes the target PVC's VAC, so the volume is provisioned with the right attributes and
+// no modification follows when the PV is rebound to the target PVC. The VAC is omitted when it would make
+// provisioning fail, because the data restore should not fail over a performance setting.
+func (e *genericRestoreExposer) getRestorePVCVolumeAttributesClass(ctx context.Context, targetPVC *corev1api.PersistentVolumeClaim, targetPV *corev1api.PersistentVolume) *string {
+	if targetPV != nil {
+		if targetPV.Spec.VolumeAttributesClassName == nil || *targetPV.Spec.VolumeAttributesClassName == "" {
+			return nil
+		}
+		vac := *targetPV.Spec.VolumeAttributesClassName
+		return &vac
+	}
+
+	if targetPVC.Spec.VolumeAttributesClassName == nil || *targetPVC.Spec.VolumeAttributesClassName == "" {
+		return nil
+	}
+	vac := *targetPVC.Spec.VolumeAttributesClassName
+
+	log := e.log.WithFields(logrus.Fields{
+		"target PVC":            fmt.Sprintf("%s/%s", targetPVC.Namespace, targetPVC.Name),
+		"volumeAttributesClass": vac,
+	})
+
+	driver, err := kube.GetVolumeAttributesClassDriver(ctx, e.kubeClient, vac)
+	if err != nil {
+		log.WithError(err).Warn("Failed to get the VolumeAttributesClass of the target PVC, creating the restore PVC without it")
+		return nil
+	}
+
+	provisioner, err := kube.GetStorageClassProvisioner(ctx, e.kubeClient, targetPVC.Spec.StorageClassName)
+	if err != nil {
+		log.WithError(err).Info("Failed to get the provisioner of the target PVC's StorageClass, skipping the driver check of the VolumeAttributesClass")
+		return &vac
+	}
+
+	if provisioner != "" && provisioner != driver {
+		log.Warnf("The VolumeAttributesClass belongs to driver %s, but the StorageClass provisioner is %s, creating the restore PVC without it", driver, provisioner)
+		return nil
+	}
+
+	return &vac
 }
 
 func (e *genericRestoreExposer) validateSelectedNode(ctx context.Context, node string, dataMover string, log logrus.FieldLogger) bool {
