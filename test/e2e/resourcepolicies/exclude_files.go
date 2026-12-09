@@ -20,13 +20,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"os"
 	"os/exec"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	. "github.com/velero-io/velero/test"
 	. "github.com/velero-io/velero/test/e2e/test"
 	"github.com/velero-io/velero/test/util/common"
@@ -193,10 +194,11 @@ func (e *ExcludeFilesCase) Init() error {
 		"--wait",
 	}
 	if e.globalYamlConfig != "" {
-		e.globalCMName = "global-cm-" + e.CaseBaseName
-		e.BackupArgs = append(e.BackupArgs,
-			"--annotations", fmt.Sprintf("%s=%s", velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation, e.globalCMName),
-		)
+		e.globalCMName = os.Getenv("EXCLUDE_FILES_GLOBAL_CONFIGMAP")
+		if e.globalCMName == "" {
+			e.globalCMName = "exclude-files-global"
+		}
+
 	}
 	switch {
 	case e.snapshotMoveData:
@@ -242,11 +244,25 @@ func (e *ExcludeFilesCase) Init() error {
 
 func (e *ExcludeFilesCase) CreateResources() error {
 	if e.globalYamlConfig != "" {
-		By(fmt.Sprintf("Create global configmap %s in namespace %s", e.globalCMName, e.VeleroCfg.VeleroNamespace), func() {
-			Expect(CreateConfigMapFromYAMLData(e.Client.ClientGo, e.globalYamlConfig, e.globalCMName, e.VeleroCfg.VeleroNamespace)).To(Succeed())
-		})
-		By(fmt.Sprintf("Waiting for global configmap %s ready", e.globalCMName), func() {
-			Expect(WaitForConfigMapComplete(e.Client.ClientGo, e.VeleroCfg.VeleroNamespace, e.globalCMName)).To(Succeed())
+		By("Verify dedicated server global-policy configuration", func() {
+			deploy, err := e.Client.ClientGo.AppsV1().Deployments(e.VeleroCfg.VeleroNamespace).Get(e.Ctx, "velero", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			configured := false
+			for _, container := range deploy.Spec.Template.Spec.Containers {
+				if container.Name == "velero" {
+					for _, arg := range container.Args {
+						if arg == "--global-backup-volume-policies-configmap="+e.globalCMName {
+							configured = true
+						}
+					}
+				}
+			}
+			Expect(configured).To(BeTrue(), "global cases require a dedicated test installation configured with the documented server flag")
+			cm, err := e.Client.ClientGo.CoreV1().ConfigMaps(e.VeleroCfg.VeleroNamespace).Get(e.Ctx, e.globalCMName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			cm.Data = map[string]string{"policy.yaml": e.globalYamlConfig}
+			_, err = e.Client.ClientGo.CoreV1().ConfigMaps(e.VeleroCfg.VeleroNamespace).Update(e.Ctx, cm, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
 		})
 	}
 
@@ -359,7 +375,14 @@ func (e *ExcludeFilesCase) Clean() error {
 		return nil
 	}
 	if e.globalCMName != "" {
-		_ = DeleteConfigMap(e.Client.ClientGo, e.VeleroCfg.VeleroNamespace, e.globalCMName)
+		cm, err := e.Client.ClientGo.CoreV1().ConfigMaps(e.VeleroCfg.VeleroNamespace).Get(e.Ctx, e.globalCMName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		cm.Data = map[string]string{"policy.yaml": "version: v1\nvolumePolicies: []\n"}
+		if _, err := e.Client.ClientGo.CoreV1().ConfigMaps(e.VeleroCfg.VeleroNamespace).Update(e.Ctx, cm, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
 	}
 	_ = DeleteConfigMap(e.Client.ClientGo, e.VeleroCfg.VeleroNamespace, e.cmName)
 	return e.GetTestCase().Clean()

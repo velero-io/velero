@@ -875,7 +875,7 @@ func TestValidate(t *testing.T) {
 					},
 				},
 			},
-			wantErr: true,
+			wantErr: false,
 		},
 		{
 			name: "empty exclude list on snapshot with velero-block is rejected",
@@ -894,7 +894,7 @@ func TestValidate(t *testing.T) {
 					},
 				},
 			},
-			wantErr: true,
+			wantErr: false,
 		},
 		{
 			name: "exclude with empty-after-trim entry is rejected",

@@ -3066,3 +3066,20 @@ func TestPrepareBackupRequest_DeduplicateExcludedNamespaces(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareBackupRequestDoesNotSelectGlobalPolicyFromAnnotation(t *testing.T) {
+	logger := logging.DefaultLogger(logrus.DebugLevel, logging.FormatText)
+	client := velerotest.NewFakeControllerRuntimeClient(t, builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "loc-1").Result())
+	apiServer := velerotest.NewAPIServer(t)
+	discoveryHelper, err := discovery.NewHelper(apiServer.DiscoveryClient, logger)
+	require.NoError(t, err)
+	c := &backupReconciler{logger: logger, discoveryHelper: discoveryHelper, kbClient: client, clock: &clock.RealClock{}, formatFlag: logging.FormatText, defaultBackupLocation: "loc-1"}
+	backup := defaultBackup().StorageLocation("loc-1").ObjectMeta(builder.WithAnnotations(velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation, "untrusted-missing-policy")).Result()
+	res := c.prepareBackupRequest(ctx, backup, logger)
+	defer res.WorkerPool.Stop()
+	for _, validationErr := range res.Status.ValidationErrors {
+		assert.NotContains(t, validationErr, "resource policies")
+	}
+	assert.Nil(t, res.ResPolicies)
+	assert.Empty(t, res.Annotations[velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation])
+}

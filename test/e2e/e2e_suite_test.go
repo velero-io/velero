@@ -555,6 +555,7 @@ var _ = Describe(
 )
 var _ = Describe(
 	"Velero test on additive exclude across matching Volume Policy rules",
+	Serial,
 	Label("ResourceFiltering", "ResourcePolicies", "FSBackup", "ExcludeFiles"),
 	ExcludeFilesAdditiveTest,
 )

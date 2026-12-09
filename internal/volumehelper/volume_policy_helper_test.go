@@ -17,6 +17,8 @@ limitations under the License.
 package volumehelper
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -24,11 +26,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/velero-io/velero/internal/resourcepolicies"
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
@@ -2322,7 +2326,7 @@ func TestGetPVAndMatchAction(t *testing.T) {
 			expectedErr:    false,
 		},
 		{
-			name:          "PVC without matching PV, returns errGetPVForPVC",
+			name:          "unbound PVC permits PVC-only resolution",
 			inputObj:      builder.ForPersistentVolumeClaim("ns", "pvc-1").Result(),
 			groupResource: kuberesource.PersistentVolumeClaims,
 			resourcePolicies: &resourcepolicies.ResourcePolicies{
@@ -2330,7 +2334,7 @@ func TestGetPVAndMatchAction(t *testing.T) {
 			},
 			expectedAction: nil,
 			expectedPVName: "",
-			expectedErr:    true,
+			expectedErr:    false,
 			expectedErrStr: "fail to get PV for PVC ns/pvc-1: fail to get PV for PVC",
 		},
 		{
@@ -2478,6 +2482,51 @@ func TestGetEffectiveExcludeRawBlock(t *testing.T) {
 				assert.Contains(t, logs.String(), "level=warning")
 				assert.Contains(t, logs.String(), "ns/pvc")
 				assert.Contains(t, logs.String(), "backing up the full volume")
+			}
+		})
+	}
+}
+
+type policyReadClient struct {
+	crclient.Client
+	failure error
+	reads   int
+}
+
+func (c *policyReadClient) Get(ctx context.Context, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+	if _, ok := obj.(*corev1api.PersistentVolume); ok {
+		c.reads++
+		if c.failure != nil {
+			return c.failure
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestResolveVolumePolicyAssignedPV(t *testing.T) {
+	p := &resourcepolicies.Policies{}
+	require.NoError(t, p.BuildPolicy(&resourcepolicies.ResourcePolicies{Version: "v1", VolumePolicies: []resourcepolicies.VolumePolicy{{Conditions: map[string]any{}, Action: resourcepolicies.Action{Type: resourcepolicies.Snapshot}, Exclude: []string{"*.tmp"}}}}))
+	pvc := builder.ForPersistentVolumeClaim("ns", "claim").VolumeName("pv").Phase(corev1api.ClaimBound).Result()
+	pv := builder.ForPersistentVolume("pv").Result()
+	for _, failure := range []error{nil, apierrors.NewNotFound(schema.GroupResource{Resource: "persistentvolumes"}, "pv"), apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumes"}, "pv", fmt.Errorf("denied")), context.DeadlineExceeded} {
+		t.Run(fmt.Sprint(failure), func(t *testing.T) {
+			client := &policyReadClient{Client: velerotest.NewFakeControllerRuntimeClient(t, pv), failure: failure}
+			vh := NewVolumeHelperImpl(p, ptr.To(true), logrus.New(), client, false, false, nil)
+			decision, err := vh.ResolveVolumePolicy(nil, pvc, true)
+			assert.Equal(t, 1, client.reads)
+			if failure != nil {
+				require.ErrorIs(t, err, failure)
+				require.Nil(t, decision)
+				obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pvc)
+				require.NoError(t, err)
+				_, err = vh.ShouldPerformSnapshot(&unstructured.Unstructured{Object: obj}, kuberesource.PersistentVolumeClaims)
+				require.ErrorIs(t, err, failure)
+				_, _, _, err = vh.GetActionParameters(&unstructured.Unstructured{Object: obj}, kuberesource.PersistentVolumeClaims)
+				require.ErrorIs(t, err, failure)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, "velero-fs", decision.DataMover)
+				assert.Equal(t, []string{"*.tmp"}, decision.Patterns)
 			}
 		})
 	}

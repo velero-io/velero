@@ -32,6 +32,7 @@ import (
 
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/util/datamover"
+	vhutil "github.com/velero-io/velero/pkg/util/volumehelper"
 	"github.com/velero-io/velero/pkg/util/wildcard"
 )
 
@@ -520,6 +521,9 @@ type Policies struct {
 }
 
 func unmarshalResourcePolicies(yamlData *string) (*ResourcePolicies, error) {
+	if err := validateExcludeYAML(*yamlData); err != nil {
+		return nil, err
+	}
 	resPolicies := &ResourcePolicies{}
 	err := decodeStruct(strings.NewReader(*yamlData), resPolicies)
 	if err != nil {
@@ -1143,4 +1147,42 @@ func (p *Policies) validateClusterScopedFilterPolicy() error {
 	}
 
 	return nil
+}
+
+// ResolveVolumePolicy evaluates a resolved source once for both backup paths.
+// Diagnostics are returned to the backup logger; the policy engine does not log.
+func (p *Policies) ResolveVolumePolicy(volume VolumeFilterData, movement bool) (*vhutil.VolumePolicyResolution, error) {
+	result := &vhutil.VolumePolicyResolution{SourceMode: volume.VolumeMode()}
+	if p == nil {
+		return result, nil
+	}
+	action, err := p.GetMatchAction(volume)
+	if err != nil {
+		return nil, err
+	}
+	if action != nil {
+		result.Matched, result.Action, result.Parameters = true, string(action.Type), action.Parameters
+		if action.Type == Snapshot {
+			result.DataMover, err = action.GetDataMover()
+			if err != nil {
+				return nil, err
+			}
+			result.SnapshotClass, err = action.GetSnapshotClass()
+			if err != nil {
+				return nil, err
+			}
+		} else if action.Type == FSBackup {
+			result.DataMover = datamover.DataMoverTypeVeleroFs
+		}
+	}
+	result.Patterns, result.Dropped, err = p.GetEffectiveExclude(volume)
+	if err != nil {
+		return nil, err
+	}
+	result.ResolvedPatterns = append([]string(nil), result.Patterns...)
+	if movement && result.SourceMode == corev1api.PersistentVolumeBlock && len(result.Patterns) > 0 {
+		result.Patterns = nil
+		result.IgnoreReason = "raw-block source cannot filter source data; backing up the full volume"
+	}
+	return result, nil
 }

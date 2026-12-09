@@ -1195,3 +1195,96 @@ func TestBackupRawBlockIgnoresExclude(t *testing.T) {
 		}))
 	s.uploderMock.AssertCalled(t, "Upload", mock.Anything, entry, mock.Anything, mock.Anything, mock.Anything)
 }
+
+// Walk the public ignorefs wrapper recursively: inspecting IgnoreRules alone
+// cannot establish pruning, anchoring, nested filters, or matcher errors.
+func TestFilesystemExcludeTraversal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rules   []string
+		files   map[string]string
+		want    []string
+		wantErr bool
+	}{
+		{name: "root anchoring", rules: []string{"/cache/*"}, files: map[string]string{"cache/a": "a", "nested/cache/b": "b"}, want: []string{"nested/cache/b"}},
+		{name: "directory prune", rules: []string{"cache/", "!cache/keep"}, files: map[string]string{"cache/keep": "a", "data": "b"}, want: []string{"data"}},
+		{name: "reachable negation", rules: []string{"cache/*", "!cache/keep"}, files: map[string]string{"cache/keep": "a", "cache/drop": "b"}, want: []string{"cache/keep"}},
+		{name: "include subtree", rules: []string{"/*", "!/important/"}, files: map[string]string{"important/deep/data": "a", "other": "b"}, want: []string{"important/deep/data"}},
+		{name: "double star and hash", rules: []string{"a/**/b", "#literal"}, files: map[string]string{"a/b": "a", "a/x/y/b": "b", "#literal": "c", "data": "d"}, want: []string{"data"}},
+		{name: "nested ignore override", rules: []string{"*.tmp"}, files: map[string]string{"nested/.kopiaignore": "!keep.tmp\n", "nested/keep.tmp": "a", "nested/drop.tmp": "b"}, want: []string{"nested/.kopiaignore", "nested/keep.tmp"}},
+		{name: "root ignore override", rules: []string{"*.tmp"}, files: map[string]string{".kopiaignore": "!keep.tmp\n", "keep.tmp": "a", "drop.tmp": "b"}, want: []string{".kopiaignore", "keep.tmp"}},
+		{name: "pruned ignore unreachable", rules: []string{"cache/"}, files: map[string]string{"cache/.kopiaignore": "!**\n", "cache/keep": "a", "data": "b"}, want: []string{"data"}},
+		{name: "cache tag independent of negation", rules: []string{"!**"}, files: map[string]string{"tag/CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55\n", "tag/data": "a", "data": "b"}, want: []string{"data"}},
+		{name: "no policy preserves filters", files: map[string]string{".kopiaignore": "*.tmp\n", "drop.tmp": "a", "keep": "b"}, want: []string{".kopiaignore", "keep"}},
+		{name: "malformed matcher", rules: []string{"bad\\"}, files: map[string]string{"data": "a"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootPath := t.TempDir()
+			for name, content := range tc.files {
+				path := filepath.Join(rootPath, filepath.FromSlash(name))
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+				require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+			}
+			p := getDefaultPolicy()
+			p.FilesPolicy.IgnoreRules = tc.rules
+			p, _ = policy.MergePolicies([]*policy.Policy{p}, snapshot.SourceInfo{})
+			root, err := getLocalFSEntry(rootPath)
+			require.NoError(t, err)
+			filtered := ignorefs.New(root.(fs.Directory), policy.BuildTree(map[string]*policy.Policy{".": p}, policy.DefaultPolicy))
+			var got []string
+			var walk func(fs.Directory, string) error
+			walk = func(dir fs.Directory, prefix string) error {
+				entries, err := fs.GetAllEntries(t.Context(), dir)
+				if err != nil {
+					return err
+				}
+				for _, entry := range entries {
+					name := prefix + entry.Name()
+					if child, ok := entry.(fs.Directory); ok {
+						if err := walk(child, name+"/"); err != nil {
+							return err
+						}
+					} else {
+						got = append(got, name)
+					}
+				}
+				return nil
+			}
+			err = walk(filtered, "")
+			if tc.wantErr {
+				require.ErrorContains(t, err, "invalid pattern")
+				return
+			}
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.want, got)
+		})
+	}
+}
+
+type traversingSnapshotUploader struct{}
+
+func (traversingSnapshotUploader) Upload(ctx context.Context, root fs.Entry, tree *policy.Tree, _ snapshot.SourceInfo, _ ...*snapshot.Manifest) (*snapshot.Manifest, error) {
+	_, err := fs.GetAllEntries(ctx, ignorefs.New(root.(fs.Directory), tree))
+	return nil, err
+}
+
+func TestMalformedExcludeFailsSnapshotUpload(t *testing.T) {
+	oldSet, oldTree := setPolicyFunc, treeForSourceFunc
+	t.Cleanup(func() { setPolicyFunc, treeForSourceFunc = oldSet, oldTree })
+	var configured *policy.Policy
+	setPolicyFunc = func(_ context.Context, _ repo.RepositoryWriter, _ snapshot.SourceInfo, p *policy.Policy) error {
+		configured = p
+		return nil
+	}
+	treeForSourceFunc = func(_ context.Context, _ repo.Repository, _ snapshot.SourceInfo) (*policy.Tree, error) {
+		effective, _ := policy.MergePolicies([]*policy.Policy{configured}, snapshot.SourceInfo{})
+		return policy.BuildTree(map[string]*policy.Policy{".": effective}, policy.DefaultPolicy), nil
+	}
+	rep := &repomocks.RepositoryWriter{}
+	rep.On("Flush", mock.Anything).Return(nil)
+	root, err := getLocalFSEntry(t.TempDir())
+	require.NoError(t, err)
+	_, _, _, err = SnapshotSource(t.Context(), rep, traversingSnapshotUploader{}, snapshot.SourceInfo{}, root, true, "", nil, map[string]string{"Exclude": `["bad\\"]`}, &fakeProgressUpdater{}, logrus.New(), "invalid rules")
+	require.ErrorContains(t, err, "failed to upload the kopia snapshot")
+	require.ErrorContains(t, err, "invalid pattern")
+}

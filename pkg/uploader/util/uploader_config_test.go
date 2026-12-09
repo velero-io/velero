@@ -353,6 +353,11 @@ func TestGetExclude(t *testing.T) {
 		expectedResult []string
 		expectErr      bool
 	}{
+		{name: "null list", uploaderCfg: map[string]string{Exclude: `null`}, expectErr: true},
+		{name: "null entry", uploaderCfg: map[string]string{Exclude: `[null]`}, expectErr: true},
+		{name: "number entry", uploaderCfg: map[string]string{Exclude: `[1]`}, expectErr: true},
+		{name: "boolean entry", uploaderCfg: map[string]string{Exclude: `[true]`}, expectErr: true},
+		{name: "mixed null", uploaderCfg: map[string]string{Exclude: `["*.tmp",null]`}, expectErr: true},
 		{
 			name:        "missing key",
 			uploaderCfg: map[string]string{},
@@ -360,6 +365,7 @@ func TestGetExclude(t *testing.T) {
 		{
 			name:        "empty value",
 			uploaderCfg: map[string]string{Exclude: "  "},
+			expectErr:   true,
 		},
 		{
 			name:           "round-trip including comma in pattern",

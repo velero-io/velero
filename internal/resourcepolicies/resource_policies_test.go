@@ -3823,3 +3823,51 @@ func TestPolicyMatches(t *testing.T) {
 		assert.False(t, policyMatches(p, vol))
 	})
 }
+
+func TestExcludeStructureThroughLoaders(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		for _, tc := range []struct {
+			fields string
+			valid  bool
+		}{
+			{`exclude: ["*.tmp", "!keep.tmp"]`, true},
+			{`exclude: [123]`, false}, {`exclude: [true]`, false}, {`exclude: [null]`, false},
+			{`exclude: [{path: cache}]`, false}, {`exclude: null`, false}, {`exclude: "*.tmp"`, false},
+			{`exclude: [" "]`, false}, {`inheritExcludes: null`, false}, {`inheritExcludes: yes`, false},
+			{`inheritExcludes: "false"`, false}, {`inheritExcludes: false`, !global},
+		} {
+			t.Run(fmt.Sprintf("global=%t/%s", global, tc.fields), func(t *testing.T) {
+				// The second rule can never win, but it must still be validated.
+				data := "version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: fs-backup}\n- conditions: {}\n  action: {type: fs-backup}\n  " + tc.fields + "\n"
+				cm := globalPolicyConfigMap("policy", data)
+				client := velerotest.NewFakeControllerRuntimeClient(t, cm)
+				var err error
+				if global {
+					_, err = GetGlobalResourcePolicies(client, "velero", "policy", logrus.New())
+				} else {
+					backup := velerov1api.Backup{ObjectMeta: metav1.ObjectMeta{Namespace: "velero"}}
+					backup.Spec.ResourcePolicy = &corev1api.TypedLocalObjectReference{Kind: "configmap", Name: "policy"}
+					_, err = GetResourcePoliciesFromBackupWithGlobal(backup, client, "", "velero", logrus.New())
+				}
+				if tc.valid {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+			})
+		}
+		for _, action := range []string{"skip", "custom", "fs-backup", "snapshot"} {
+			data := "version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: " + action + "}\n  exclude: []\n"
+			client := velerotest.NewFakeControllerRuntimeClient(t, globalPolicyConfigMap("policy", data))
+			if global {
+				_, err := GetGlobalResourcePolicies(client, "velero", "policy", logrus.New())
+				require.NoError(t, err)
+			} else {
+				backup := velerov1api.Backup{ObjectMeta: metav1.ObjectMeta{Namespace: "velero"}}
+				backup.Spec.ResourcePolicy = &corev1api.TypedLocalObjectReference{Kind: "configmap", Name: "policy"}
+				_, err := GetResourcePoliciesFromBackupWithGlobal(backup, client, "", "velero", logrus.New())
+				require.NoError(t, err)
+			}
+		}
+	}
+}

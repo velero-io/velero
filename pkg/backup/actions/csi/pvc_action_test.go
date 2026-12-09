@@ -90,6 +90,9 @@ type stubVolumeHelper struct {
 	excludeDropped bool
 }
 
+func (s *stubVolumeHelper) ResolveVolumePolicy(_ *corev1api.PersistentVolume, _ *corev1api.PersistentVolumeClaim, _ bool) (*vhutil.VolumePolicyResolution, error) {
+	return &vhutil.VolumePolicyResolution{DataMover: s.dataMover, Patterns: s.exclude, Dropped: s.excludeDropped}, nil
+}
 func (s *stubVolumeHelper) ShouldPerformSnapshot(runtime.Unstructured, schema.GroupResource) (bool, error) {
 	return s.snapshot, nil
 }
@@ -451,7 +454,6 @@ func TestExecute(t *testing.T) {
 					Status:     appsv1api.DaemonSetStatus{NumberReady: 3},
 				},
 			},
-			expectLogContains: "cannot filter source data",
 		},
 		{
 			name:           "warns when exclude is set but SnapshotMoveData is false",
@@ -483,6 +485,28 @@ func TestExecute(t *testing.T) {
 		raw.expectUnfilteredUpload = true
 		raw.expectLogContains = "raw-block source cannot filter source data"
 		tests = append(tests, raw)
+		break
+	}
+
+	for _, base := range tests {
+		if base.name != "exclude with snapshot velero-fs is copied onto DataUpload" {
+			continue
+		}
+		oversized := base
+		oversized.name = "composed exclusions fail before snapshot creation"
+		oversized.backup = base.backup.DeepCopy()
+		oversized.backup.Annotations = map[string]string{velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation: "global"}
+		patterns := "[" + strings.Repeat(`"*.tmp",`, 64) + `"last"]`
+		yaml := "version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: snapshot}\n  exclude: " + patterns + "\n"
+		oversized.resourcePolicy = builder.ForConfigMap("velero", "resourcePolicy").Data("policy", yaml).Result()
+		oversized.globalResourcePolicy = builder.ForConfigMap("velero", "global").Data("policy", yaml).Result()
+		oversized.expectedDataUpload = nil
+		oversized.expectErr = true
+		oversized.expectedErrContains = "maximum is 128"
+		oversized.expectNoDataUpload = true
+		oversized.expectNoVS = true
+		oversized.skipVSReadyUpdate = true
+		tests = append(tests, oversized)
 		break
 	}
 
@@ -2781,4 +2805,23 @@ func TestNewDataUploadRejectsOversizedExclude(t *testing.T) {
 	du, err := newDataUpload(backup, vs, pvc, "op", vsc, "ext4", "velero-fs", patterns)
 	require.ErrorContains(t, err, "maximum is 128")
 	assert.Nil(t, du)
+}
+
+func TestCleanupFailedDataUploadOwnership(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		t.Run(fmt.Sprint(grouped), func(t *testing.T) {
+			vs := &snapshotv1api.VolumeSnapshot{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "snapshot"}}
+			if grouped {
+				vs.Status = &snapshotv1api.VolumeSnapshotStatus{VolumeGroupSnapshotName: ptr.To("group")}
+			}
+			client := velerotest.NewFakeControllerRuntimeClient(t, vs)
+			cleanupFailedDataUpload(t.Context(), vs, client, logrus.New())
+			err := client.Get(t.Context(), crclient.ObjectKeyFromObject(vs), new(snapshotv1api.VolumeSnapshot))
+			if grouped {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
 }

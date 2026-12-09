@@ -214,10 +214,8 @@ func resultsKey(ns, name string) string {
 
 func (b *backupper) volumeFilterData(pvc *corev1api.PersistentVolumeClaim, volume *corev1api.Volume) (resourcepolicies.VolumeFilterData, error) {
 	if pvc != nil {
-		// Ignore err, if the PV is not available (Pending/Lost PVC or PV fetch failed) - try matching with PVC only
-		// GetPVForPVC returns nil for all error cases
-		pv, _ := kube.GetPVForPVC(pvc, b.crClient)
-		return resourcepolicies.NewVolumeFilterData(pv, nil, pvc), nil
+		pv, err := kube.GetPVForVolumePolicy(pvc, b.crClient)
+		return resourcepolicies.NewVolumeFilterData(pv, nil, pvc), err
 	}
 
 	if volume != nil {
@@ -330,41 +328,24 @@ func (b *backupper) BackupPodVolumes(backup *velerov1api.Backup, pod *corev1api.
 			}
 		}
 
-		var (
-			exclude        []string
-			excludeDropped bool
-		)
+		var exclude []string
+		var ignoredPatterns []string
+		var ignoreReason string
 		if resPolicies != nil {
 			vfd, err := b.volumeFilterData(pvc, &volume)
 			if err != nil {
 				errs = append(errs, errors.Wrapf(err, "error getting pv for volume %s", volumeName))
 				continue
 			}
-			action, err := resPolicies.GetMatchAction(vfd)
+			decision, err := resPolicies.ResolveVolumePolicy(vfd, true)
 			if err != nil {
-				errs = append(errs, errors.Wrapf(err, "error getting match action for volume %s", volumeName))
+				errs = append(errs, errors.Wrapf(err, "error resolving volume policy for %s", volumeName))
 				continue
 			}
-			exclude, excludeDropped, err = resPolicies.GetEffectiveExclude(vfd)
-			if err != nil {
-				errs = append(errs, errors.Wrapf(err, "error getting exclude patterns for volume %s", volumeName))
-				continue
-			}
-			if excludeDropped {
-				// The winning action (skip/custom/velero-block) cannot honor
-				// exclusions; inherited patterns are dropped.
-				actionType := ""
-				if action != nil {
-					actionType = string(action.Type)
-				}
-				log.Warnf("Volume policy exclusions from global baseline were dropped for volume %s of pod %s/%s: winning action %q cannot filter source data", volumeName, pod.Namespace, pod.Name, actionType)
-			} else if len(exclude) > 0 {
-				// Log at the wiring point (server process) so the
-				// resolved list lands in the backup logs.
-				log.WithField("exclude", exclude).Infof("Resolved volume policy exclude patterns for volume %s of pod %s/%s (uploader: %s)", volumeName, pod.Namespace, pod.Name, b.uploaderType)
-			}
+			exclude = decision.Patterns
+			ignoredPatterns, ignoreReason = decision.ResolvedPatterns, decision.IgnoreReason
 
-			if action != nil && action.Type == resourcepolicies.Skip {
+			if decision.Action == string(resourcepolicies.Skip) {
 				log.Infof("skip backup of volume %s for the matched resource policies", volumeName)
 				pvcSummary.addSkipped(volumeName, "matched action is 'skip' in chosen resource policies")
 				continue
@@ -401,6 +382,11 @@ func (b *backupper) BackupPodVolumes(backup *velerov1api.Backup, pod *corev1api.
 			continue
 		}
 
+		if ignoreReason != "" {
+			log.WithField("exclude", ignoredPatterns).Warnf("Volume policy exclude patterns are ignored for volume %s (effective data mover: velero-fs): %s", volumeName, ignoreReason)
+		} else if len(exclude) > 0 {
+			log.WithField("exclude", exclude).Infof("Resolved volume policy exclude patterns for volume %s of pod %s/%s (effective data mover: velero-fs)", volumeName, pod.Namespace, pod.Name)
+		}
 		volumeBackup, err := newPodVolumeBackup(backup, pod, volume, b.uploaderType, pvc, exclude)
 		if err != nil {
 			errs = append(errs, errors.Wrapf(err, "error creating PodVolumeBackup for volume %s", volumeName))

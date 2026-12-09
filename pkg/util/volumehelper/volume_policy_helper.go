@@ -29,7 +29,23 @@ type PVCMustInclusionTracker interface {
 	IsPVCIncluded(namespace, pvcName string) bool
 }
 
+// VolumePolicyResolution keeps a policy decision and its compatibility diagnostics
+// together. ResolvedPatterns precedes source compatibility; Patterns is transported.
+type VolumePolicyResolution struct {
+	Matched          bool
+	Action           string
+	Parameters       map[string]any
+	DataMover        string
+	SnapshotClass    string
+	SourceMode       corev1api.PersistentVolumeMode
+	ResolvedPatterns []string
+	Patterns         []string
+	Dropped          bool
+	IgnoreReason     string
+}
+
 type VolumeHelper interface {
+	ResolveVolumePolicy(pv *corev1api.PersistentVolume, pvc *corev1api.PersistentVolumeClaim, forDataMovement bool) (*VolumePolicyResolution, error)
 	ShouldPerformSnapshot(obj runtime.Unstructured, groupResource schema.GroupResource) (bool, error)
 	ShouldPerformFSBackup(volume corev1api.Volume, pod corev1api.Pod) (bool, error)
 	ShouldPerformCustomAction(obj runtime.Unstructured, groupResource schema.GroupResource, matchParams map[string]any) (bool, error)

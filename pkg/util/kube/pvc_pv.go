@@ -602,6 +602,22 @@ func MakePodPVCAttachment(volumeName string, volumeMode *corev1api.PersistentVol
 	return volumeMounts, volumeDevices, volumePath
 }
 
+// GetPVForVolumePolicy permits PVC-only matching only for genuinely unbound
+// claims. Assigned-PV read failures must not change which policy matches.
+func GetPVForVolumePolicy(pvc *corev1api.PersistentVolumeClaim, client crclient.Client) (*corev1api.PersistentVolume, error) {
+	if pvc.Spec.VolumeName == "" {
+		if pvc.Status.Phase == corev1api.ClaimBound {
+			return nil, errors.Errorf("bound PVC %s/%s has no assigned PV", pvc.Namespace, pvc.Name)
+		}
+		return nil, nil
+	}
+	pv := new(corev1api.PersistentVolume)
+	if err := client.Get(context.TODO(), crclient.ObjectKey{Name: pvc.Spec.VolumeName}, pv); err != nil {
+		return nil, errors.Wrapf(err, "failed to get assigned PV %s for PVC %s/%s", pvc.Spec.VolumeName, pvc.Namespace, pvc.Name)
+	}
+	return pv, nil
+}
+
 // GetPVForPVC returns the PersistentVolume backing a PVC
 // returns PV, error.
 // PV will be nil on error
