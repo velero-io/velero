@@ -19,6 +19,7 @@ package csi
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	volumegroupsnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
@@ -33,6 +34,7 @@ import (
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/builder"
 	factorymocks "github.com/velero-io/velero/pkg/client/mocks"
+	"github.com/velero-io/velero/pkg/label"
 	"github.com/velero-io/velero/pkg/plugin/velero"
 	velerotest "github.com/velero-io/velero/pkg/test"
 	"github.com/velero-io/velero/pkg/util"
@@ -270,14 +272,17 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 	testVGSHandle := "vgs-handle-123"
 	testSnapshotHandle := "snap-handle-456"
 
+	longRestoreName := "restore-" + strings.Repeat("c", 58) // 66 characters
+
 	tests := []struct {
-		name           string
-		vs             *snapshotv1api.VolumeSnapshot
-		restore        *velerov1api.Restore
-		existingVGSC   *volumegroupsnapshotv1.VolumeGroupSnapshotContent
-		expectVGSC     bool
-		expectErr      bool
-		expectedHandle string
+		name                 string
+		vs                   *snapshotv1api.VolumeSnapshot
+		restore              *velerov1api.Restore
+		existingVGSC         *volumegroupsnapshotv1.VolumeGroupSnapshotContent
+		expectVGSC           bool
+		expectErr            bool
+		expectedHandle       string
+		expectedRestoreLabel string
 	}{
 		{
 			name: "VS without VolumeGroupSnapshotHandle annotation - no VGSC created",
@@ -346,6 +351,25 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 			expectedHandle: testSnapshotHandle,
 		},
 		{
+			name: "VS with all required annotations and long restore name - VGSC label is sanitized",
+			vs: &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-vs-long-name",
+					Namespace: "test-ns",
+					Annotations: map[string]string{
+						velerov1api.VolumeGroupSnapshotHandleAnnotation: testVGSHandle,
+						velerov1api.VolumeSnapshotHandleAnnotation:      testSnapshotHandle,
+						velerov1api.DriverNameAnnotation:                testDriver,
+					},
+				},
+			},
+			restore:              builder.ForRestore("velero", longRestoreName).ObjectMeta(builder.WithUID("restore-uid-long")).Result(),
+			expectVGSC:           true,
+			expectErr:            false,
+			expectedHandle:       testSnapshotHandle,
+			expectedRestoreLabel: label.GetValidName(longRestoreName),
+		},
+		{
 			name: "VGSC already exists - should add snapshot handle",
 			vs: &snapshotv1api.VolumeSnapshot{
 				ObjectMeta: metav1.ObjectMeta{
@@ -409,6 +433,10 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 				require.NoError(t, getErr)
 				require.NotNil(t, vgsc.Spec.Source.GroupSnapshotHandles)
 				require.Contains(t, vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles, tc.expectedHandle)
+				if tc.expectedRestoreLabel != "" {
+					assert.Equal(t, tc.expectedRestoreLabel, vgsc.Labels[velerov1api.RestoreNameLabel])
+					assert.LessOrEqual(t, len(vgsc.Labels[velerov1api.RestoreNameLabel]), 63)
+				}
 			} else {
 				// If no VGSC expected, it's okay if Get returns not found or if vgscName is empty
 				if tc.vs.Annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation] != "" {
