@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2510,5 +2511,42 @@ func TestNewDataUpload(t *testing.T) {
 			assert.Equal(t, tc.expectedParentSnap, du.Spec.ParentSnapshot)
 			assert.Equal(t, tc.expectedDataMoverCfg, du.Spec.DataMoverConfig)
 		})
+	}
+}
+
+func TestPVCPodCacheConcurrentInitialization(t *testing.T) {
+	crClient := velerotest.NewFakeControllerRuntimeClient(
+		t,
+		builder.ForPod("ns-1", "pod-1").Result(),
+		builder.ForPod("ns-2", "pod-2").Result(),
+	)
+	action := &pvcBackupItemAction{
+		log:      logrus.New(),
+		crClient: crClient,
+	}
+	backup := builder.ForBackup(velerov1api.DefaultNamespace, "backup-1").Result()
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ns := fmt.Sprintf("ns-%d", (idx%2)+1)
+			if err := action.ensurePVCPodCacheForNamespace(t.Context(), ns); err != nil {
+				errs <- err
+				return
+			}
+			if _, err := action.getOrCreateVolumeHelper(backup); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
 	}
 }

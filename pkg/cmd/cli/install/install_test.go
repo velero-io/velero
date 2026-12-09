@@ -357,3 +357,17 @@ func TestExcludeNamespaceFromBackupFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrencyFlagsUsage(t *testing.T) {
+	o := NewInstallOptions()
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	o.BindFlags(flags)
+
+	itemBlockFlag := flags.Lookup("item-block-worker-count")
+	require.NotNil(t, itemBlockFlag, "item-block-worker-count flag should exist")
+	assert.Contains(t, itemBlockFlag.Usage, "Default is 4.")
+
+	concurrentBackupsFlag := flags.Lookup("concurrent-backups")
+	require.NotNil(t, concurrentBackupsFlag, "concurrent-backups flag should exist")
+	assert.Contains(t, concurrentBackupsFlag.Usage, "Default is 1.")
+}

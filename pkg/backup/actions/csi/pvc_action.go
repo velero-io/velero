@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -67,12 +68,13 @@ type pvcBackupItemAction struct {
 	crClient crclient.Client
 
 	// pvcPodCache provides lazy per-namespace caching of PVC-to-Pod mappings.
-	// Since plugin instances are unique per backup (created via newPluginManager and
-	// cleaned up via CleanupClients at backup completion), we can safely cache this
-	// without mutex or backup UID tracking.
-	// This avoids the O(N*M) performance issue when there are many PVCs and pods.
+	// Plugin instances are unique per backup (created via newPluginManager and
+	// cleaned up via CleanupClients at backup completion), and ItemBlock workers
+	// within a backup may invoke Execute concurrently, so cache initialization
+	// is guarded by pvcPodCacheOnce and map access is synchronized inside PVCPodCache.
 	// See issue #9179 and PR #9226 for details.
-	pvcPodCache *podvolumeutil.PVCPodCache
+	pvcPodCacheOnce sync.Once
+	pvcPodCache     *podvolumeutil.PVCPodCache
 }
 
 // AppliesTo returns information indicating that the PVCBackupItemAction
@@ -98,19 +100,24 @@ func (p *pvcBackupItemAction) validateBackup(backup velerov1api.Backup) (valid b
 	return true
 }
 
+func (p *pvcBackupItemAction) getPVCPodCache() *podvolumeutil.PVCPodCache {
+	p.pvcPodCacheOnce.Do(func() {
+		if p.pvcPodCache == nil {
+			p.pvcPodCache = podvolumeutil.NewPVCPodCache()
+		}
+	})
+	return p.pvcPodCache
+}
+
 // ensurePVCPodCacheForNamespace ensures the PVC-to-Pod cache is built for the given namespace.
 // This uses lazy per-namespace caching following the pattern from PR #9226.
-// Since plugin instances are unique per backup, we can safely cache without mutex or backup UID tracking.
 func (p *pvcBackupItemAction) ensurePVCPodCacheForNamespace(ctx context.Context, namespace string) error {
-	// Initialize cache if needed
-	if p.pvcPodCache == nil {
-		p.pvcPodCache = podvolumeutil.NewPVCPodCache()
-	}
+	cache := p.getPVCPodCache()
 
 	// Build cache for namespace if not already done
-	if !p.pvcPodCache.IsNamespaceBuilt(namespace) {
+	if !cache.IsNamespaceBuilt(namespace) {
 		p.log.Debugf("Building PVC-to-Pod cache for namespace %s", namespace)
-		if err := p.pvcPodCache.BuildCacheForNamespace(ctx, namespace, p.crClient); err != nil {
+		if err := cache.BuildCacheForNamespace(ctx, namespace, p.crClient); err != nil {
 			return errors.Wrapf(err, "failed to build PVC-to-Pod cache for namespace %s", namespace)
 		}
 	}
@@ -125,7 +132,7 @@ func (p *pvcBackupItemAction) getVolumeHelperWithCache(backup *velerov1api.Backu
 		*backup,
 		p.crClient,
 		p.log,
-		p.pvcPodCache,
+		p.getPVCPodCache(),
 		nil,
 	)
 	if err != nil {
@@ -138,15 +145,7 @@ func (p *pvcBackupItemAction) getVolumeHelperWithCache(backup *velerov1api.Backu
 // The VolumeHelper uses the pvcPodCache which is populated lazily as namespaces are encountered.
 // Callers should use ensurePVCPodCacheForNamespace before calling methods that need
 // PVC-to-Pod lookups for a specific namespace.
-// Since plugin instances are unique per backup (created via newPluginManager and
-// cleaned up via CleanupClients at backup completion), we can safely cache this.
-// See issue #9179 and PR #9226 for details.
 func (p *pvcBackupItemAction) getOrCreateVolumeHelper(backup *velerov1api.Backup) (vhutil.VolumeHelper, error) {
-	// Initialize the PVC-to-Pod cache if needed
-	if p.pvcPodCache == nil {
-		p.pvcPodCache = podvolumeutil.NewPVCPodCache()
-	}
-
 	// Return the VolumeHelper with our lazily-built cache
 	// The cache will be populated incrementally as namespaces are encountered
 	return p.getVolumeHelperWithCache(backup)

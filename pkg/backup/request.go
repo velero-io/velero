@@ -88,6 +88,7 @@ type Request struct {
 	// used to ensure PodVolumeBackups (FSB) are created for these PVCs even when PVCs are
 	// excluded by global or fine-grained backup resource filters.
 	MustIncludeAdditionalItemPVCs *backedUpItemsMap
+	itemOperationsMu              sync.Mutex
 	itemOperationsList            *[]*itemoperation.BackupOperation
 	ResPolicies                   *resourcepolicies.Policies
 	SkippedVolumeTracker          *skipVolumeTracker
@@ -125,11 +126,24 @@ type NamespacedFilterPattern struct {
 
 // GetItemOperationsList returns ItemOperationsList, initializing it if necessary
 func (r *Request) GetItemOperationsList() *[]*itemoperation.BackupOperation {
+	r.itemOperationsMu.Lock()
+	defer r.itemOperationsMu.Unlock()
 	if r.itemOperationsList == nil {
 		list := []*itemoperation.BackupOperation{}
 		r.itemOperationsList = &list
 	}
 	return r.itemOperationsList
+}
+
+// AddItemOperation safely appends op to the backup's itemOperationsList.
+func (r *Request) AddItemOperation(op *itemoperation.BackupOperation) {
+	r.itemOperationsMu.Lock()
+	defer r.itemOperationsMu.Unlock()
+	if r.itemOperationsList == nil {
+		list := []*itemoperation.BackupOperation{}
+		r.itemOperationsList = &list
+	}
+	*r.itemOperationsList = append(*r.itemOperationsList, op)
 }
 
 // BackupResourceList returns the list of backed up resources grouped by the API
