@@ -6641,7 +6641,10 @@ func TestOuterExclusionWarnings(t *testing.T) {
 			pv.Spec.ClaimRef = &corev1api.ObjectReference{Namespace: "ns", Name: "claim"}
 			pvc := builder.ForPersistentVolumeClaim("ns", "claim").VolumeName("pv").Phase(corev1api.ClaimBound).Result()
 			pod := builder.ForPod("ns", "pod").Result()
-			pod.Spec.Volumes = []corev1api.Volume{{Name: "data", VolumeSource: corev1api.VolumeSource{PersistentVolumeClaim: &corev1api.PersistentVolumeClaimVolumeSource{ClaimName: "claim"}}}}
+			pod.Spec.Volumes = []corev1api.Volume{{Name: "data", VolumeSource: corev1api.VolumeSource{PersistentVolumeClaim: &corev1api.PersistentVolumeClaimVolumeSource{ClaimName: "claim"}}}} // Real pods receive a projected service-account volume automatically.
+			// It is not a policy data source and must not create a second warning.
+			pod.Spec.Volumes = append(pod.Spec.Volumes, corev1api.Volume{Name: "kube-api-access-token", VolumeSource: corev1api.VolumeSource{Projected: &corev1api.ProjectedVolumeSource{}}})
+
 			for _, obj := range []kbclient.Object{pv, pvc} {
 				require.NoError(t, h.backupper.kbClient.Create(t.Context(), obj))
 			}

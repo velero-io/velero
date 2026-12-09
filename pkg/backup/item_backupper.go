@@ -245,7 +245,7 @@ func (ib *itemBackupper) backupItemInternal(logger logrus.FieldLogger, obj runti
 			// already backed up (this would be in a read-write-many scenario,
 			// where it's been backed up from another pod), since we don't need >1 backup per PVC.
 			for _, volume := range pod.Spec.Volumes {
-				if ib.backupRequest.ResPolicies != nil {
+				if ib.backupRequest.ResPolicies != nil && volumehelper.IsPodVolumeDataSource(volume) {
 					var pv *corev1api.PersistentVolume
 					var pvc *corev1api.PersistentVolumeClaim
 					var err error

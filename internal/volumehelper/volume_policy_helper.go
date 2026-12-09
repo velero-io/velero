@@ -3,7 +3,6 @@ package volumehelper
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
@@ -416,38 +415,17 @@ func (v *volumeHelperImpl) GetSnapshotClass(obj runtime.Unstructured, groupResou
 }
 
 func (v *volumeHelperImpl) shouldIncludeVolumeInBackup(vol corev1api.Volume, pod corev1api.Pod) bool {
+	if !vhutil.IsPodVolumeDataSource(vol) {
+		return false
+	}
 	includeVolumeInBackup := true
-	// cannot backup hostpath volumes as they are not mounted into /var/lib/kubelet/pods
-	// and therefore not accessible to the node agent daemon set.
-	if vol.HostPath != nil {
-		includeVolumeInBackup = false
-	}
-	// don't backup volumes mounting secrets. Secrets will be backed up separately.
-	if vol.Secret != nil {
-		includeVolumeInBackup = false
-	}
-	// don't backup volumes mounting ConfigMaps. ConfigMaps will be backed up separately.
-	if vol.ConfigMap != nil {
-		includeVolumeInBackup = false
-	}
-	// don't backup volumes mounted as projected volumes, all data in those come from kube state.
-	if vol.Projected != nil {
-		includeVolumeInBackup = false
-	}
-	// don't backup DownwardAPI volumes, all data in those come from kube state.
-	if vol.DownwardAPI != nil {
-		includeVolumeInBackup = false
-	}
+
 	if vol.PersistentVolumeClaim != nil {
 		if v.backupExcludePVC {
 			if v.pvcMustInclusionTracker == nil || !v.pvcMustInclusionTracker.IsPVCIncluded(pod.Namespace, vol.PersistentVolumeClaim.ClaimName) {
 				includeVolumeInBackup = false
 			}
 		}
-	}
-	// don't include volumes that mount the default service account token.
-	if strings.HasPrefix(vol.Name, "default-token") {
-		includeVolumeInBackup = false
 	}
 	return includeVolumeInBackup
 }
