@@ -1,0 +1,1 @@
+Fix a data race in restore: copy the object read from the informer cache before changing it
