@@ -86,7 +86,7 @@ func TestGetVolumeAttributesClassDriver(t *testing.T) {
 			case test.notFound:
 				assert.True(t, apierrors.IsNotFound(err))
 			case test.expectedErr != "":
-				assert.EqualError(t, err, test.expectedErr)
+				require.EqualError(t, err, test.expectedErr)
 			default:
 				require.NoError(t, err)
 				assert.Equal(t, test.expected, driver)
