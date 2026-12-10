@@ -34,8 +34,13 @@ USER 65534:65534
 #######################################################################
 
 FROM registry.redhat.io/ubi9/ubi:latest
-RUN dnf -y reinstall tzdata && dnf clean all
-RUN dnf -y install less nmap-ncat openssl && dnf clean all
+# OADP-9169: reinstall tzdata so /usr/share/zoneinfo is present in the final
+# image; the TZ env var is silently ignored otherwise. Keep the reinstall in
+# the same RUN as the package installs -- a standalone install line is
+# silently dropped by ART's Dockerfile processing during Konflux builds
+# (see ART-21639 / OADP-8442). The test fails the build loudly rather than
+# shipping an image with a missing zoneinfo database.
+RUN dnf -y install less nmap-ncat openssl && dnf -y reinstall tzdata && dnf clean all && test -f /usr/share/zoneinfo/America/New_York
 COPY --from=builder /workspace/bin/velero velero
 COPY --from=builder /workspace/bin/velero-restore-helper velero-restore-helper
 COPY --from=builder /workspace/bin/velero-helper velero-helper
