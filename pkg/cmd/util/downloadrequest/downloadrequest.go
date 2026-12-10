@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -183,6 +184,10 @@ func download(
 		return err
 	}
 
+	// Preserve the stored object bytes; gzip artifacts are decoded explicitly below.
+	// An explicit header prevents the HTTP transport from transparently decompressing them.
+	httpReq.Header.Set("Accept-Encoding", "gzip")
+
 	if encryptionKey != "" {
 		httpReq.Header.Set("x-amz-server-side-encryption-customer-algorithm", "AES256")
 		httpReq.Header.Set("x-amz-server-side-encryption-customer-key", base64.StdEncoding.EncodeToString([]byte(encryptionKey)))
@@ -202,13 +207,22 @@ func download(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return errors.Wrapf(err, "request failed: unable to decode response body")
-		}
-
 		if resp.StatusCode == http.StatusNotFound {
 			return ErrNotFound
+		}
+
+		var errorBody io.Reader = resp.Body
+		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+			reader, err := gzip.NewReader(resp.Body)
+			if err != nil {
+				return errors.Wrapf(err, "request failed: unable to decode response body")
+			}
+			defer reader.Close()
+			errorBody = reader
+		}
+		body, err := io.ReadAll(errorBody)
+		if err != nil {
+			return errors.Wrapf(err, "request failed: unable to decode response body")
 		}
 
 		return errors.Errorf("request failed: %v", string(body))
