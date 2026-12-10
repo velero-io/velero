@@ -26,7 +26,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/util/workqueue"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -38,11 +38,10 @@ import (
 )
 
 func TestStart(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, velerov1.AddToScheme(scheme))
+	require.NoError(t, velerov1.AddToScheme(scheme.Scheme))
 
 	ctx, cancelFunc := context.WithCancel(t.Context())
-	client := (&fake.ClientBuilder{}).WithScheme(scheme).Build()
+	client := (&fake.ClientBuilder{}).Build()
 	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedItemBasedRateLimiter[reconcile.Request]())
 	source := NewPeriodicalEnqueueSource(logrus.WithContext(ctx).WithField("controller", "PES_TEST"), client, &velerov1.ScheduleList{}, 1*time.Second, PeriodicalEnqueueSourceOption{})
 
@@ -71,11 +70,10 @@ func TestStart(t *testing.T) {
 }
 
 func TestPredicate(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, velerov1.AddToScheme(scheme))
+	require.NoError(t, velerov1.AddToScheme(scheme.Scheme))
 
 	ctx, cancelFunc := context.WithCancel(t.Context())
-	client := (&fake.ClientBuilder{}).WithScheme(scheme).Build()
+	client := (&fake.ClientBuilder{}).Build()
 	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedItemBasedRateLimiter[reconcile.Request]())
 
 	pred := NewGenericEventPredicate(func(object crclient.Object) bool {
@@ -116,11 +114,10 @@ func TestPredicate(t *testing.T) {
 }
 
 func TestOrder(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, velerov1.AddToScheme(scheme))
+	require.NoError(t, velerov1.AddToScheme(scheme.Scheme))
 
 	ctx, cancelFunc := context.WithCancel(t.Context())
-	client := (&fake.ClientBuilder{}).WithScheme(scheme).Build()
+	client := (&fake.ClientBuilder{}).Build()
 	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedItemBasedRateLimiter[reconcile.Request]())
 	source := NewPeriodicalEnqueueSource(
 		logrus.WithContext(ctx).WithField("controller", "PES_TEST"),

@@ -64,3 +64,51 @@ func TestDownloadPreservesObjectEncoding(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadEncodedError(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		for _, encoding := range []string{"", "gzip"} {
+			t.Run(http.StatusText(status)+"/encoding="+encoding, func(t *testing.T) {
+				const diagnostic = "<Error><Code>AccessDenied</Code></Error>"
+				var body bytes.Buffer
+				if encoding == "gzip" {
+					writer := gzip.NewWriter(&body)
+					_, err := writer.Write([]byte(diagnostic))
+					require.NoError(t, err)
+					require.NoError(t, writer.Close())
+				} else {
+					body.WriteString(diagnostic)
+				}
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if encoding != "" {
+						w.Header().Set("Content-Encoding", encoding)
+					}
+					w.WriteHeader(status)
+					_, _ = w.Write(body.Bytes())
+				}))
+				defer server.Close()
+				var output bytes.Buffer
+				err := download(t.Context(), server.URL, velerov1api.DownloadTargetKindBackupContents, &output, false, "", "", "")
+				if status == http.StatusNotFound {
+					require.ErrorIs(t, err, ErrNotFound)
+				} else {
+					require.EqualError(t, err, "request failed: "+diagnostic)
+				}
+				require.Empty(t, output.Bytes())
+			})
+		}
+	}
+}
+
+func TestDownloadInvalidEncodedError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("invalid gzip"))
+	}))
+	defer server.Close()
+	var output bytes.Buffer
+	err := download(t.Context(), server.URL, velerov1api.DownloadTargetKindBackupContents, &output, false, "", "", "")
+	require.ErrorContains(t, err, "request failed: unable to decode response body")
+	require.Empty(t, output.Bytes())
+}

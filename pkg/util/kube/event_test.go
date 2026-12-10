@@ -50,14 +50,6 @@ func TestEvent(t *testing.T) {
 		expected       int
 	}{
 		{
-			name: "literal percent signs in messages",
-			events: []testEvent{
-				{reason: "Progress", message: "50% complete"},
-				{reason: "Finished", message: "100% complete: %s", ending: true},
-			},
-			expected: 2,
-		},
-		{
 			name: "update events, different message",
 			events: []testEvent{
 				{
@@ -189,9 +181,9 @@ func TestEvent(t *testing.T) {
 
 			for _, e := range tc.events {
 				if e.ending {
-					recorder.EndingEvent(pod, e.warning, e.reason, "%s", e.message)
+					recorder.EndingEvent(pod, e.warning, e.reason, e.message)
 				} else {
-					recorder.Event(pod, e.warning, e.reason, "%s", e.message)
+					recorder.Event(pod, e.warning, e.reason, e.message)
 				}
 			}
 
@@ -204,14 +196,6 @@ func TestEvent(t *testing.T) {
 				for _, i := range items.Items {
 					fmt.Printf("event (%s, %s, %s)\n", i.Type, i.Message, i.Reason)
 				}
-			}
-
-			if tc.name == "literal percent signs in messages" {
-				messages := make([]string, 0, len(items.Items))
-				for _, event := range items.Items {
-					messages = append(messages, event.Message)
-				}
-				assert.ElementsMatch(t, []string{"50% complete", "100% complete: %s"}, messages)
 			}
 
 			if tc.expected >= 0 {

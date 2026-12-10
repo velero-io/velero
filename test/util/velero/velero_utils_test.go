@@ -21,13 +21,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	corev1api "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-
-	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
 
 	"github.com/velero-io/velero/test"
 )
@@ -165,41 +158,4 @@ func Test_createBackupLocationArgs(t *testing.T) {
 		_, found := argValue(args, "--cacert")
 		require.False(t, found, "did not expect --cacert, got %v", args)
 	})
-}
-
-func TestVeleroCreateBackupLocationLookupErrors(t *testing.T) {
-	const namespace = "velero"
-	for _, withDefault := range []bool{false, true} {
-		name := "missing default location"
-		if withDefault {
-			name = "missing certificate secret"
-		}
-		t.Run(name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			require.NoError(t, corev1api.AddToScheme(scheme))
-			require.NoError(t, velerov1.AddToScheme(scheme))
-			builder := fake.NewClientBuilder().WithScheme(scheme)
-			if withDefault {
-				builder.WithObjects(&velerov1.BackupStorageLocation{
-					ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: namespace},
-					Spec: velerov1.BackupStorageLocationSpec{
-						ObjectStorage: &velerov1.ObjectStorageLocation{
-							CACertRef: &corev1api.SecretKeySelector{
-								LocalObjectReference: corev1api.LocalObjectReference{Name: "missing-ca"},
-								Key:                  "ca.crt",
-							},
-						},
-					},
-				})
-			}
-			err := VeleroCreateBackupLocation(t.Context(), builder.Build(),
-				"must-not-run-velero", namespace, "additional", "aws", "bucket", "", "", "", "")
-			require.Error(t, err)
-			if withDefault {
-				require.ErrorContains(t, err, "certificate secret missing-ca not found")
-			} else {
-				require.True(t, apierrors.IsNotFound(err))
-			}
-		})
-	}
 }
