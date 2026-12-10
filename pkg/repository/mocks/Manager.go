@@ -147,17 +147,17 @@ func (_m *Manager) InitRepo(repo *v1.BackupRepository) error {
 	return r0
 }
 
-// PrepareRepo provides a mock function with given fields: repo
-func (_m *Manager) PrepareRepo(repo *v1.BackupRepository) error {
-	ret := _m.Called(repo)
+// PrepareRepo provides a mock function with given fields: ctx, repo
+func (_m *Manager) PrepareRepo(ctx context.Context, repo *v1.BackupRepository) error {
+	ret := _m.Called(ctx, repo)
 
 	if len(ret) == 0 {
 		panic("no return value specified for PrepareRepo")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(*v1.BackupRepository) error); ok {
-		r0 = rf(repo)
+	if rf, ok := ret.Get(0).(func(context.Context, *v1.BackupRepository) error); ok {
+		r0 = rf(ctx, repo)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -183,17 +183,17 @@ func (_m *Manager) PruneRepo(repo *v1.BackupRepository) error {
 	return r0
 }
 
-// UnlockRepo provides a mock function with given fields: repo
-func (_m *Manager) UnlockRepo(repo *v1.BackupRepository) error {
-	ret := _m.Called(repo)
+// UnlockRepo provides a mock function with given fields: ctx, repo
+func (_m *Manager) UnlockRepo(ctx context.Context, repo *v1.BackupRepository) error {
+	ret := _m.Called(ctx, repo)
 
 	if len(ret) == 0 {
 		panic("no return value specified for UnlockRepo")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(*v1.BackupRepository) error); ok {
-		r0 = rf(repo)
+	if rf, ok := ret.Get(0).(func(context.Context, *v1.BackupRepository) error); ok {
+		r0 = rf(ctx, repo)
 	} else {
 		r0 = ret.Error(0)
 	}
