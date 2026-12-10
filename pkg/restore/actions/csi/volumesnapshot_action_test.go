@@ -234,6 +234,43 @@ func TestVSExecute(t *testing.T) {
 	}
 }
 
+// TestVSExecuteReadsGroupMemberHandlesFromItem covers an older backup, for which
+// the restorer fills in the group member handles on the item only, so that the
+// item from the backup reaches every restore action unchanged.
+func TestVSExecuteReadsGroupMemberHandlesFromItem(t *testing.T) {
+	fromBackup := builder.ForVolumeSnapshot("ns", "vs-1").
+		ObjectMeta(builder.WithAnnotationsMap(map[string]string{
+			velerov1api.VolumeGroupSnapshotHandleAnnotation: "group-1",
+			velerov1api.VolumeSnapshotHandleAnnotation:      "snap-a",
+			velerov1api.DriverNameAnnotation:                "hostpath.csi.k8s.io",
+		})).
+		Status().
+		BoundVolumeSnapshotContentName("vsc-1").
+		Result()
+	item := fromBackup.DeepCopy()
+	item.Annotations[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation] = `["snap-a","snap-b"]`
+
+	toUnstructured := func(vs *snapshotv1api.VolumeSnapshot) *unstructured.Unstructured {
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(vs)
+		require.NoError(t, err)
+		return &unstructured.Unstructured{Object: obj}
+	}
+
+	crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t)
+	p := volumeSnapshotRestoreItemAction{log: logrus.StandardLogger(), crClient: crClient}
+
+	_, err := p.Execute(&velero.RestoreItemActionExecuteInput{
+		Item:           toUnstructured(item),
+		ItemFromBackup: toUnstructured(fromBackup),
+		Restore:        builder.ForRestore("velero", "restore").ObjectMeta(builder.WithUID("restore-uid")).Result(),
+	})
+	require.NoError(t, err)
+
+	vgsc, err := csiutil.GetVGSC(t.Context(), crClient, util.GenerateSha256FromRestoreUIDAndVsName("restore-uid", "group-1"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"snap-a", "snap-b"}, vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles)
+}
+
 func TestVSAppliesTo(t *testing.T) {
 	p := volumeSnapshotRestoreItemAction{
 		log: logrus.StandardLogger(),
@@ -501,7 +538,7 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 				crClient: crClient,
 			}
 
-			err := p.ensureStubVGSCExists(context.Background(), tc.vs, tc.restore)
+			err := p.ensureStubVGSCExists(context.Background(), tc.vs, tc.vs, tc.restore)
 			if tc.expectedWarning != "" {
 				var warnings []string
 				for _, entry := range logHook.AllEntries() {

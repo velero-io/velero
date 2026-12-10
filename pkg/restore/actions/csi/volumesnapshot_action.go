@@ -83,9 +83,13 @@ func resetVolumeSnapshotAnnotation(vs *snapshotv1api.VolumeSnapshot) {
 // was created as part of a VolumeGroupSnapshot. This is needed for CSI drivers
 // like Ceph RBD that populate volumeGroupSnapshotHandle on pre-provisioned snapshots.
 // The CSI snapshot controller requires a VGSC with matching handle to exist.
+// vs is the VolumeSnapshot from the backup. item is the VolumeSnapshot being
+// restored, which carries the group member handles: for older backups the
+// restorer fills them in on the item only.
 func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 	ctx context.Context,
 	vs *snapshotv1api.VolumeSnapshot,
+	item *snapshotv1api.VolumeSnapshot,
 	restore *velerov1api.Restore,
 ) error {
 	vgsh, ok := vs.Annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation]
@@ -156,7 +160,7 @@ func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 			Source: volumegroupsnapshotv1.VolumeGroupSnapshotContentSource{
 				GroupSnapshotHandles: &volumegroupsnapshotv1.GroupSnapshotHandles{
 					VolumeGroupSnapshotHandle: vgsh,
-					VolumeSnapshotHandles:     p.groupMemberHandles(vs, snapshotHandle),
+					VolumeSnapshotHandles:     p.groupMemberHandles(item, snapshotHandle),
 				},
 			},
 			VolumeGroupSnapshotRef: corev1api.ObjectReference{
@@ -258,7 +262,7 @@ func (p *volumeSnapshotRestoreItemAction) Execute(
 
 	// Create stub VGSC if this snapshot was created via VolumeGroupSnapshot
 	// This must happen before VSC is created, as the CSI controller requires VGSC to exist
-	if err := p.ensureStubVGSCExists(context.Background(), &vsFromBackup, input.Restore); err != nil {
+	if err := p.ensureStubVGSCExists(context.Background(), &vsFromBackup, &vs, input.Restore); err != nil {
 		p.log.Warnf("Failed to create stub VGSC for VS %s/%s: %v", vsFromBackup.Namespace, vsFromBackup.Name, err)
 		// Continue with restore, VGSC creation failure should not block restore
 	}

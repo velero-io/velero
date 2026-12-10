@@ -5798,9 +5798,18 @@ func TestRestoreFillsGroupMemberHandles(t *testing.T) {
 			assertEmptyResults(t, warnings, errs)
 
 			assert.Equal(t, tc.wantSet, setOnItem, "member handles on the item")
-			assert.Equal(t, tc.wantSet, setOnBackup, "member handles on the item from the backup")
 			assert.Equal(t, tc.want, fromItem)
-			assert.Equal(t, tc.want, fromBackup)
+
+			// The item from the backup must reach every restore action unchanged.
+			var inBackup string
+			var setInBackup bool
+			for i := 0; i+1 < len(tc.annotations); i += 2 {
+				if tc.annotations[i] == velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation {
+					inBackup, setInBackup = tc.annotations[i+1], true
+				}
+			}
+			assert.Equal(t, setInBackup, setOnBackup, "member handles on the item from the backup")
+			assert.Equal(t, inBackup, fromBackup)
 		})
 	}
 }
@@ -5836,11 +5845,14 @@ func TestRestoreFillsGroupMemberHandlesOncePerVolumeSnapshot(t *testing.T) {
 		},
 	}
 	seen := map[string]string{}
+	inBackupItem := map[string]bool{}
 	vsAction := &pluggableAction{
 		selector: velero.ResourceSelector{IncludedResources: []string{"volumesnapshots.snapshot.storage.k8s.io"}},
 		executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
-			item := input.ItemFromBackup.(*unstructured.Unstructured)
+			item := input.Item.(*unstructured.Unstructured)
 			seen[item.GetName()] = item.GetAnnotations()[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]
+			fromBackup := input.ItemFromBackup.(*unstructured.Unstructured)
+			_, inBackupItem[fromBackup.GetName()] = fromBackup.GetAnnotations()[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]
 			return &velero.RestoreItemActionExecuteOutput{UpdatedItem: input.Item}, nil
 		},
 	}
@@ -5872,6 +5884,8 @@ func TestRestoreFillsGroupMemberHandlesOncePerVolumeSnapshot(t *testing.T) {
 		"vs-1": `["snap-a","snap-b"]`,
 		"vs-2": `["snap-d"]`,
 	}, seen)
+	assert.Equal(t, map[string]bool{"vs-1": false, "vs-2": false}, inBackupItem,
+		"the item from the backup must reach the restore actions unchanged")
 
 	fallbacks, skippedVS1 := 0, false
 	for _, entry := range hook.AllEntries() {

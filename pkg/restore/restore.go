@@ -1475,8 +1475,7 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 	}
 
 	// Make a copy of object retrieved from backup to make it available unchanged
-	// inside restore actions. The one exception is the VolumeGroupSnapshot
-	// member handles that addGroupMemberHandles fills in for older backups.
+	//inside restore actions.
 	itemFromBackup := obj.DeepCopy()
 
 	complete, err := isCompleted(obj, groupResource)
@@ -1518,10 +1517,10 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		ctx.restoredItems[itemKey] = itemStatus
 	}()
 
-	// Fill in on both copies, so the restore actions see the backup item as a
-	// backup taken by this version would have recorded it.
+	// Fill in on obj only, so the restore actions get the item as a backup taken
+	// by this version would have recorded it, and itemFromBackup stays unchanged.
 	if groupResource == kuberesource.VolumeSnapshots {
-		ctx.addGroupMemberHandles(restoreLogger, obj, itemFromBackup)
+		ctx.addGroupMemberHandles(restoreLogger, obj)
 	}
 
 	// TODO: move to restore item action if/when we add a ShouldRestore() method
@@ -2453,9 +2452,9 @@ func groupMemberHandlesFromVolumeInfo(volumeInfos map[string]volume.BackupVolume
 // VolumeGroupSnapshotContent it creates, or the CSI driver rejects the stub.
 // The backup volume info only lists the volumes the backup snapshotted, so a
 // member whose volume was not snapshotted, such as one a volume policy skipped,
-// is still missing. The handles are looked up
-// from vs and set on vs and on its copies, such as the item from the backup.
-func (ctx *restoreContext) addGroupMemberHandles(log logrus.FieldLogger, vs *unstructured.Unstructured, copies ...*unstructured.Unstructured) {
+// is still missing. The handles are set on vs only. The item from the backup
+// stays unchanged, so the restore action reads them from the item it restores.
+func (ctx *restoreContext) addGroupMemberHandles(log logrus.FieldLogger, vs *unstructured.Unstructured) {
 	annotations := vs.GetAnnotations()
 	groupHandle := annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation]
 	if groupHandle == "" {
@@ -2475,14 +2474,8 @@ func (ctx *restoreContext) addGroupMemberHandles(log logrus.FieldLogger, vs *uns
 		log.WithError(err).Warnf("Failed to encode the snapshot handles of VolumeGroupSnapshot %s", groupHandle)
 		return
 	}
-	for _, obj := range append([]*unstructured.Unstructured{vs}, copies...) {
-		objAnnotations := obj.GetAnnotations()
-		if objAnnotations == nil {
-			objAnnotations = map[string]string{}
-		}
-		objAnnotations[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation] = string(encoded)
-		obj.SetAnnotations(objAnnotations)
-	}
+	annotations[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation] = string(encoded)
+	vs.SetAnnotations(annotations)
 	log.Infof("The backup has no member snapshot handles for VolumeGroupSnapshot %s, using the %d recorded in the backup volume info", groupHandle, len(handles))
 }
 
