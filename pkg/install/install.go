@@ -147,7 +147,7 @@ func crdsAreReady(kbClient kbclient.Client, crds []*unstructured.Unstructured) (
 
 	err := wait.PollUntilContextTimeout(context.Background(), time.Second, time.Minute, true, crdReadinessFn)
 	if err != nil {
-		return false, errors.Wrap(err, "Error polling for CRDs")
+		return false, errors.Wrap(err, "error polling for CRDs")
 	}
 	return true, nil
 }
@@ -173,7 +173,7 @@ func DeploymentIsReady(factory client.DynamicFactory, namespace string) (bool, e
 	}
 	c, err := factory.ClientForGroupVersionResource(gvk.GroupVersion(), apiResource, namespace)
 	if err != nil {
-		return false, errors.Wrapf(err, "Error creating client for deployment polling")
+		return false, errors.Wrapf(err, "error creating client for deployment polling")
 	}
 	// declare this variable out of scope so we can return it
 	var isReady bool
@@ -227,7 +227,7 @@ func daemonSetIsReady(factory client.DynamicFactory, namespace string, name stri
 
 	c, err := factory.ClientForGroupVersionResource(gvk.GroupVersion(), apiResource, namespace)
 	if err != nil {
-		return false, errors.Wrapf(err, "Error creating client for daemonset polling")
+		return false, errors.Wrapf(err, "error creating client for daemonset polling")
 	}
 
 	// declare this variable out of scope so we can return it
@@ -303,7 +303,7 @@ func createOrApplyResource(r *unstructured.Unstructured, factory client.DynamicF
 		}
 
 		if _, err := c.Apply(r.GetName(), r, applyOpts); err != nil {
-			return errors.Wrapf(err, "Error applying resource %s", id)
+			return errors.Wrapf(err, "error applying resource %s", id)
 		}
 		log("applied")
 	} else {
@@ -311,7 +311,7 @@ func createOrApplyResource(r *unstructured.Unstructured, factory client.DynamicF
 		if _, err := c.Create(r); apierrors.IsAlreadyExists(err) {
 			log("already exists, proceeding")
 		} else if err != nil {
-			return errors.Wrapf(err, "Error creating resource %s", id)
+			return errors.Wrapf(err, "error creating resource %s", id)
 		} else {
 			log("created")
 		}
@@ -340,7 +340,7 @@ func CreateClient(r *unstructured.Unstructured, factory client.DynamicFactory, w
 
 	c, err := factory.ClientForGroupVersionResource(gvk.GroupVersion(), apiResource, r.GetNamespace())
 	if err != nil {
-		return nil, errors.Wrapf(err, "Error creating client for resource %s", id)
+		return nil, errors.Wrapf(err, "error creating client for resource %s", id)
 	}
 
 	return c, nil
