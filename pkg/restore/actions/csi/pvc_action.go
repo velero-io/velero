@@ -537,6 +537,10 @@ func newDataDownload(
 	if pv != nil {
 		pvName = pv.Name
 	}
+	restoreLabels := label.NewLabelsForRestore(restore.Name)
+	restoreLabels[velerov1api.RestoreUIDLabel] = string(restore.UID)
+	restoreLabels[velerov1api.AsyncOperationIDLabel] = operationID
+
 	dataDownload := &velerov2alpha1.DataDownload{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: velerov2alpha1.SchemeGroupVersion.String(),
@@ -554,11 +558,7 @@ func newDataDownload(
 					Controller: boolptr.True(),
 				},
 			},
-			Labels: map[string]string{
-				velerov1api.RestoreNameLabel:      label.GetValidName(restore.Name),
-				velerov1api.RestoreUIDLabel:       string(restore.UID),
-				velerov1api.AsyncOperationIDLabel: operationID,
-			},
+			Labels: restoreLabels,
 		},
 		Spec: velerov2alpha1.DataDownloadSpec{
 			TargetVolume: velerov2alpha1.TargetVolumeSpec{
@@ -705,9 +705,7 @@ func (p *pvcRestoreItemAction) deleteExistingPVC(ctx context.Context, logger *lo
 func (p *pvcRestoreItemAction) createVolumeSnapshot(ctx context.Context, logger *logrus.Entry, restore *velerov1api.Restore, pvc corev1api.PersistentVolumeClaim, vsClass string, timeout time.Duration) (vs *snapshotv1api.VolumeSnapshot, err error) {
 	logger.Infof("creating VolumeSnapshot for PVC %s/%s with VolumeSnapshotClass %s", pvc.Namespace, pvc.Name, vsClass)
 
-	labels := map[string]string{
-		velerov1api.RestoreNameLabel: label.GetValidName(restore.Name),
-	}
+	labels := label.NewLabelsForRestore(restore.Name)
 	for k, v := range pvc.ObjectMeta.Labels {
 		labels[k] = v
 	}

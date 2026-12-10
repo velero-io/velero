@@ -282,6 +282,10 @@ ForEachVolume:
 }
 
 func newPodVolumeRestore(restore *velerov1api.Restore, pod *corev1api.Pod, backupLocation, volume, snapshot string, size int64, repoIdentifier, uploaderType, sourceNamespace string, pvc *corev1api.PersistentVolumeClaim) *velerov1api.PodVolumeRestore {
+	restoreLabels := label.NewLabelsForRestore(restore.Name)
+	restoreLabels[velerov1api.RestoreUIDLabel] = string(restore.UID)
+	restoreLabels[velerov1api.PodUIDLabel] = string(pod.UID)
+
 	pvr := &velerov1api.PodVolumeRestore{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:    restore.Namespace,
@@ -295,11 +299,7 @@ func newPodVolumeRestore(restore *velerov1api.Restore, pod *corev1api.Pod, backu
 					Controller: boolptr.True(),
 				},
 			},
-			Labels: map[string]string{
-				velerov1api.RestoreNameLabel: label.GetValidName(restore.Name),
-				velerov1api.RestoreUIDLabel:  string(restore.UID),
-				velerov1api.PodUIDLabel:      string(pod.UID),
-			},
+			Labels: restoreLabels,
 		},
 		Spec: velerov1api.PodVolumeRestoreSpec{
 			Pod: corev1api.ObjectReference{

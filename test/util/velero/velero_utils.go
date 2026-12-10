@@ -51,6 +51,7 @@ import (
 	cliinstall "github.com/velero-io/velero/pkg/cmd/cli/install"
 	"github.com/velero-io/velero/pkg/cmd/util/cacert"
 	"github.com/velero-io/velero/pkg/cmd/util/flag"
+	labelutil "github.com/velero-io/velero/pkg/label"
 	veleroexec "github.com/velero-io/velero/pkg/util/exec"
 	"github.com/velero-io/velero/test"
 	. "github.com/velero-io/velero/test"
@@ -1545,9 +1546,7 @@ func RestorePVRNum(ctx context.Context, veleroNamespace, restoreName string) (in
 		ctx,
 		veleroNamespace,
 		"PodVolumeRestore",
-		map[string]string{
-			velerov1api.RestoreNameLabel: restoreName,
-		},
+		labelutil.NewLabelsForRestore(restoreName),
 	)
 
 	return len(outputList), err

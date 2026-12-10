@@ -500,7 +500,7 @@ func (ctx *finalizerContext) cleanupStubVGSC() (warnings results.Result) {
 	vgscList, err := csiutil.ListVGSC(
 		context.Background(),
 		ctx.crClient,
-		label.NewLabelsForRestore(ctx.restore.Name),
+		client.MatchingLabelsSelector{Selector: label.NewSelectorForRestore(ctx.restore.Name)},
 	)
 	if err != nil {
 		if errors.Is(err, csiutil.ErrVGSAPINotAvailable) {

@@ -25,6 +25,7 @@ import (
 	controllerclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/label"
 	. "github.com/velero-io/velero/test/e2e/test"
 	"github.com/velero-io/velero/test/util/common"
 )
@@ -83,7 +84,7 @@ func (f *FilesystemInplaceRestore) Verify() error {
 	restores := new(velerov1.PodVolumeRestoreList)
 	if err := f.Client.Kubebuilder.List(f.Ctx, restores,
 		controllerclient.InNamespace(f.VeleroCfg.VeleroNamespace),
-		controllerclient.MatchingLabels{velerov1.RestoreNameLabel: f.RestoreName}); err != nil {
+		controllerclient.MatchingLabelsSelector{Selector: label.NewSelectorForRestore(f.RestoreName)}); err != nil {
 		return err
 	}
 	Expect(restores.Items).To(HaveLen(1), "Expected one PodVolumeRestore for the workload volume")
