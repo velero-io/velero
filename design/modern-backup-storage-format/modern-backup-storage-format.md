@@ -376,32 +376,18 @@ The data flow for volume backup/restore is not changed. Merely, in Format 1.x, t
 Below is the spec of RSD:
 ```go
 type StorageDescriptor struct {
-    FormatVersion                 string                         `json:"formatVersion"`
-    BSLID                         string                         `json:"bslID"`
-    MinVeleroVersion              string                         `json:"minVeleroVersion"`
-    Compression                   CompressionConfig              `json:"compression"`
-    KDF                           KDFConfig                      `json:"kdf"`
-    HeaderChecksum                string                         `json:"headerChecksum"`
-    Encryption                    EncryptionEnvelope             `json:"encryption"`
-    AuxiliaryDataEncryption       *AuxiliaryDataEncryption `json:"auxiliaryDataEncryption,omitempty"`
-}
-
-type CompressionConfig struct {
-    Algorithm string `json:"algorithm"`
-    Level     int    `json:"level"`
-}
-
-type KDFConfig struct {
-    Algorithm  string    `json:"algorithm"`
-    Salt       string    `json:"salt"`
-    Iterations int       `json:"iterations"`
-    PRF        string    `json:"prf"`
+	FormatVersion           string                  `json:"formatVersion"`
+	BSLID                   string                  `json:"bslID"`
+	HeaderChecksum          string                  `json:"headerChecksum"`
+	Encryption              EncryptionEnvelope      `json:"encryption"`
+	AuxiliaryDataEncryption AuxiliaryDataEncryption `json:"auxiliaryDataEncryption"`
+	Compression             string                  `json:"compression"`
 }
 
 type EncryptionEnvelope struct {
-    Algorithm            string `json:"algorithm"`
-    WrappedKey           string `json:"wrappedKey"`
-    KeyFingerprint       string `json:"keyFingerprint"`
+    WrappedKey       string `json:"wrappedKey"`
+    KeyFingerprint   string `json:"keyFingerprint"`
+    Salt             string `json:"salt"`
 }
 
 type AuxiliaryDataEncryption struct {
@@ -429,17 +415,15 @@ type BackupStorageLocationSpec struct {
 }
 
 type BSLEncryptionConfig struct {
-    // SecretName specifies the Kubernetes Secret containing the passphrase.
-    // The Secret must be in the Velero namespace; its data key is always the BSL name.
-    // Defaults to bsl-encryption if not specified.
-    // +optional
-    SecretName string `json:"secretName,omitempty"`
+	// SecretName specifies the Kubernetes Secret containing the passphrase.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	SecretName string `json:"secretName"`
 
-    // AuxiliaryDataEncryptionConfig specifies initialization-time encryption settings for auxiliary data.
-    // Configured by the user when creating the BSL CR.
-    // +optional
-    // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="auxiliaryDataEncryptionConfig is immutable after BSL creation"
-    AuxiliaryDataEncryptionConfig *AuxiliaryDataEncryption `json:"auxiliaryDataEncryptionConfig,omitempty"`
+	// AuxiliaryDataEncryptionConfig specifies encryption settings for auxiliary data when initializing new storage.
+	// An omitted setting leaves encryption disabled for that data.
+	// +optional
+	AuxiliaryDataEncryptionConfig AuxiliaryDataEncryption `json:"auxiliaryDataEncryptionConfig,omitempty"`
 }
 
 type BackupStorageLocationStatus struct {
