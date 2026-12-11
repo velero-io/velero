@@ -453,14 +453,7 @@ func TestGetVolumeMountsFromVeleroServer(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got := GetVolumeMountsFromVeleroServer(test.deploy)
-			if len(got) != len(test.want) {
-				t.Errorf("expected volume mounts to have %d elements, got %d", len(test.want), len(got))
-			}
-			for i, want := range test.want {
-				if got[i] != want {
-					t.Errorf("expected volume mount at index %d to be %v, got %v", i, want, got[i])
-				}
-			}
+			assert.Equal(t, test.want, got)
 		})
 	}
 }

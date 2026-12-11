@@ -662,7 +662,11 @@ func VeleroCreateBackupLocation(ctx context.Context,
 	// one needs the same CA bundle. `velero install --cacert` already stored it
 	// in the default BSL, so take it from there instead of asking for the path
 	// a second time.
-	caCert, err := cacert.GetCACertFromBSL(ctx, client, veleroNamespace, common.DefaultBSLName)
+	defaultBSL := &velerov1api.BackupStorageLocation{}
+	if err := client.Get(ctx, kbclient.ObjectKey{Namespace: veleroNamespace, Name: common.DefaultBSLName}, defaultBSL); err != nil {
+		return err
+	}
+	caCert, err := cacert.GetCACertFromBSL(ctx, client, defaultBSL)
 	if err != nil {
 		return err
 	}
