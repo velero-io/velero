@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -51,6 +52,7 @@ import (
 	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
 	"github.com/velero-io/velero/pkg/builder"
 	"github.com/velero-io/velero/pkg/itemoperation"
+	"github.com/velero-io/velero/pkg/label"
 	"github.com/velero-io/velero/pkg/metrics"
 	persistencemocks "github.com/velero-io/velero/pkg/persistence/mocks"
 	"github.com/velero-io/velero/pkg/plugin/clientmgmt"
@@ -952,14 +954,17 @@ func TestHasVolumeGroupSnapshotHandles(t *testing.T) {
 func TestCleanupStubVGSC(t *testing.T) {
 	snapshotHandle1 := "snap-handle-1"
 	snapshotHandle2 := "snap-handle-2"
+	longRestoreName := "restore-" + strings.Repeat("b", 58) // 66 characters
 
 	tests := []struct {
-		name              string
-		restore           *velerov1api.Restore
-		existingVGSCs     []*volumegroupsnapshotv1.VolumeGroupSnapshotContent
-		existingVSCs      []*snapshotv1api.VolumeSnapshotContent
-		expectedRemaining int
-		expectedWarnings  bool
+		name                     string
+		restore                  *velerov1api.Restore
+		existingVGSCs            []*volumegroupsnapshotv1.VolumeGroupSnapshotContent
+		existingVSCs             []*snapshotv1api.VolumeSnapshotContent
+		resourceTimeout          time.Duration
+		expectedRemaining        int
+		expectedWarnings         bool
+		expectedWarningSubstring string
 	}{
 		{
 			name:              "no stub VGSCs to clean up",
@@ -1157,6 +1162,106 @@ func TestCleanupStubVGSC(t *testing.T) {
 			expectedRemaining: 0,
 			expectedWarnings:  false,
 		},
+		{
+			name:    "long restore name matches sanitized VGSC and VSC labels",
+			restore: builder.ForRestore(velerov1api.DefaultNamespace, longRestoreName).Result(),
+			existingVGSCs: []*volumegroupsnapshotv1.VolumeGroupSnapshotContent{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "vgsc-stub-long-name",
+						Labels: map[string]string{
+							velerov1api.RestoreNameLabel: label.GetValidName(longRestoreName),
+						},
+					},
+					Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
+						Driver: "rbd.csi.ceph.com",
+						Source: volumegroupsnapshotv1.VolumeGroupSnapshotContentSource{
+							GroupSnapshotHandles: &volumegroupsnapshotv1.GroupSnapshotHandles{
+								VolumeGroupSnapshotHandle: "vgs-handle-long-name",
+								VolumeSnapshotHandles:     []string{snapshotHandle1},
+							},
+						},
+					},
+				},
+			},
+			existingVSCs: []*snapshotv1api.VolumeSnapshotContent{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "vsc-long-name",
+						Labels: map[string]string{
+							velerov1api.RestoreNameLabel: label.GetValidName(longRestoreName),
+						},
+					},
+					Spec: snapshotv1api.VolumeSnapshotContentSpec{
+						Driver:         "rbd.csi.ceph.com",
+						DeletionPolicy: snapshotv1api.VolumeSnapshotContentRetain,
+						Source: snapshotv1api.VolumeSnapshotContentSource{
+							SnapshotHandle: &snapshotHandle1,
+						},
+						VolumeSnapshotRef: corev1api.ObjectReference{
+							Name:      "vs-long-name",
+							Namespace: "ns-1",
+						},
+					},
+					Status: &snapshotv1api.VolumeSnapshotContentStatus{
+						ReadyToUse: boolptr.True(),
+					},
+				},
+			},
+			expectedRemaining: 0,
+			expectedWarnings:  false,
+		},
+		{
+			name:    "long restore name with not-ready VSC times out and warns",
+			restore: builder.ForRestore(velerov1api.DefaultNamespace, longRestoreName).Result(),
+			existingVGSCs: []*volumegroupsnapshotv1.VolumeGroupSnapshotContent{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "vgsc-stub-long-name-not-ready",
+						Labels: map[string]string{
+							velerov1api.RestoreNameLabel: label.GetValidName(longRestoreName),
+						},
+					},
+					Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
+						Driver: "rbd.csi.ceph.com",
+						Source: volumegroupsnapshotv1.VolumeGroupSnapshotContentSource{
+							GroupSnapshotHandles: &volumegroupsnapshotv1.GroupSnapshotHandles{
+								VolumeGroupSnapshotHandle: "vgs-handle-long-name-not-ready",
+								VolumeSnapshotHandles:     []string{snapshotHandle1},
+							},
+						},
+					},
+				},
+			},
+			existingVSCs: []*snapshotv1api.VolumeSnapshotContent{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "vsc-long-name-not-ready",
+						Labels: map[string]string{
+							velerov1api.RestoreNameLabel: label.GetValidName(longRestoreName),
+						},
+					},
+					Spec: snapshotv1api.VolumeSnapshotContentSpec{
+						Driver:         "rbd.csi.ceph.com",
+						DeletionPolicy: snapshotv1api.VolumeSnapshotContentRetain,
+						Source: snapshotv1api.VolumeSnapshotContentSource{
+							SnapshotHandle: &snapshotHandle1,
+						},
+						VolumeSnapshotRef: corev1api.ObjectReference{
+							Name:      "vs-long-name-not-ready",
+							Namespace: "ns-1",
+						},
+					},
+					Status: &snapshotv1api.VolumeSnapshotContentStatus{
+						ReadyToUse: ptr.To(false),
+					},
+				},
+			},
+			resourceTimeout:          1 * time.Second,
+			expectedRemaining:        0,
+			expectedWarnings:         true,
+			expectedWarningSubstring: "timed out waiting for VSCs related to VGSC",
+		},
 	}
 
 	for _, tc := range tests {
@@ -1175,17 +1280,32 @@ func TestCleanupStubVGSC(t *testing.T) {
 			}
 			crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t, seed...)
 
+			// Verify the seeded VSC fixtures exist independently of the selector
+			// under test. This makes a broken fixture fail with a clear message
+			// instead of looking like a selector regression.
+			for _, vsc := range tc.existingVSCs {
+				require.NoError(t, crClient.Get(t.Context(), crclient.ObjectKey{Name: vsc.Name}, &snapshotv1api.VolumeSnapshotContent{}))
+			}
+
+			resourceTimeout := tc.resourceTimeout
+			if resourceTimeout == 0 {
+				resourceTimeout = 10 * time.Second
+			}
 			ctx := &finalizerContext{
 				logger:          logger,
 				crClient:        crClient,
 				restore:         tc.restore,
-				resourceTimeout: 10 * time.Second,
+				resourceTimeout: resourceTimeout,
 			}
 
 			warnings := ctx.cleanupStubVGSC()
 
 			if tc.expectedWarnings {
 				assert.False(t, warnings.IsEmpty())
+				if tc.expectedWarningSubstring != "" {
+					require.NotEmpty(t, warnings.Namespaces["cluster"])
+					assert.Contains(t, warnings.Namespaces["cluster"][0], tc.expectedWarningSubstring)
+				}
 			} else {
 				assert.True(t, warnings.IsEmpty(), "expected no warnings")
 			}
@@ -1404,4 +1524,55 @@ func TestUpdateVolumeInfos(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateVolumeInfosLongRestoreName(t *testing.T) {
+	// A Restore name can be up to 253 characters, but a label value is capped
+	// at 63 bytes. DataDownloads are labeled with
+	// label.GetValidName(restore.Name), so the finalizer's list selector must
+	// use the same sanitized value or it will not find them (and a real API
+	// server will reject the selector outright).
+	longRestoreName := "restore-" + strings.Repeat("a", 58) // 66 characters
+	require.Greater(t, len(longRestoreName), 63)
+
+	restore := builder.ForRestore("velero", longRestoreName).Result()
+	dataDownload := builder.ForDataDownload("velero", "dd-long-name").
+		ObjectMeta(builder.WithLabelsMap(map[string]string{
+			velerov1api.RestoreNameLabel: label.GetValidName(longRestoreName),
+		})).
+		TargetVolume(velerov2alpha1.TargetVolumeSpec{PVC: "pvc-1", Namespace: "ns-1"}).
+		TotalBytes(4096).
+		IncrementalBytes(1024).
+		Phase(velerov2alpha1.DataDownloadPhaseCompleted).
+		FallbackFull(true).
+		Result()
+
+	fakeClient := velerotest.NewFakeControllerRuntimeClient(t, dataDownload)
+
+	backupStore := &persistencemocks.BackupStore{}
+	backupStore.On("PutRestoreVolumeInfo", longRestoreName, mock.Anything).Return(nil)
+
+	ctx := &finalizerContext{
+		logger:      velerotest.NewLogger(),
+		restore:     restore,
+		crClient:    fakeClient,
+		backupStore: backupStore,
+		restoreVolumeInfos: []*volume.RestoreVolumeInfo{
+			{
+				PVCName:      "pvc-1",
+				PVCNamespace: "ns-1",
+				SnapshotDataMovementInfo: &volume.RestoreSnapshotDataMovementInfo{
+					DataMover: "velero",
+				},
+			},
+		},
+	}
+
+	errs := ctx.updateVolumeInfos()
+	assert.True(t, errs.IsEmpty(), "expected no errors, got: %v", errs)
+	assert.Equal(t, int64(4096), ctx.restoreVolumeInfos[0].SnapshotDataMovementInfo.Size)
+	assert.Equal(t, ptr.To(int64(1024)), ctx.restoreVolumeInfos[0].SnapshotDataMovementInfo.IncrementalSize)
+	assert.Equal(t, velerov2alpha1.DataDownloadPhaseCompleted, ctx.restoreVolumeInfos[0].SnapshotDataMovementInfo.Phase)
+	assert.True(t, ctx.restoreVolumeInfos[0].FallbackFull)
+	backupStore.AssertExpectations(t)
 }

@@ -901,6 +901,65 @@ func TestBackupOldResourceFiltering(t *testing.T) {
 	}
 }
 
+// TestBackupClusterScopedResourcesWithNamespaceExcludedByLabel verifies that excluding
+// namespaces labeled velero.io/exclude-from-backup=true (which the backup controller adds to
+// spec.excludedNamespaces) doesn't stop a backup of all namespaces from including
+// cluster-scoped resources, while excluding other namespaces still does.
+func TestBackupClusterScopedResourcesWithNamespaceExcludedByLabel(t *testing.T) {
+	tests := []struct {
+		name   string
+		backup *velerov1.Backup
+		want   []string
+	}{
+		{
+			name:   "excluding only the labeled namespace still includes cluster-scoped resources",
+			backup: defaultBackup().ExcludedNamespaces("velero").Result(),
+			want: []string{
+				"resources/pods/namespaces/ns-1/pod-1.json",
+				"resources/pods/v1-preferredversion/namespaces/ns-1/pod-1.json",
+				"resources/persistentvolumes/cluster/pv-1.json",
+				"resources/persistentvolumes/v1-preferredversion/cluster/pv-1.json",
+			},
+		},
+		{
+			name:   "excluding an unlabeled namespace does not include cluster-scoped resources",
+			backup: defaultBackup().ExcludedNamespaces("velero", "ns-1").Result(),
+			want:   []string{},
+		},
+	}
+
+	itemBlockPool := StartItemBlockWorkerPool(t.Context(), 1, logrus.StandardLogger())
+	defer itemBlockPool.Stop()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				h   = newHarness(t, itemBlockPool)
+				req = &Request{
+					Backup:               tc.backup,
+					SkippedVolumeTracker: NewSkipVolumeTracker(),
+					BackedUpItems:        NewBackedUpItemsMap(),
+					WorkerPool:           itemBlockPool,
+				}
+				backupFile = bytes.NewBuffer([]byte{})
+			)
+
+			require.NoError(t, h.backupper.kbClient.Create(t.Context(), builder.ForNamespace("ns-1").Result()))
+			require.NoError(t, h.backupper.kbClient.Create(t.Context(),
+				builder.ForNamespace("velero").ObjectMeta(builder.WithLabels(velerov1.ExcludeFromBackupLabel, "true")).Result()))
+
+			h.addItems(t, test.Pods(
+				builder.ForPod("ns-1", "pod-1").Result(),
+				builder.ForPod("velero", "velero-pod").Result(),
+			))
+			h.addItems(t, test.PVs(builder.ForPersistentVolume("pv-1").Result()))
+
+			h.backupper.Backup(h.log, req, backupFile, nil, nil, nil)
+
+			assertTarballContents(t, backupFile, append(tc.want, "metadata/version")...)
+		})
+	}
+}
+
 // TestCRDInclusion tests whether related CRDs are included, based on
 // backed-up resources and "include cluster resources" flag, and
 // verifies that the set of items written to the backup tarball are
@@ -3506,6 +3565,61 @@ func TestBackupWithAsyncOperations(t *testing.T) {
 	}
 }
 
+// TestBackupWithAsyncOperationsMultipleWorkers verifies that every async
+// operation is recorded when ItemBlocks are processed by more than one worker.
+func TestBackupWithAsyncOperationsMultipleWorkers(t *testing.T) {
+	const (
+		workers  = 8
+		numItems = 200
+	)
+
+	asyncAction := &pluggableAction{
+		selector: velero.ResourceSelector{IncludedResources: []string{"persistentvolumeclaims"}},
+		executeFunc: func(item runtime.Unstructured, backup *velerov1.Backup) (runtime.Unstructured, []velero.ResourceIdentifier, string, []velero.ResourceIdentifier, error) {
+			obj, ok := item.(*unstructured.Unstructured)
+			if !ok {
+				return nil, nil, "", nil, errors.Errorf("unexpected type %T", item)
+			}
+
+			return obj, nil, obj.GetName() + "-1", nil, nil
+		},
+	}
+
+	log := logrus.New()
+	log.SetOutput(io.Discard)
+
+	itemBlockPool := StartItemBlockWorkerPool(t.Context(), workers, log)
+	defer itemBlockPool.Stop()
+
+	h := newHarness(t, itemBlockPool)
+	h.log = log
+
+	pvcs := make([]metav1.Object, 0, numItems)
+	for i := range numItems {
+		pvcs = append(pvcs, builder.ForPersistentVolumeClaim("ns-1", fmt.Sprintf("pvc-%03d", i)).Result())
+	}
+	h.addItems(t, test.PVCs(pvcs...))
+
+	req := &Request{
+		Backup:               defaultBackup().Result(),
+		SkippedVolumeTracker: NewSkipVolumeTracker(),
+		BackedUpItems:        NewBackedUpItemsMap(),
+		WorkerPool:           itemBlockPool,
+	}
+
+	err := h.backupper.Backup(h.log, req, bytes.NewBuffer([]byte{}), []biav2.BackupItemAction{asyncAction}, nil, nil)
+	require.NoError(t, err)
+
+	operations := *req.GetItemOperationsList()
+	require.Len(t, operations, numItems)
+	operationIDs := make(map[string]struct{}, numItems)
+	for i, operation := range operations {
+		require.NotNil(t, operation, "operation %d is nil", i)
+		operationIDs[operation.Spec.OperationID] = struct{}{}
+	}
+	assert.Len(t, operationIDs, numItems)
+}
+
 // TestBackupWithInvalidHooks runs backups with invalid hook specifications and verifies
 // that an error is returned.
 func TestBackupWithInvalidHooks(t *testing.T) {
@@ -4007,6 +4121,55 @@ func TestBackupWithHooks(t *testing.T) {
 					hook: &velerov1.ExecHook{
 						Command: []string{"ls", "/tmp"},
 						OnError: velerov1.HookErrorModeFail,
+					},
+					err: nil,
+				},
+			},
+			wantBackedUp: []string{
+				"resources/pods/namespaces/ns-2/pod-2.json",
+				"resources/pods/v1-preferredversion/namespaces/ns-2/pod-2.json",
+			},
+		},
+		{
+			name: "item is not backed up if hook returns an error and OnError is omitted",
+			backup: defaultBackup().
+				Hooks(velerov1.BackupHooks{
+					Resources: []velerov1.BackupResourceHookSpec{
+						{
+							Name: "hook-1",
+							PreHooks: []velerov1.BackupResourceHook{
+								{
+									Exec: &velerov1.ExecHook{
+										Command: []string{"ls", "/tmp"},
+									},
+								},
+							},
+						},
+					},
+				}).
+				Result(),
+			apiResources: []*test.APIResource{
+				test.Pods(
+					builder.ForPod("ns-1", "pod-1").Result(),
+					builder.ForPod("ns-2", "pod-2").Result(),
+				),
+			},
+			wantExecutePodCommandCalls: []*expectedCall{
+				{
+					podNamespace: "ns-1",
+					podName:      "pod-1",
+					hookName:     "hook-1",
+					hook: &velerov1.ExecHook{
+						Command: []string{"ls", "/tmp"},
+					},
+					err: errors.New("exec hook error"),
+				},
+				{
+					podNamespace: "ns-2",
+					podName:      "pod-2",
+					hookName:     "hook-1",
+					hook: &velerov1.ExecHook{
+						Command: []string{"ls", "/tmp"},
 					},
 					err: nil,
 				},
