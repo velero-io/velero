@@ -20,6 +20,7 @@ If you're using Velero and want to add your organization to this list,
 <a href="https://www.broadcom.com/" border="0" target="_blank"><img alt="broadcom.com" src="site/static/img/adopters/broadcom.svg" height="50"></a>
 <a href="https://exaqube.com/" border="0" target="_blank"><img alt="exaqube.com" src="site/static/img/adopters/exaqube.svg" height="50"></a>
 <a href="https://www.oreonit.com/" border="0" target="_blank"><img alt="oreonit.com" src="site/static/img/adopters/oreon-it.svg" height="50"></a>
+<a href="https://www.simafri.com/en/" border="0" target="_blank"><img alt="simafri.com" src="site/static/img/adopters/simafri.svg" height="50"></a>
 ## Success Stories
 
 Below is a list of adopters of Velero in **production environments** that have
