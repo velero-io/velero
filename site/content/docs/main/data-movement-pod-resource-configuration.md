@@ -205,7 +205,9 @@ The configurations work for DataUpload, DataDownload, PodVolumeBackup, and PodVo
 
 #### Cluster Autoscaler scale-down
 
-Evicting a data mover pod during Cluster Autoscaler scale-down can interrupt the transfer and leave a backup in the `PartiallyFailed` phase. Set the [`cluster-autoscaler.kubernetes.io/safe-to-evict` annotation](https://kubernetes.io/docs/reference/labels-annotations-taints/#cluster-autoscaler-kubernetes-io-safe-to-evict) to `"false"` in the [node-agent ConfigMap](supported-configmaps/node-agent-configmap.md#pod-annotations-configuration-podannotations) to keep Cluster Autoscaler from evicting data mover pods during scale-down.
+Evicting a data mover pod during Cluster Autoscaler scale-down can interrupt a transfer and leave the backup or restore in the `PartiallyFailed` phase. This can affect any of the data mover pods created by Velero, including `DataUpload` and `DataDownload` pods for CSI snapshot data movement and `PodVolumeBackup` and `PodVolumeRestore` pods for file system backup and restore.
+
+To protect newly created data mover pods from Cluster Autoscaler eviction, set the [`cluster-autoscaler.kubernetes.io/safe-to-evict` annotation](https://kubernetes.io/docs/reference/labels-annotations-taints/#cluster-autoscaler-kubernetes-io-safe-to-evict) to `"false"` in the [node-agent ConfigMap](supported-configmaps/node-agent-configmap.md#pod-annotations-configuration-podannotations).
 
 ```json
 {
@@ -216,6 +218,10 @@ Evicting a data mover pod during Cluster Autoscaler scale-down can interrupt the
 ```
 
 Add this entry to any annotations you already configure in `podAnnotations`, and include any third-party annotations your data mover pods need. Restart the node-agent after updating its ConfigMap so it reads the new configuration.
+
+A protected data mover pod can prevent its node from scaling down until the pod is deleted. If allowing scale-down matters more than avoiding a retry, leave the annotation unset.
+
+The node-agent setting applies only to data mover pods. If the Velero server pod is evicted, the server marks backups and restores still in the `InProgress` phase as `Failed` when it restarts. Adding the annotation to the pod template of the long-running Velero Deployment can prevent a node from scaling down even when no backups or restores are running. To let the autoscaler evict the server pod, leave its pod template unannotated and plan to retry failed operations after a restart.
 
 ## Related Documentation
 
