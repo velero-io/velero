@@ -52,8 +52,9 @@ Velero persists backup data of Kubernetes resources and volumes, metadata, and l
 - **Vault-Ready Secret Architecture with Dynamic Lifecycle**  
    Allow the encryption password to be configured during BSL creation or modified/rotated afterwards via a Kubernetes Secret in the Velero namespace. Ensure compatibility with External Secrets Operator (ESO).
 
-- **Auxiliary Data Classification and Optional Encryption**  
-   Establish a formal classification and separation for Auxiliary Data distinct from unconditionally encrypted Core Data. Support optional, user-configurable encryption for sensitive auxiliary files. Strictly enforced as write-only for Velero core workflow to safely fulfill third-party observability without workflow tampering risks.
+- **Auxiliary Data Classification**
+
+   Establish a formal classification and separation for Auxiliary Data distinct from Core Data. Strictly enforced as write-only for Velero core workflow to safely fulfill third-party observability without workflow tampering risks.  
 
 - **Modernize Compression with Zstandard (`zstd`)**  
    Adopt Zstandard compression across all compressed artifacts for 3x–5x faster decompression during disaster recovery restores.
@@ -112,28 +113,26 @@ Format 1.x (Legacy)                                  Format 2.0 (Modernized & En
 │       ├── <name>-itemoperations.json.gz                │       ├── <name>-podvolumebackups.data [ENCRYPTED]
 │       └── <name>-resource-list.json.gz                 │       ├── <name>-itemoperations.data [ENCRYPTED]
 │                                                        │       ├── <name>-public.json [PLAINTEXT]
-├── restores/                                            │       ├── <name>-logs.data [CONFIGURABLY ENCRYPTED]
-│   └── <restore-name>/                                  │       └── <name>-resource-list.data [CONFIGURABLY ENCRYPTED]
+├── restores/                                            │       ├── <name>-logs.data [ENCRYPTED]
+│   └── <restore-name>/                                  │       └── <name>-resource-list.data [ENCRYPTED]
 │       ├── restore-<name>-logs.gz                       ├── restores/
 │       ├── restore-<name>-results.gz                    │   └── <restore-name>/
 │       ├── <name>-volumeinfo.json.gz                    │       ├── restore-<name>-results.data [ENCRYPTED]
 │       ├── restore-<name>-itemoperations.json.gz        │       ├── restore-<name>-volumeinfo.data [ENCRYPTED]
 │       └── restore-<name>-resource-list.json.gz         │       ├── restore-<name>-itemoperations.data [ENCRYPTED]
 └── kopia/ (Encrypted repo data)                         │       ├── restore-<name>-public.json [PLAINTEXT]
-                                                         │       ├── restore-<name>-logs.data [CONFIGURABLY ENCRYPTED]
-                                                         │       └── restore-<name>-resource-list.data [CONFIGURABLY ENCRYPTED]
+                                                         │       ├── restore-<name>-logs.data [ENCRYPTED]
+                                                         │       └── restore-<name>-resource-list.data [ENCRYPTED]
                                                          └── kopia/ (Encrypted repo data)
 ```
 
-Format 2.0 payload files use the neutral `.data` extension, regardless of their compression algorithm or whether they are encrypted. For example, the resource archive is `<name>-resources.data`, backup metadata is `velero-backup.data`, and logs are `<name>-logs.data`. The logical content format (such as TAR, JSON, or log text) is defined by the artifact's role in the storage format, not by its extension.  
+Format 2.0 payload files use the neutral `.data` extension. For example, the resource archive is `<name>-resources.data`, backup metadata is `velero-backup.data`, and logs are `<name>-logs.data`. The logical content format (such as TAR, JSON, or log text) is defined by the artifact's role in the storage format, not by its extension.  
 
 Except encryption and compression, logical contents in files are mostly not changed. Some duplication and merge are made to make sure this rule -- a file is either used by Velero Core workflow or for Auxiliary purposes.  
 Core files are used by Velero internal workflows, e.g., backup and restore. They should be strictly encrypted, tampering the files may change Velero workflows so damage the backup or restore.  
 Auxiliary files are used for observability telemetry, diagnostic results, execution logs, and resource catalogs, so will be used by both Velero (non-core workflows) and 3rd tools. Velero core workflows should keep write-only to these files, so tampering these files won't affect Velero core workflows.   
 
-Auxiliary files may contain sensitive information as well, though are less sensitive than Core files, so they still require encryption. On the other hand, once these files are encrypted, 3rd must call Velero's SDK to retrieve the data.  
-It is highly recommended to make Velero backup storage fully encrypted, but it is up to the callers to make trade-off on whether to refactor their data or leave the Auxiliary data unencrypted with security risks.  
-From Velero side, a configurable encryption solution is provided, users or 3rd tools could choose to encrypt these files or not.
+Format 2.0 always encrypts Auxiliary files (except Public Data Interface). Third-party tools use the Velero SDK to retrieve their plaintext.
 
 There are special Auxiliary files `<name>-public.json` which are called Public Data Interface, they are kept as plaintext all the time. These files store the most commonly used observability information for backup/restore, if the requirements are for basic observation, these files are sufficient, so the caller don't need to retrieve the encrypted data. E.g., Velero commands `velero backup describe` and `velero restore describe` will use these files.    
 
@@ -376,23 +375,16 @@ The data flow for volume backup/restore is not changed. Merely, in Format 1.x, t
 Below is the spec of RSD:
 ```go
 type StorageDescriptor struct {
-	FormatVersion           string                  `json:"formatVersion"`
-	BSLID                   string                  `json:"bslID"`
-	HeaderChecksum          string                  `json:"headerChecksum"`
-	Encryption              EncryptionEnvelope      `json:"encryption"`
-	AuxiliaryDataEncryption AuxiliaryDataEncryption `json:"auxiliaryDataEncryption"`
-	Compression             string                  `json:"compression"`
+	FormatVersion  string             `json:"formatVersion"`
+	BSLID          string             `json:"bslID"`
+	HeaderChecksum string             `json:"headerChecksum"`
+	Encryption     EncryptionEnvelope `json:"encryption"`
 }
 
 type EncryptionEnvelope struct {
     WrappedKey       string `json:"wrappedKey"`
     KeyFingerprint   string `json:"keyFingerprint"`
     Salt             string `json:"salt"`
-}
-
-type AuxiliaryDataEncryption struct {
-    EncryptResourceList bool `json:"encryptResourceList,omitempty"`
-    EncryptLogs         bool `json:"encryptLogs,omitempty"`
 }
 ```
 
@@ -419,11 +411,6 @@ type BSLEncryptionConfig struct {
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	SecretName string `json:"secretName"`
-
-	// AuxiliaryDataEncryptionConfig specifies encryption settings for auxiliary data when initializing new storage.
-	// An omitted setting leaves encryption disabled for that data.
-	// +optional
-	AuxiliaryDataEncryptionConfig AuxiliaryDataEncryption `json:"auxiliaryDataEncryptionConfig,omitempty"`
 }
 
 type BackupStorageLocationStatus struct {
@@ -1024,16 +1011,6 @@ Additionally, below information should be removed from backup/restore describe s
 - SnapshotHandle: exposing it allows an attacker to directly clone, mount, or exfiltrate the snapshot disk image outside of Kubernetes and without Velero encryption keys.
 - VolumeHandle: it exposes production storage LUNs.
 
-#### Configurable Encryption
-
-Users could configure whether to encrypt the Auxiliary Data when initialize the BSL, but they cannot change it after the BSL is initialized.  
-A new field `AuxiliaryDataEncryptionConfig` is added to BSL spec to allow users to configure the encryption for Auxiliary Data.  
-Users could select whether to encrypt the items of Auxiliary Data individually, e.g., backup/restore logs, resource list, etc.  
-
-Below are the mechanisms to prevent users from modifying the configuration after BSL is initialized, either in cluster or in backup storage:
-- Modifying auxiliary Data encryption configuration in RSD in backup storage will cause headerchecksum failure and also BSL to become `unavailable`
-- In BSL controller, modifying auxiliary Data encryption configuration in BSL spec will cause BSL to become `unavailable` since BSL RSD clone drifts from main RSD
-- A `+kubebuilder:validation:XValidation:rule="self == oldSelf"` marker is added to the BSL CRD, so that the API server will refuse mutating the auxiliary Data encryption fields 
 
 #### Auxiliary Data Download API
 
@@ -1064,8 +1041,6 @@ The SDK will retrieve the raw file from the backup storage, decrypt it to plaint
        │                                                                            │
        ▼                                                                            │
 ```
-
-The SDK is in auto-fit mode, which works for both encrypted data and unencrypted data.  
 
 Below are the definition for the SDK:
 ```go
@@ -1144,8 +1119,6 @@ Below new parameters are added to `velero backup-location create`:
 | :--- | :--- | :--- |
 | `--storage-format <string>` | string (default `"1.1.0"`) | Storage format version for the BSL. Allowed values: `"2.0.0"` or `"1.1.0"`. |
 | `--bsl-secret-name <string>` | string (default `"velero-bsl-secret"`) | Name of the Kubernetes Secret in the Velero namespace containing the BSL encryption password. |
-| `--encrypt-logs` | bool (default `true`) | Configures encrypting backup and restore execution logs for the BSL. |
-| `--encrypt-resource-list` | bool (default `true`) | Configures encrypting backup resource list for the BSL. |
 
 Below new parameters are added to `velero backup-location delete`:
 
@@ -1161,8 +1134,6 @@ Below new parameters/functionalities are added:
 | :--- | :--- | :--- |
 | `--storage-format <string>` | string (default `"1.1.0"`) | Storage format version for the default BSL. Allowed values: `"2.0.0"` or `"1.1.0"`. |
 | `--bsl-secret-name <string>` | string (default `"velero-bsl-secret"`) | Name of the Kubernetes Secret in the Velero namespace containing the BSL encryption password for the default BSL. |
-| `--encrypt-logs` | bool (default `true`) | Configures encrypting backup and restore execution logs for the default BSL. |
-| `--encrypt-resource-list` | bool (default `true`) | Configures encrypting backup resource list for the default BSL. |
 | `--preserve-bsl-secrets` | bool (default `false`) | When set, Velero uninstall **preserves the `velero` namespace and the BSL Secrets**. |
 
 The uninstallation option `--preserve-bsl-secrets` is required because the BSL secrets are provided by users, users may need a copy before deleting them.  
