@@ -3205,8 +3205,7 @@ func TestPatchStartPhaseStopsWhenContextIsCanceled(t *testing.T) {
 	backup.Status.Phase = velerov1api.BackupPhaseInProgress
 
 	err := patchStartPhase(ctx, original, backup, fakeClient)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 	assert.True(t, apierrors.IsTimeout(err), "the last patch error should be kept")
 	assert.Equal(t, 1, patches)
 }
