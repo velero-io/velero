@@ -9,7 +9,7 @@ Relinking is activated by an explicitly selected, valid server baseline or per-r
 When active, this design reconstructs eligible ownership links using existing backup data and one relinking stage within synchronous restore execution:
 
 1. **Capture and Register:** Retain backup UIDs and ownerReferences, restore resources with ownerReferences stripped, and register backup-to-live identities for created objects and successfully observed existing targets, including differing objects skipped under the default policy. Independently enqueue newly created children selected by the relinking allowlist.
-2. **Resolve and Relink:** After synchronous resource restoration completes, resolve original parent UIDs using the completed in-memory map. GET each eligible live child, merge resolved references with its live references, and PATCH with a resourceVersion precondition when at least one incoming reference is accepted. Retry conflicts and transient API failures in place with bounded backoff.
+2. **Resolve and Relink:** After synchronous resource restoration completes, resolve original parent UIDs using the completed in-memory map. GET each eligible live child, merge resolved references with its live references, and PATCH with a resourceVersion precondition when at least one reference requires addition or UID replacement. Retry conflicts and transient API failures in place with bounded backoff.
 3. **Report and Continue:** Count successful child patches. Record permanent failures, retry exhaustion, and requests unattempted when the stage budget expires as restore errors. Commit diagnostics and status through the existing restore flow, then continue any existing async-operation wait and finalization. Relinking errors result in `PartiallyFailed` under normal completion rules.
 
 The relinking stage does not require archive changes, global topological sorting, durable retry storage, or another Restore phase. Its state lasts only for the current restore execution. An interrupted `InProgress` restore is not resumable by this feature.
@@ -87,7 +87,7 @@ flowchart TD
         D --> E{"More synchronous items?"}
         E -->|Yes| A
         E -->|No| F["Finish UID registration; resolve queued ownerReferences"]
-        F --> G["GET, merge and PATCH accepted references with bounded retries"]
+        F --> G["GET, merge and PATCH references requiring changes with bounded retries"]
         G --> H["Record successful patches and errors for all unfinished requests"]
         H --> I["Publish diagnostics and commit next restore phase"]
     end
@@ -189,7 +189,7 @@ type RestoreStatus struct {
 }
 ```
 
-`OwnerRefsRelinked` counts successfully patched **children**, rather than individual entries in their ownerReferences arrays. Increment once for a child whose PATCH is acknowledged successful, regardless of its reference count or retry count. If all incoming references are skipped during merge, submit no PATCH and leave the counter unchanged. It is a diagnostic counter, not a durable per-child completion ledger. Relinking warnings and errors use existing restore reporting; there is no pending queue in Restore status.
+`OwnerRefsRelinked` counts successfully patched **children**, rather than individual entries in their ownerReferences arrays. Increment once for a child whose PATCH is acknowledged successful, regardless of its reference count or retry count. If every incoming reference is already linked or omitted, submit no PATCH and leave the counter unchanged. A retry GET that confirms linking after a lost PATCH response also leaves the counter unchanged. It is a diagnostic counter, not a durable per-child completion ledger. Relinking warnings and errors use existing restore reporting; there is no pending queue in Restore status.
 
 The data lifecycle is: register destination identities and queue original child requests, resolve parent identities, GET/merge/PATCH with retries, then retain only the ordinary results and diagnostics. Internal state can be released after the relinking stage has reported its outcomes.
 
@@ -218,7 +218,7 @@ When relinking state is active, `RestoreController` invokes `ApplyOwnerRefRelink
 
 1. **Finish UID Registration:** Complete all synchronous registration, then treat the map as read-only. This is a lifecycle boundary, not a separate Restore phase, a required map copy, or a persistence operation.
 2. **Resolve Queued References:** For each queued child, look up each backup parent UID in the completed map and validate GroupKind, name, ownership namespace compatibility, and a destination-served API version using the captured records. Omit invalid, missing, or excluded owners with warnings. Perform no parent GETs or separate parent UID refresh. If no original references resolve, submit no child patch.
-3. **GET, Merge, and PATCH:** GET the live child, compare its UID with `RestoredUID`, merge its live references with the resolved references in memory, and PATCH the resulting array with the live resourceVersion. “Merge” is the local calculation; “PATCH” is the API write. Preserve live controller precedence and the defined replacement-child policy. If no incoming references are accepted during merge, complete that child with warnings, without a PATCH or counter increment.
+3. **GET, Merge, and PATCH:** GET the live child, compare its UID with `RestoredUID`, merge its live references with the resolved references in memory, and PATCH the resulting array with the live resourceVersion. “Merge” is the local calculation; “PATCH” is the API write. Preserve live controller precedence and the defined replacement-child policy. If no reference requires addition or UID replacement, complete that child without a PATCH or counter increment; only omissions and duplicates produce merge warnings.
 4. **Retry Within Bounds:** Retry conflicts and transient API failures in place. Every retry starts with a fresh child GET and recomputes the merge, because a concurrent controller may have changed the child or a previous PATCH may have succeeded despite a lost response. Reuse resolved parent identities from the completed map. Treat all Forbidden responses as permanent failures; never weaken ownerReference flags automatically.
 5. **Record Each Outcome:** Increment `OwnerRefsRelinked` once for an acknowledged successful child patch. Missing or invalid owner omissions remain warnings. Permanent child errors and exhausted retries become restore errors; continue other children while the stage budget permits.
 6. **Account for Unfinished Work:** On stage deadline expiry, report an error for the interrupted eligible request and every remaining child with resolvable references that could not be attempted. Identify each affected child in diagnostics and include a summary count. Requests whose references all resolve to omissions remain warning-only. Do not silently treat unprocessed work as successful.
@@ -243,7 +243,7 @@ A stage deadline means unfinished work is recorded as errors and the restore can
 | Outcome | Restore reporting | Later behavior |
 | :--- | :--- | :--- |
 | A parent is missing from the UID map, excluded, invalid, or cannot be safely resolved | Warning for the omitted relationship; patch other valid references | Normal completion rules apply; omissions alone do not force failure. |
-| Every incoming reference is skipped during merge because of controller precedence | Warnings for skipped references; no PATCH or counter increment | Continue other children; skips alone do not force failure. |
+| Every incoming reference is already linked or omitted during merge | No PATCH or counter increment; merge warnings only for omissions and duplicates | Continue other children; already-linked references and omissions alone do not force failure. |
 | Child patch succeeds | Increment successful child-patch count | Continue other children and normal restore processing. |
 | Child operation fails permanently | Restore error with child identity and cause | Continue remaining work; carry the error through async waiting/finalization. |
 | Child retries exhaust | Restore error with child identity and last failure | No deferred retry; normal error rules lead to `PartiallyFailed`. |
@@ -258,7 +258,7 @@ Relinking errors must be included before selecting the existing next phase. For 
 
 ### Emitted OwnerReference API Version
 
-The emitted reference must identify the resolved destination parent using an API version currently served by the destination cluster. Before choosing a version, validate that the backup reference's GroupKind and name match the parent's registered destination identity; a mismatch is omitted with a warning. Velero selects the emitted `apiVersion` for matching references using the following strict precedence:
+For a reference Velero adds or replaces, the emitted reference must identify the resolved destination parent using an API version currently served by the destination cluster. Before choosing a version, validate that the backup reference's GroupKind and name match the parent's registered destination identity; a mismatch is omitted with a warning. Velero selects the emitted `apiVersion` for matching references using the following strict precedence:
 
 1. **Live Reference Version:** Retain the live reference's `apiVersion` if destination discovery confirms it is currently served.
 2. **Resolved Incoming Version:** Preserve the backed-up incoming `apiVersion` if destination discovery confirms it is currently served.
@@ -266,35 +266,33 @@ The emitted reference must identify the resolved destination parent using an API
 
 For example, if a backup refers to `example.io/v1beta1` but the destination only serves `example.io/v1`, use the parent's destination-served `example.io/v1`; never blindly emit the removed backup version. If no destination-served version can be selected, omit the relationship with a warning.
 
-*GroupKind* and *name* are never altered. Unrelated live references are preserved without modification.
+*GroupKind* and *name* are never altered. Unrelated live references and matching live references with the resolved destination UID are preserved without modification, including their API versions. Already-linked references retain even an unserved live version, including when carried unchanged in a mixed PATCH; destination-served version selection applies only to additions and UID replacements.
 
 ### Merge and Retry Rules
 
 - **Full Array Replacement:** Kubernetes merge patches replace the entire `ownerReferences` slice. Velero fetches live references, merges them in memory, and submits the unified array with the live `resourceVersion`.
 - **Identity Matching:** Match incoming and live entries by `(Group, Kind, Name)`, ignoring the API version suffix.
-- **Live Controller Precedence:** Preserve an existing live controlling owner (`controller: true`). If a different incoming restored owner specifies `controller: true`, skip that incoming ownerReference entirely and log a warning identifying both owners. Check the incoming controller flag before applying matching-entry field precedence; if a matching live non-controlling reference exists, leave its UID, API version, and flags untouched. Continue merging other eligible references. A reference to the same controlling owner, matched by `(Group, Kind, Name)`, follows the normal merge rules. Skipping respects live ownership without introducing a non-controlling relationship whose garbage-collection and `blockOwnerDeletion` semantics might no longer be appropriate.
+- **Live Controller Precedence:** First preserve matching Same UID references unchanged, without evaluating their incoming controller flags. For references requiring addition or UID replacement, preserve an existing live controlling owner (`controller: true`). If a different incoming restored owner specifies `controller: true`, skip that incoming ownerReference entirely and log a warning identifying both owners. Check the incoming controller flag before applying matching-entry field precedence; if a matching live non-controlling reference exists, leave its UID, API version, and flags untouched. Continue merging other eligible references. A reference to the same controlling owner, matched by `(Group, Kind, Name)`, follows the normal merge rules. Skipping respects live ownership without introducing a non-controlling relationship whose garbage-collection and `blockOwnerDeletion` semantics might no longer be appropriate.
 - **Forbidden:** Treat every 403 as a permanent child error and retain the requested flags. Do not strip `blockOwnerDeletion` or reinterpret a rejection by matching its message. Administrators must provide the required permissions or explicitly change their restore policy; the engine never weakens foreground-deletion semantics after an authorization failure.
-- **Conflict Handling:** On HTTP 409 Conflict, re-fetch the live child, reassess replacement identity and controller precedence, re-merge references, and retry within the stage budget. If a different controller has claimed the child, skip the conflicting incoming reference. If all incoming references are skipped, finish with warnings and no further PATCH.
+- **Conflict Handling:** On HTTP 409 Conflict, re-fetch the live child, reassess replacement identity and controller precedence, re-merge references, and retry within the stage budget. If a different controller has claimed the child, skip the conflicting incoming reference. If no references still require addition or UID replacement, finish without another PATCH; only omissions and duplicates produce merge warnings.
 - **Transient API Failures:** Retry 429, timeouts, and recoverable network failures in place with bounded backoff. A timeout or network reset can leave PATCH success uncertain, so re-read the child and re-merge rather than replaying a stale array. Retry exhaustion and stage timeout are restore errors. Every retry consumes the same attempt/time limits; no separate permission retry loop exists.
 
 ### Merge Field Precedence
 
-Logical identity is `(Group, Kind, Name)`; the UID identifies a particular instance of that logical owner. Resolve the incoming UID before merging. Preserve unrelated live entries byte-for-byte, including their flags and API versions. Apply controller-conflict skipping before the matching-entry rules below. For a matching logical owner whose incoming entry is accepted:
+Logical identity is `(Group, Kind, Name)`; the UID identifies a particular instance of that logical owner. Resolve the incoming UID before merging. Preserve unrelated live entries byte-for-byte, including their flags and API versions. After parent resolution and identity/scope validation, detect duplicate incoming logical identities, then preserve matching Same UID entries unchanged. Apply controller-conflict skipping to the remaining entries before merging their fields. The rules are:
 
 | Field or condition | Result |
 | :--- | :--- |
-| UID | Use the resolved incoming destination UID, replacing a stale live UID for the same logical owner. |
-| apiVersion | Use the served live version first, then the served incoming version, then the registered destination parent version. |
-| Same UID, live controller explicitly true or false | Preserve that live value; nil alone permits using the incoming controller value. |
-| Same UID, live blockOwnerDeletion explicitly true or false | Preserve that live value; nil alone permits using the incoming blocking value. |
-| Different UID, live controller is true | Preserve controller:true for that logical owner while replacing its stale UID. |
-| Different UID, other flags | Use incoming flags; do not inherit blocking flags or explicit controller:false from the previous UID. |
+| No matching live reference | Add the resolved incoming reference with its destination UID and incoming flags. |
+| Matching live reference, same resolved destination UID | Already linked: preserve the entire live ownerReference unchanged, including API version and nil or explicit flags. This reference requires no PATCH and produces no warning itself. |
+| Matching live reference, different UID | Replace its UID with the resolved incoming destination UID. Use incoming flags, except preserve live `controller: true`; do not inherit blocking flags or explicit `controller: false` from the previous UID. |
+| API version for an addition or UID replacement | Use the served live version first (when a matching live reference exists), then the served incoming version, then the registered destination parent version. |
 | Different incoming controlling owner while a controller already exists in the merged array | Skip the incoming reference with a warning; preserve any matching live entry unchanged. |
 | Repeated incoming logical identity | Keep the first resolved entry in backup order and warn for later duplicates. |
 
-When no live controlling owner exists, the first accepted incoming reference whose merged `controller` value is `true` becomes controlling. Later incoming controlling references to different owners are skipped with warnings. Nil and explicit false are preserved according to the table. Repeated incoming identities still produce duplicate warnings, including when the first entry was skipped. Merge operates on copies and must be idempotent: a fresh GET after an uncertain PATCH response must not duplicate references or change precedence.
+When no live controlling owner exists, the first added or replaced incoming reference whose merged `controller` value is `true` becomes controlling. Later incoming controlling references to different owners that require addition or UID replacement are skipped with warnings. Nil and explicit false are preserved according to the table. Repeated incoming identities still produce duplicate warnings, including when the first entry was already linked or omitted. Merge operates on copies and must be idempotent: a fresh GET after an uncertain PATCH response must not duplicate references or change precedence.
 
-If all incoming references are skipped, the child completes with warnings, no PATCH, and no counter increment. If at least one reference is accepted, PATCH the merged array and count the child once after acknowledged success. This is not a general unchanged-array optimization: an accepted reference still goes through PATCH even if it already matches the live entry, preserving acknowledgement behavior after a lost PATCH response.
+If every incoming reference is already linked or omitted, complete the child without PATCH or counter increment; only omissions and duplicates produce merge warnings. If at least one reference requires addition or UID replacement, PATCH the merged array and count the child once after acknowledged success, preserving already-linked entries unchanged. After a lost PATCH response, a fresh GET that shows all remaining relationships already linked completes successfully without another PATCH or counter increment. If changes are still required, continue normal bounded retries.
 
 ### Why blockOwnerDeletion Can Produce Forbidden
 
@@ -315,7 +313,7 @@ A generic Forbidden response does not provide a stable, field-specific signal fo
 | Backup owner UID absent from the completed map, or parent excluded | Omission | Omit with warning; patch other resolved references. |
 | Mismatched parent identity/namespace or no destination-served version | Invalid Reference | Omit with warning; do not retry the invalid relationship. |
 | Child UID differs from RestoredUID | Replacement Child | Warn and continue against the replacement with its current resourceVersion. |
-| Incoming controlling owner conflicts with the selected controller | Omission | Skip that incoming reference with a warning and preserve live references; PATCH other accepted references, or submit no PATCH if none are accepted. |
+| Incoming controlling owner conflicts with the selected controller | Omission | Skip that incoming reference with a warning and preserve live references; PATCH other references requiring addition or UID replacement, or submit no PATCH if none require changes. |
 | Child PATCH returns 409 Conflict | Transient Conflict | Back off, GET the current child, re-merge, and PATCH within attempt/time bounds. |
 | Child GET/PATCH returns 429, timeout, 500/503, unexpected server failure, or recoverable network failure | Transient API Failure | Retry in place within attempt/time bounds; on exhaustion report a restore error. |
 | Child GET/PATCH returns 400, 401, 403, 404, or 422 | Permanent Child Error | Report a restore error, stop this child's retries, and continue other requests. |
@@ -328,10 +326,10 @@ There are no later parent-refresh or snapshot-storage failure classes. All paren
 
 Each entry in a child's original `ownerReferences` is resolved independently:
 
-- If Parent A resolves successfully and Parent B was excluded or missing, Parent A is included, Parent B is omitted with a warning, and the patch proceeds.
+- If Parent A resolves successfully and Parent B was excluded or missing, Parent B is omitted with a warning. Add or replace Parent A if needed; if its live reference is already linked, preserve it without PATCH unless another reference requires changes.
 - If transient patch failures exhaust the allowed attempts or stage budget, record a restore error for the child's unfinished patch. Keep other successful patches; no rollback or deferred replay is introduced.
 - If no original references resolve, no patch is submitted and live references remain untouched.
-- If references resolve but every incoming entry is skipped during merge, record warnings, submit no patch, and leave the successful-patch count unchanged. Mixed requests patch the accepted references while preserving live entries. Skips alone do not force `PartiallyFailed`.
+- If references resolve but every incoming entry is already linked or omitted during merge, submit no patch and leave the successful-patch count unchanged; warn only for omissions and duplicates during merge. Mixed requests patch additions and UID replacements while preserving already-linked and unrelated live entries. Already-linked entries and omissions alone do not force `PartiallyFailed`.
 
 ### Replacement Child Policy
 
@@ -347,7 +345,7 @@ For all eligible resource kinds, the policy allows relinking the replacement by 
     Relinking ownerReferences on replacement Machine default/worker-1:
     originally created UID A, current UID B.
    ```
-3. Apply the normal merge rules to the replacement, including skipping incoming controlling references that conflict with its live controller. If at least one incoming reference is accepted, PATCH using the replacement's current `resourceVersion`; acknowledged success increments `OwnerRefsRelinked`. If all incoming references are skipped, submit no PATCH and leave the counter unchanged.
+3. Apply the normal merge rules to the replacement, including skipping incoming controlling references that conflict with its live controller. If at least one reference requires addition or UID replacement, PATCH using the replacement's current `resourceVersion`; acknowledged success increments `OwnerRefsRelinked`. If all incoming references are already linked or omitted, submit no PATCH and leave the counter unchanged; only omissions and duplicates produce merge warnings.
 
 Resolved ownerReference UIDs identify parents and cannot replace the child's `RestoredUID`. These checks apply only during the current relinking stage; no child identity record is persisted for replay.
 
