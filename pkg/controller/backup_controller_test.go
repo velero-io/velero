@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"reflect"
 	"slices"
 	"sort"
@@ -331,6 +333,18 @@ func TestProcessBackupRetriesTransientStartPatchErrors(t *testing.T) {
 		{
 			name:            "transient error before the patch was applied is retried",
 			patchErr:        apierrors.NewTimeoutError("request timed out", 1),
+			expectedPatches: 2,
+		},
+		{
+			name:            "network timeout after the patch was applied is retried",
+			patchErr:        &url.Error{Op: "Patch", URL: "https://kube-apiserver", Err: os.ErrDeadlineExceeded},
+			applyBeforeErr:  true,
+			expectedPatches: 2,
+		},
+		{
+			name:            "lost HTTP/2 connection after the patch was applied is retried",
+			patchErr:        errors.New("http2: client connection lost"),
+			applyBeforeErr:  true,
 			expectedPatches: 2,
 		},
 		{

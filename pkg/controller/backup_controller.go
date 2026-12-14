@@ -96,7 +96,9 @@ func isTransientAPIError(err error) bool {
 		apierrors.IsTooManyRequests(err) ||
 		utilnet.IsConnectionRefused(err) ||
 		utilnet.IsConnectionReset(err) ||
-		utilnet.IsProbableEOF(err)
+		utilnet.IsProbableEOF(err) ||
+		utilnet.IsTimeout(err) ||
+		utilnet.IsHTTP2ConnectionLost(err)
 }
 
 // patchStartPhase patches a backup or restore out of its initial phase and
