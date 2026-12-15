@@ -375,10 +375,10 @@ The data flow for volume backup/restore is not changed. Merely, in Format 1.x, t
 Below is the spec of RSD:
 ```go
 type StorageDescriptor struct {
-	FormatVersion  string             `json:"formatVersion"`
-	BSLID          string             `json:"bslID"`
-	HeaderChecksum string             `json:"headerChecksum"`
-	Encryption     EncryptionEnvelope `json:"encryption"`
+	FormatVersion     string               `json:"formatVersion"`
+	BSLID             string               `json:"bslID"`
+	HeaderChecksum    string               `json:"headerChecksum"`
+	Encryption        []EncryptionEnvelope `json:"encryption"`
 }
 
 type EncryptionEnvelope struct {
