@@ -44,13 +44,13 @@ type Manager interface {
 
 	// PrepareRepo tries to connect to the specific repo first, if it fails because of the
 	// repo is not initialized, it turns to initialize the repo
-	PrepareRepo(repo *velerov1api.BackupRepository) error
+	PrepareRepo(ctx context.Context, repo *velerov1api.BackupRepository) error
 
 	// PruneRepo deletes unused data from a repo.
 	PruneRepo(repo *velerov1api.BackupRepository) error
 
 	// UnlockRepo removes stale locks from a repo.
-	UnlockRepo(repo *velerov1api.BackupRepository) error
+	UnlockRepo(ctx context.Context, repo *velerov1api.BackupRepository) error
 
 	// Forget removes a snapshot from the list of
 	// available snapshots in a repo.
@@ -140,7 +140,7 @@ func (m *manager) InitRepo(repo *velerov1api.BackupRepository) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	param, err := m.assembleRepoParam(repo)
+	param, err := m.assembleRepoParam(context.Background(), repo)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -155,14 +155,14 @@ func (m *manager) ConnectToRepo(repo *velerov1api.BackupRepository) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	param, err := m.assembleRepoParam(repo)
+	param, err := m.assembleRepoParam(context.Background(), repo)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	return prd.ConnectToRepo(context.Background(), param)
 }
 
-func (m *manager) PrepareRepo(repo *velerov1api.BackupRepository) error {
+func (m *manager) PrepareRepo(ctx context.Context, repo *velerov1api.BackupRepository) error {
 	m.repoLocker.Lock(repo.Name)
 	defer m.repoLocker.Unlock(repo.Name)
 
@@ -170,7 +170,7 @@ func (m *manager) PrepareRepo(repo *velerov1api.BackupRepository) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	param, err := m.assembleRepoParam(repo)
+	param, err := m.assembleRepoParam(ctx, repo)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -178,7 +178,7 @@ func (m *manager) PrepareRepo(repo *velerov1api.BackupRepository) error {
 	// Disable FIPS-140 compliance check, because Kopia doesn't support FIPS-140 yet.
 	var prepareErr error
 	fips140.WithoutEnforcement(func() {
-		prepareErr = prd.PrepareRepo(context.Background(), param)
+		prepareErr = prd.PrepareRepo(ctx, param)
 	})
 	return prepareErr
 }
@@ -191,7 +191,7 @@ func (m *manager) PruneRepo(repo *velerov1api.BackupRepository) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	param, err := m.assembleRepoParam(repo)
+	param, err := m.assembleRepoParam(context.Background(), repo)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -203,7 +203,7 @@ func (m *manager) PruneRepo(repo *velerov1api.BackupRepository) error {
 	return prd.PruneRepo(context.Background(), param)
 }
 
-func (m *manager) UnlockRepo(repo *velerov1api.BackupRepository) error {
+func (m *manager) UnlockRepo(ctx context.Context, repo *velerov1api.BackupRepository) error {
 	m.repoLocker.Lock(repo.Name)
 	defer m.repoLocker.Unlock(repo.Name)
 
@@ -211,11 +211,11 @@ func (m *manager) UnlockRepo(repo *velerov1api.BackupRepository) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	param, err := m.assembleRepoParam(repo)
+	param, err := m.assembleRepoParam(ctx, repo)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	return prd.EnsureUnlockRepo(context.Background(), param)
+	return prd.EnsureUnlockRepo(ctx, param)
 }
 
 func (m *manager) Forget(ctx context.Context, repo *velerov1api.BackupRepository, snapshot string) error {
@@ -226,7 +226,7 @@ func (m *manager) Forget(ctx context.Context, repo *velerov1api.BackupRepository
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	param, err := m.assembleRepoParam(repo)
+	param, err := m.assembleRepoParam(ctx, repo)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -246,7 +246,7 @@ func (m *manager) BatchForget(ctx context.Context, repo *velerov1api.BackupRepos
 	if err != nil {
 		return []error{errors.WithStack(err)}
 	}
-	param, err := m.assembleRepoParam(repo)
+	param, err := m.assembleRepoParam(ctx, repo)
 	if err != nil {
 		return []error{errors.WithStack(err)}
 	}
@@ -294,9 +294,9 @@ func (m *manager) getRepositoryProvider(repo *velerov1api.BackupRepository) (pro
 	}
 }
 
-func (m *manager) assembleRepoParam(repo *velerov1api.BackupRepository) (provider.RepoParam, error) {
+func (m *manager) assembleRepoParam(ctx context.Context, repo *velerov1api.BackupRepository) (provider.RepoParam, error) {
 	bsl := &velerov1api.BackupStorageLocation{}
-	if err := m.client.Get(context.Background(), client.ObjectKey{Namespace: m.namespace, Name: repo.Spec.BackupStorageLocation}, bsl); err != nil {
+	if err := m.client.Get(ctx, client.ObjectKey{Namespace: m.namespace, Name: repo.Spec.BackupStorageLocation}, bsl); err != nil {
 		return provider.RepoParam{}, errors.WithStack(err)
 	}
 	return provider.RepoParam{
