@@ -32,26 +32,16 @@ const (
 )
 
 // GetVolumeAttributesClassDriver returns the driverName of the named VolumeAttributesClass.
-// It reads storage.k8s.io/v1 first and falls back to v1beta1 for clusters that only serve the beta API.
-// A NotFound error is returned when the VolumeAttributesClass does not exist in any served version.
+// Only storage.k8s.io/v1 is supported, so a cluster that does not serve v1 returns NotFound.
 func GetVolumeAttributesClassDriver(ctx context.Context, kubeClient kubernetes.Interface, name string) (string, error) {
 	vac, err := kubeClient.StorageV1().VolumeAttributesClasses().Get(ctx, name, metav1.GetOptions{})
-	if err == nil {
-		return vac.DriverName, nil
-	}
-	if !apierrors.IsNotFound(err) {
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", err
+		}
 		return "", errors.Wrapf(err, "error getting VolumeAttributesClass %s", name)
 	}
-
-	// A NotFound from v1 can also mean v1 is not served, so try v1beta1 before giving up.
-	betaVAC, betaErr := kubeClient.StorageV1beta1().VolumeAttributesClasses().Get(ctx, name, metav1.GetOptions{})
-	if betaErr == nil {
-		return betaVAC.DriverName, nil
-	}
-	if apierrors.IsNotFound(betaErr) {
-		return "", err
-	}
-	return "", errors.Wrapf(betaErr, "error getting VolumeAttributesClass %s", name)
+	return vac.DriverName, nil
 }
 
 // GetStorageClassProvisioner returns the provisioner of the StorageClass a PVC uses.

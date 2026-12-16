@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	storagev1api "k8s.io/api/storage/v1"
-	storagev1beta1api "k8s.io/api/storage/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -49,18 +48,11 @@ func TestGetVolumeAttributesClassDriver(t *testing.T) {
 			expected: "fake-driver",
 		},
 		{
-			name: "found only in v1beta1",
-			kubeObjects: []runtime.Object{
-				&storagev1beta1api.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "gold"}, DriverName: "fake-beta-driver"},
-			},
-			expected: "fake-beta-driver",
-		},
-		{
 			name:     "not found",
 			notFound: true,
 		},
 		{
-			name: "v1 get fails",
+			name: "get fails",
 			reactors: []reactor{
 				{
 					verb:     "get",
