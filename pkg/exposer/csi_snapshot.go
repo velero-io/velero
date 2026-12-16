@@ -873,6 +873,7 @@ func (e *csiSnapshotExposer) createBackupPod(
 			Tolerations:                   toleration,
 			DNSPolicy:                     podInfo.dnsPolicy,
 			DNSConfig:                     podInfo.dnsConfig,
+			HostAliases:                   podInfo.hostAliases,
 			ImagePullSecrets:              podInfo.imagePullSecrets,
 		},
 	}
