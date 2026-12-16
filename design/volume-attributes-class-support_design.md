@@ -145,7 +145,7 @@ Rewriting the PV instead would make Kubernetes believe the volume already has th
 VAC remapping usually goes together with a StorageClass remap to a different driver.
 The two actions are independent, and the documentation will call out that both mappings are needed in that case, since a VAC is tied to a single `driverName`.
 
-The action looks up the target VAC through the discovery helper and dynamic client, so it works on clusters that only serve `v1beta1`.
+The action looks up the target VAC through the `storage.k8s.io/v1` API.
 Its `AppliesTo` only lists PVCs and StatefulSets, which are always served.
 
 The data mover exposer reads the target PVC from the cluster after the restore has created it (`pkg/exposer/generic_restore.go:176`), so the restorePVC in section 3 always sees the remapped name.
@@ -326,7 +326,7 @@ Without it, the check fails closed: the VAC is omitted and a warning is logged.
 
 ## Compatibility
 - **Kubernetes 1.34 and later:** full support through `storage.k8s.io/v1`.
-- **Kubernetes 1.31 to 1.33:** works when the `VolumeAttributesClass` feature gate and the `storage.k8s.io/v1beta1` API are enabled in Kubernetes, and the CSI driver's external-provisioner and external-resizer run with `--feature-gates=VolumeAttributesClass=true`. The sidecar gate is off by default while the feature is beta ([external-resizer v1.12.0](https://github.com/kubernetes-csi/external-resizer/blob/v1.12.0/pkg/features/features.go#L51)), and without it the volume is provisioned and modified without the VAC's parameters. The remap action, the exposer checks, and the restore check read VACs through the discovery helper and dynamic client, so they do not require `v1`.
+- **Kubernetes 1.31 to 1.33:** not supported. Velero only reads VACs through `storage.k8s.io/v1`, so the `v1beta1` code does not have to be removed later. If the beta feature is enabled, PVCs still keep their VAC name on restore as they do today, but every VAC lookup returns NotFound. The restorePVC, backupPVC, and cache PVC are created without a VAC, and the restore check reports the VAC as missing.
 - **Clusters without VAC enabled:** the API server drops `spec.volumeAttributesClassName` from PVCs on create, and the VAC checks are skipped. Restores behave as they do today.
 - **CSI drivers without `MODIFY_VOLUME`:** PVCs that reference a VAC cannot be provisioned. This is independent of Velero. Users should map the VAC to an empty value with the new restore action.
 - **Velero upgrade:** the backup format does not change, so existing backups restore the same way, with the improvements above. For data mover backups of volumes that use a VAC, the backupPVC now gets the source volume's VAC (section 4).
