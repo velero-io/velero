@@ -1427,6 +1427,7 @@ func TestBackupDeletionControllerReconcile_BSLLookupUsesRequestContext(t *testin
 	r := NewBackupDeletionReconciler(
 		velerotest.NewLogger(),
 		trackingClient,
+		trackingClient,
 		NewBackupTracker(),
 		nil, // repository manager
 		metrics.NewServerMetrics(),
