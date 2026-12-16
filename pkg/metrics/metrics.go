@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/velero-io/velero/pkg/buildinfo"
 )
 
 // ServerMetrics contains Prometheus metrics for the Velero server.
@@ -36,6 +38,7 @@ const (
 	metricNamespace           = "velero"
 	podVolumeMetricsNamespace = "podVolume"
 	//Velero metrics
+	buildInfo                     = "build_info"
 	backupTarballSizeBytesGauge   = "backup_tarball_size_bytes"
 	backupTotal                   = "backup_total"
 	backupAttemptTotal            = "backup_attempt_total"
@@ -107,8 +110,16 @@ const (
 
 // NewServerMetrics returns new ServerMetrics
 func NewServerMetrics() *ServerMetrics {
-	return &ServerMetrics{
+	m := &ServerMetrics{
 		metrics: map[string]prometheus.Collector{
+			buildInfo: prometheus.NewGaugeVec(
+				prometheus.GaugeOpts{
+					Namespace: metricNamespace,
+					Name:      buildInfo,
+					Help:      "Build information of the Velero server, value is always 1",
+				},
+				[]string{"version", "git_sha", "git_tree_state"},
+			),
 			backupTarballSizeBytesGauge: prometheus.NewGaugeVec(
 				prometheus.GaugeOpts{
 					Namespace: metricNamespace,
@@ -395,6 +406,10 @@ func NewServerMetrics() *ServerMetrics {
 			),
 		},
 	}
+	if g, ok := m.metrics[buildInfo].(*prometheus.GaugeVec); ok {
+		g.WithLabelValues(buildinfo.Version, buildinfo.GitSHA, buildinfo.GitTreeState).Set(1)
+	}
+	return m
 }
 
 func NewNodeMetrics() *ServerMetrics {

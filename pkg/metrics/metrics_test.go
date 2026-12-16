@@ -25,6 +25,8 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/velero-io/velero/pkg/buildinfo"
 )
 
 // TestBackupMetricsWithAdhocBackups verifies that metrics are properly recorded
@@ -627,4 +629,31 @@ func getMaintenanceHistogramCount(t *testing.T, vec *prometheus.HistogramVec, re
 
 	t.Fatalf("Histogram with repository_name label '%s' not found", repositoryName)
 	return 0
+}
+
+// TestBuildInfoMetric verifies that the build_info metric exposes the build
+// metadata with a value of 1.
+func TestBuildInfoMetric(t *testing.T) {
+	m := NewServerMetrics()
+
+	vec, ok := m.metrics[buildInfo].(*prometheus.GaugeVec)
+	require.True(t, ok)
+
+	ch := make(chan prometheus.Metric, 1)
+	vec.Collect(ch)
+	close(ch)
+
+	metric := <-ch
+	dtoMetric := &dto.Metric{}
+	require.NoError(t, metric.Write(dtoMetric))
+
+	assert.Equal(t, float64(1), dtoMetric.GetGauge().GetValue())
+
+	labels := map[string]string{}
+	for _, l := range dtoMetric.Label {
+		labels[l.GetName()] = l.GetValue()
+	}
+	assert.Equal(t, buildinfo.Version, labels["version"])
+	assert.Equal(t, buildinfo.GitSHA, labels["git_sha"])
+	assert.Equal(t, buildinfo.GitTreeState, labels["git_tree_state"])
 }
