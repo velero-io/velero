@@ -931,6 +931,7 @@ func (e *genericRestoreExposer) createRestorePod(
 			Tolerations:                   toleration,
 			DNSPolicy:                     podInfo.dnsPolicy,
 			DNSConfig:                     podInfo.dnsConfig,
+			HostAliases:                   podInfo.hostAliases,
 			Affinity:                      podAffinity,
 			ImagePullSecrets:              podInfo.imagePullSecrets,
 		},
