@@ -32,6 +32,7 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -39,6 +40,7 @@ import (
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/label"
 	"github.com/velero-io/velero/pkg/util/boolptr"
 	"github.com/velero-io/velero/pkg/util/stringptr"
 	"github.com/velero-io/velero/pkg/util/stringslice"
@@ -909,4 +911,45 @@ func GetVSCForVS(
 	}
 
 	return vsc, nil
+}
+
+// volumeSnapshotOwnedByBackup reports whether vs belongs to backup: its backup
+// UID label matches, or it has no UID label and is in the backup's namespace.
+func volumeSnapshotOwnedByBackup(vs *snapshotv1api.VolumeSnapshot, backup *velerov1api.Backup) bool {
+	if uid, ok := vs.Labels[velerov1api.BackupUIDLabel]; ok {
+		return backup.UID != "" && uid == string(backup.UID)
+	}
+	return vs.Namespace == backup.Namespace
+}
+
+// CleanupBackupVolumeSnapshots deletes the backup's VolumeSnapshots in all
+// namespaces, with their VolumeSnapshotContents and storage snapshots.
+// VolumeGroupSnapshot members are left to the group cleanup. crClient must be
+// able to list across namespaces. Without the VolumeSnapshot API it does nothing.
+func CleanupBackupVolumeSnapshots(ctx context.Context, backup *velerov1api.Backup, crClient crclient.Client, log logrus.FieldLogger) error {
+	vsList := new(snapshotv1api.VolumeSnapshotList)
+	if err := crClient.List(ctx, vsList, crclient.MatchingLabels{
+		velerov1api.BackupNameLabel: label.GetValidName(backup.Name),
+	}); err != nil {
+		if meta.IsNoMatchError(err) {
+			log.Debug("VolumeSnapshot API is not available in the cluster, skipping VolumeSnapshot cleanup")
+			return nil
+		}
+		return errors.Wrapf(err, "listing the VolumeSnapshots of backup %s", backup.Name)
+	}
+	for i := range vsList.Items {
+		vs := &vsList.Items[i]
+		if !volumeSnapshotOwnedByBackup(vs, backup) {
+			log.Debugf("Skipping VolumeSnapshot %s/%s: it carries the name of backup %s but not its UID",
+				vs.Namespace, vs.Name, backup.Name)
+			continue
+		}
+		if vs.Status != nil && vs.Status.VolumeGroupSnapshotName != nil {
+			log.Debugf("Skipping VolumeSnapshot %s/%s: it belongs to VolumeGroupSnapshot %s",
+				vs.Namespace, vs.Name, *vs.Status.VolumeGroupSnapshotName)
+			continue
+		}
+		CleanupVolumeSnapshot(ctx, vs, crClient, log)
+	}
+	return nil
 }

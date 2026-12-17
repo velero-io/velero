@@ -19,6 +19,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,15 +32,19 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1api "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientTesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/label"
 	"github.com/velero-io/velero/pkg/test"
 	velerotest "github.com/velero-io/velero/pkg/test"
 	"github.com/velero-io/velero/pkg/util/boolptr"
@@ -2346,4 +2351,112 @@ func TestCleanupVolumeSnapshot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVolumeSnapshotOwnedByBackup(t *testing.T) {
+	backup := &velerov1api.Backup{ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "backup-1", UID: "uid-1"}}
+	noUIDBackup := &velerov1api.Backup{ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "backup-1"}}
+	for _, tc := range []struct {
+		name   string
+		ns     string
+		labels map[string]string
+		backup *velerov1api.Backup
+		owned  bool
+	}{
+		{"matching UID", "app", map[string]string{velerov1api.BackupUIDLabel: "uid-1"}, backup, true},
+		{"other UID", "app", map[string]string{velerov1api.BackupUIDLabel: "uid-2"}, backup, false},
+		{"no UID label in the backup's namespace", "velero", nil, backup, true},
+		{"no UID label in another namespace", "app", nil, backup, false},
+		{"backup without a UID", "app", map[string]string{velerov1api.BackupUIDLabel: ""}, noUIDBackup, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := &snapshotv1api.VolumeSnapshot{ObjectMeta: metav1.ObjectMeta{Namespace: tc.ns, Name: "vs", Labels: tc.labels}}
+			assert.Equal(t, tc.owned, volumeSnapshotOwnedByBackup(vs, tc.backup))
+		})
+	}
+}
+
+func TestCleanupBackupVolumeSnapshots(t *testing.T) {
+	backup := &velerov1api.Backup{ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "backup-1", UID: "uid-1"}}
+	longName := strings.Repeat("b", 70)
+	longBackup := &velerov1api.Backup{ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: longName, UID: "uid-long"}}
+	vsLabels := func(backupName, uid string) map[string]string {
+		m := map[string]string{velerov1api.BackupNameLabel: label.GetValidName(backupName)}
+		if uid != "" {
+			m[velerov1api.BackupUIDLabel] = uid
+		}
+		return m
+	}
+	vs := func(ns, name string, labels map[string]string, vscName string) *snapshotv1api.VolumeSnapshot {
+		v := &snapshotv1api.VolumeSnapshot{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Labels: labels}}
+		if vscName != "" {
+			v.Status = &snapshotv1api.VolumeSnapshotStatus{BoundVolumeSnapshotContentName: &vscName}
+		}
+		return v
+	}
+	retainVSC := func(name string) *snapshotv1api.VolumeSnapshotContent {
+		return &snapshotv1api.VolumeSnapshotContent{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       snapshotv1api.VolumeSnapshotContentSpec{DeletionPolicy: snapshotv1api.VolumeSnapshotContentRetain},
+		}
+	}
+	groupMember := vs("app", "group-member", vsLabels("backup-1", "uid-1"), "group-member-vsc")
+	groupMember.Status.VolumeGroupSnapshotName = ptr.To("group")
+
+	c := velerotest.NewFakeControllerRuntimeWatchClient(t,
+		vs("app", "owned", vsLabels("backup-1", "uid-1"), "owned-vsc"), retainVSC("owned-vsc"),
+		vs("app", "other-uid", vsLabels("backup-1", "uid-2"), "other-uid-vsc"), retainVSC("other-uid-vsc"),
+		vs("app", "name-only", vsLabels("backup-1", ""), ""),
+		vs("velero", "name-only-velero-ns", vsLabels("backup-1", ""), ""),
+		vs("app", "other-backup", vsLabels("backup-2", "uid-3"), ""),
+		groupMember, retainVSC("group-member-vsc"),
+		vs("app", "long-name", vsLabels(longName, "uid-long"), ""),
+	)
+	log := velerotest.NewLogger()
+	require.NoError(t, CleanupBackupVolumeSnapshots(t.Context(), backup, c, log))
+	require.NoError(t, CleanupBackupVolumeSnapshots(t.Context(), longBackup, c, log))
+
+	for _, tc := range []struct {
+		ns, name string
+		deleted  bool
+	}{
+		{"app", "owned", true},
+		{"app", "other-uid", false},
+		{"app", "name-only", false},
+		{"velero", "name-only-velero-ns", true},
+		{"app", "other-backup", false},
+		{"app", "group-member", false},
+		{"app", "long-name", true},
+	} {
+		t.Run(tc.ns+"/"+tc.name, func(t *testing.T) {
+			err := c.Get(t.Context(), crclient.ObjectKey{Namespace: tc.ns, Name: tc.name}, &snapshotv1api.VolumeSnapshot{})
+			if tc.deleted {
+				assert.True(t, apierrors.IsNotFound(err), "expected the VolumeSnapshot to be deleted, got %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+	for name, want := range map[string]snapshotv1api.DeletionPolicy{
+		"owned-vsc":        snapshotv1api.VolumeSnapshotContentDelete,
+		"other-uid-vsc":    snapshotv1api.VolumeSnapshotContentRetain,
+		"group-member-vsc": snapshotv1api.VolumeSnapshotContentRetain,
+	} {
+		vsc := &snapshotv1api.VolumeSnapshotContent{}
+		require.NoError(t, c.Get(t.Context(), crclient.ObjectKey{Name: name}, vsc))
+		assert.Equal(t, want, vsc.Spec.DeletionPolicy, name)
+	}
+
+	noAPI := interceptor.NewClient(c, interceptor.Funcs{
+		List: func(context.Context, crclient.WithWatch, crclient.ObjectList, ...crclient.ListOption) error {
+			return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "snapshot.storage.k8s.io", Kind: "VolumeSnapshot"}}
+		},
+	})
+	require.NoError(t, CleanupBackupVolumeSnapshots(t.Context(), backup, noAPI, log))
+	failing := interceptor.NewClient(c, interceptor.Funcs{
+		List: func(context.Context, crclient.WithWatch, crclient.ObjectList, ...crclient.ListOption) error {
+			return errors.New("list failed")
+		},
+	})
+	require.Error(t, CleanupBackupVolumeSnapshots(t.Context(), backup, failing, log))
 }
