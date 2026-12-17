@@ -224,19 +224,9 @@ This means, for Velero built-in data path, it guarantees the backup data tamper-
         - Encrypts resource tar & metadata    - Backup repository password
 ```
 
-#### RSD Validation in BSL
+#### RSD in BSL
 
-Some parts of the RSD information (i.e., BSL ID, BMK fingerprint, and header checksum) are cloned to BSL to make a cross check against the RSD in the backup storage so as to detect unexpected mutation of the RSD in backup storage. These parts are called as RSD Checksums.    
 The BMK envelope will not be cloned to BSL for security consideration. That means, Velero always reads the RSD from backup storage before accessing the data in backup storage.    
-
-RSD Checksums may mismatch RSD in backup storage in below cases:
-1. Password rotation happens in the current cluster, so the BSL's status is set as `Unavailable`
-1. Password rotation happens in another cluster. Since Velero in the current cluster is not aware of it, the BSL's status is kept as is
-2. New cluster onboarding, users create a new BSL CR in the current cluster and point it to an existing backup storage
-3. BSL update, users update the BSL and point it to a different backup storage, so the BSL's status is set as `Unavailable`
-4. ETCD data rollback, corruption or accidentally update to the BSL. Since Velero in the current cluster is not aware of it, the BSL's status is kept as is
-
-The mismatch is expected to be fixed by password rotation or BSL sync.  
 
 #### Password Rotation
 
@@ -380,12 +370,6 @@ type EncryptionEnvelope struct {
     KeyFingerprint   string `json:"keyFingerprint"`
     Salt             string `json:"salt"`
 }
-
-type StorageDescriptorChecksums struct {
-	BSLID             string               `json:"bslID"`
-	HeaderChecksum    string               `json:"headerChecksum"`
-	KeyFingerprint    string               `json:"keyFingerprint"`
-}
 ```
 
 ### BSL Spec
@@ -411,12 +395,6 @@ type BSLEncryptionConfig struct {
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	SecretName string `json:"secretName"`
-}
-
-type BackupStorageLocationStatus struct {
-    // rsdChecksums records the checksums of the last accepted RSD.
-    // +optional
-    RSDChecksums StorageDescriptorChecksums `json:"rsdChecksums,omitempty"`
 }
 ```
 
@@ -473,7 +451,6 @@ Below diagram shows what happens during BSL initialization.
 │        │                     │                                   │                                            │             │
 │        │                     │         Patch BSL Status          │                                            │             │
 │        │                     │◄──────────────────────────────────┤                                            │             │
-│        │                     │  • Set RSDChecksums               │                                            │             │
 │        │                     │  • lastValidationTime = Now()     │                                            │             │
 │        │                     │  • phase = "Available"            │                                            │             │
 │        │     BSL Ready       │                                   │                                            │             │
@@ -493,7 +470,6 @@ BSL is synced and verified against the existing backup storage in below cases:
 
 The periodical sync is used to take care of below cases:
 - RSD has failed in backup storage out of Velero's awareness but BSL stays in `Available` state
-- RSD Checksums mismatches to RSD in backup storage but RSD and active password still work
 
 The workflow for BSL sync (for either periodical sync or on demand sync) is as below:  
 
@@ -521,8 +497,6 @@ The workflow for BSL sync (for either periodical sync or on demand sync) is as b
 │           │                                        │  • (Fail BSL Sync if mismatch)                 │                      │
 │           │                                        │  • Compute SHA256                              │                      │
 │           │                                        │  • Compare with RSD headerChecksum             │                      │
-│           │                                        │  • Check RSDChecksums.HeaderChecksum           │                      │
-│           │                                        │    when recorded                               │                      │
 │           │                                        │  • (Fail BSL Sync if checksums differ)         │                      │
 │           │                                        │                                                │                      │
 │           │                                        │  Key Unwrapping                                │                      │
@@ -536,9 +510,6 @@ The workflow for BSL sync (for either periodical sync or on demand sync) is as b
 │           │                                        │  ▼ SUCCESS:                                    │                      │
 │           │                                        │  • Assert SHA256(BMK) with keyFingerprint      │                      │
 │           │                                        │  • (Fail BSL Sync if no match)                 │                      │
-│           │                                        │  • Check RSDChecksums.BSLID and KeyFingerprint │                      │
-│           │                                        │    when recorded                               │                      │
-│           │                                        │  • (Fail BSL Sync if no match)                 │                      │
 │           │                                        │  • Cache BMK                                   │                      │
 │           │                                        │                                                │                      │
 │           │                                        │  ▼ FAILURE:                                    │                      │
@@ -546,7 +517,6 @@ The workflow for BSL sync (for either periodical sync or on demand sync) is as b
 │           │                                        │                                                │                      │
 │       Patch BSL Status                             │                                                │                      │
 │           │◄───────────────────────────────────────┤                                                │                      │
-│           │  • Set RSDChecksums if unset           │                                                │                      │
 │           │  • phase = "Available"                 │                                                │                      │
 │           │  • lastValidationTime = Now()          │                                                │                      │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -567,7 +537,6 @@ Along with this action, Velero sets the BSL to `unavailable`. And users need to 
 | **Corrupted RSD** | **Corrupted** (invalid JSON syntax or `headerChecksum` digest mismatch) | Restore previous version via RSD backup. |
 | **BMK Tampering** | **Foreign / Rogue BMK**: RSD was replaced with an envelope wrapping a different BMK | Investigate unauthorized bucket tampering or accidental bucket prefix collision. Restore previous version via RSD backup. |
 | **keyFingerprint Inconsistency** | **Malformed / Tampered**: File decrypts, but `SHA-256(BMK) != keyFingerprint` |  Restore previous version via RSD backup. |
-| **RSD Changed** | Checksum differs from BSL status | Restore the accepted RSD or use a password rotation request to verify and adopt the expected RSD. |
 | **In-Cluster Secret Missing** | `actrive_password secret missing' or key in the secret is missing or empty` | Create or repair the `Secret` in the Velero namespace. |
 
 Verify a saved RSD before restoring it:
@@ -623,10 +592,9 @@ The diagram shows the data mover flow. Repository maintenance jobs use the same 
 │             │                        │                        ◄────────────────────────│                        │                            │       │
 │             │                        │Read BSL and Secret     │                        │                        │                            │       │
 │             │                        ◄────────────────────────│                        │                        │                            │       │
-│             │                        │RSDChecksums + password │                        │                        │                            │       │
+│             │                        │BSL status + password   │                        │                        │                            │       │
 │             │                        │────────────────────────►                        │                        │                            │       │
 │             │                        │Verify the storage RSD  │                        │                        │                            │       │
-│             │                        │Compare RSDChecksums    │                        │                        │                            │       │
 │             │                        │Create envelope Secret  │                        │                        │                            │       │
 │             │                        ◄────────────────────────│                        │                        │                            │       │
 │             │                        │                      Get worker Secret references                        │                            │       │
@@ -638,11 +606,11 @@ The diagram shows the data mover flow. Repository maintenance jobs use the same 
 │             │                        │                        │                        │                        │────────────────────────────►       │
 │             │                        │                        │        Read both Secrets and BSL status         │                            │       │
 │             │                        ◄───────────────────────────────────────────────────────────────────────────────────────────────────────│       │
-│             │                        │                        │           Envelope, password, and RSDChecksums  │                            │       │
+│             │                        │                        │           Envelope, password, and BSL ID        │                            │       │
 │             │                        │───────────────────────────────────────────────────────────────────────────────────────────────────────►       │
 │             │                        │                        │                        │                        │      Unwrap BMK in memory  │       │
 │             │                        │                        │                        │                        │  Match BMK fingerprint to  │       │
-│             │                        │                        │                        │                        │RSDChecksums.KeyFingerprint │       │
+│             │                        │                        │                        │                        │fingerprint in envelope     │       │
 │             │                        │                        │                        │                        │            Derive DEK_repo │       │
 │             │                        │                        │   Connect with DEK_repo│                        │                            │       │
 │             ◄────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│       │
@@ -754,7 +722,6 @@ Below is the diagram for password rotation workflow:
                           |
              BSL credentials already updated?
              - Active reference = target reference
-             - RSDChecksums matches the verified storage RSD
                     /                    \
                   Yes                    No
                    |                      |
@@ -775,7 +742,7 @@ Below is the diagram for password rotation workflow:
                    +----------------------+
                           |
                  Update BSL atomically:
-                 - Secret reference and RSDChecksums
+                 - Secret reference
                  - Restore pre-rotation availability state
                  - Remove rotation annotation
                           |
