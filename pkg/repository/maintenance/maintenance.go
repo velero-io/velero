@@ -590,6 +590,12 @@ func buildJob(
 
 	imagePullSecrets := veleroutil.GetImagePullSecretsFromVeleroServer(deployment)
 
+	// Get the host aliases and DNS settings from the Velero server deployment, so that the
+	// maintenance job resolves the backup storage location the same way as the server
+	hostAliases := veleroutil.GetHostAliasesFromVeleroServer(deployment)
+	dnsPolicy := veleroutil.GetDNSPolicyFromVeleroServer(deployment)
+	dnsConfig := veleroutil.GetDNSConfigFromVeleroServer(deployment)
+
 	// Get image
 	image := veleroutil.GetVeleroServerImage(deployment)
 
@@ -725,6 +731,9 @@ func buildJob(
 					ServiceAccountName: serviceAccount,
 					Tolerations:        buildTolerationsForMaintenanceJob(deployment, configuredTolerations),
 					ImagePullSecrets:   imagePullSecrets,
+					HostAliases:        hostAliases,
+					DNSPolicy:          dnsPolicy,
+					DNSConfig:          dnsConfig,
 				},
 			},
 		},
