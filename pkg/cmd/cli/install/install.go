@@ -509,20 +509,20 @@ func (o *Options) Validate(c *cobra.Command, args []string, f client.Factory) er
 	// can indicate that an environment variable was left blank.
 	// This case will help catch that error
 	if strings.HasPrefix(o.BucketName, "-") {
-		return errors.Errorf("Bucket names cannot begin with a dash. Bucket name was: %s", o.BucketName)
+		return errors.Errorf("bucket names cannot begin with a dash. Bucket name was: %s", o.BucketName)
 	}
 
 	if o.NoDefaultBackupLocation {
 		if o.BucketName != "" {
-			return errors.New("Cannot use both --bucket and --no-default-backup-location at the same time")
+			return errors.New("cannot use both --bucket and --no-default-backup-location at the same time")
 		}
 
 		if o.Prefix != "" {
-			return errors.New("Cannot use both --prefix and --no-default-backup-location at the same time")
+			return errors.New("cannot use both --prefix and --no-default-backup-location at the same time")
 		}
 
 		if o.BackupStorageConfig.String() != "" {
-			return errors.New("Cannot use both --backup-location-config and --no-default-backup-location at the same time")
+			return errors.New("cannot use both --backup-location-config and --no-default-backup-location at the same time")
 		}
 	} else {
 		if o.ProviderName == "" {
@@ -560,9 +560,9 @@ func (o *Options) Validate(c *cobra.Command, args []string, f client.Factory) er
 
 	switch {
 	case o.SecretFile == "" && !o.NoSecret:
-		return errors.New("One of --secret-file or --no-secret is required")
+		return errors.New("one of --secret-file or --no-secret is required")
 	case o.SecretFile != "" && o.NoSecret:
-		return errors.New("Cannot use both --secret-file and --no-secret")
+		return errors.New("cannot use both --secret-file and --no-secret")
 	}
 
 	if o.DefaultRepoMaintenanceFrequency < 0 {
