@@ -19,6 +19,7 @@ package downloadrequest
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
@@ -27,6 +28,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -38,8 +40,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/validation"
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/builder"
@@ -1239,5 +1243,29 @@ func TestCACertFallback(t *testing.T) {
 				assert.Equal(t, tc.expectedContent, buf.String())
 			}
 		})
+	}
+}
+
+func TestGetDownloadURLWithLongTargetNames(t *testing.T) {
+	for _, kind := range []velerov1api.DownloadTargetKind{velerov1api.DownloadTargetKindBackupContents, velerov1api.DownloadTargetKindRestoreLog} {
+		for _, name := range []string{"backup", strings.Repeat("a", 253), strings.Repeat("a", 216) + "." + strings.Repeat("b", 36)} {
+			t.Run(string(kind)+"/"+name, func(t *testing.T) {
+				client := fake.NewClientBuilder().WithScheme(util.VeleroScheme).WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, client kbclient.WithWatch, obj kbclient.Object, opts ...kbclient.CreateOption) error {
+						if errs := validation.IsDNS1123Subdomain(obj.GetName()); len(errs) > 0 {
+							return fmt.Errorf("invalid DownloadRequest name: %s", strings.Join(errs, "; "))
+						}
+						request := obj.(*velerov1api.DownloadRequest)
+						require.Equal(t, name, request.Spec.Target.Name)
+						require.Equal(t, kind, request.Spec.Target.Kind)
+						request.Status.DownloadURL = "https://storage.example/backup"
+						return client.Create(ctx, request, opts...)
+					},
+				}).Build()
+				got, err := getDownloadURL(t.Context(), client, "velero", name, kind)
+				require.NoError(t, err)
+				require.Equal(t, "https://storage.example/backup", got)
+			})
+		}
 	}
 }
