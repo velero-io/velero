@@ -1,5 +1,5 @@
 /*
-Copyright The Velero Contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -17,8 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -39,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	clientgofake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/clock"
 	testclocks "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -57,7 +62,9 @@ import (
 	velerotest "github.com/velero-io/velero/pkg/test"
 	velerotypes "github.com/velero-io/velero/pkg/types"
 	"github.com/velero-io/velero/pkg/uploader"
+	"github.com/velero-io/velero/pkg/util"
 	"github.com/velero-io/velero/pkg/util/boolptr"
+	"github.com/velero-io/velero/pkg/util/datamover"
 	"github.com/velero-io/velero/pkg/util/kube"
 )
 
@@ -1594,7 +1601,7 @@ func TestDataUploadSetupExposeParam(t *testing.T) {
 			)
 
 			// Act
-			got, err := r.setupExposeParam(baseDataUpload)
+			got, err := r.setupExposeParam(t.Context(), baseDataUpload)
 
 			// Assert no error
 			require.NoError(t, err)
@@ -1656,4 +1663,96 @@ func TestDataUploadCancelConcurrency(t *testing.T) {
 	v, ok := r.cancelledDataUpload.Load(du.Name)
 	assert.True(t, ok)
 	assert.Equal(t, firstTime, v.(time.Time), "The initially recorded timestamp should be preserved")
+}
+
+type dataMoverExposeCtxKey struct{}
+
+// dataMoverExposeTransport records the path and the context value of every request. It lists one
+// linux node and answers everything else with NotFound. It is used instead of the fake clientset,
+// which drops the context.
+type dataMoverExposeTransport struct {
+	paths     []string
+	ctxValues []any
+}
+
+func (rt *dataMoverExposeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.paths = append(rt.paths, req.URL.Path)
+	rt.ctxValues = append(rt.ctxValues, req.Context().Value(dataMoverExposeCtxKey{}))
+
+	resp := &http.Response{
+		StatusCode: http.StatusNotFound,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       http.NoBody,
+		Request:    req,
+	}
+	if req.URL.Path == "/api/v1/nodes" {
+		body, err := json.Marshal(&corev1api.NodeList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+			Items:    []corev1api.Node{*builder.ForNode("worker-1").Labels(map[string]string{kube.NodeOSLabel: kube.NodeOSLinux}).Result()},
+		})
+		if err != nil {
+			return nil, err
+		}
+		resp.StatusCode = http.StatusOK
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+	}
+
+	return resp, nil
+}
+
+// dataMoverExposeClient records the context value of every Get call.
+type dataMoverExposeClient struct {
+	kbclient.Client
+	getCtxValues []any
+}
+
+func (c *dataMoverExposeClient) Get(ctx context.Context, key kbclient.ObjectKey, obj kbclient.Object, opts ...kbclient.GetOption) error {
+	c.getCtxValues = append(c.getCtxValues, ctx.Value(dataMoverExposeCtxKey{}))
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// requireDataMoverExposeUsesContext verifies that all the requests sent by setup through the
+// kubeClient use the context passed to it.
+func requireDataMoverExposeUsesContext(t *testing.T, namespace string, setup func(context.Context, kubernetes.Interface)) {
+	t.Helper()
+
+	rt := &dataMoverExposeTransport{}
+	kubeClient, err := kubernetes.NewForConfig(&rest.Config{Host: "http://fake", Transport: rt, QPS: -1})
+	require.NoError(t, err)
+
+	setup(context.WithValue(t.Context(), dataMoverExposeCtxKey{}, "sentinel"), kubeClient)
+
+	// The nodes are listed once, and the node-agent daemonset is read once for each
+	// third party label and annotation, and once for the tolerations.
+	expectedPaths := []string{"/api/v1/nodes"}
+	for range len(util.ThirdPartyLabels) + len(util.ThirdPartyAnnotations) + 1 {
+		expectedPaths = append(expectedPaths, "/apis/apps/v1/namespaces/"+namespace+"/daemonsets/node-agent")
+	}
+	require.Equal(t, expectedPaths, rt.paths)
+
+	for i, value := range rt.ctxValues {
+		assert.Equal(t, "sentinel", value, "request %d (%s) should use the caller's context", i, rt.paths[i])
+	}
+}
+
+func TestDataUploadSetupExposeParam_ContextPropagation(t *testing.T) {
+	pv := builder.ForPersistentVolume("test-pv").Result()
+	pvc := builder.ForPersistentVolumeClaim("app-ns", "test-pvc").VolumeName(pv.Name).Result()
+
+	du := dataUploadBuilder().Result()
+	du.Spec.SourceNamespace = pvc.Namespace
+	du.Spec.SourcePVC = pvc.Name
+	// The block data mover always runs on linux nodes, so the node OS is not looked up from the PVC.
+	du.Spec.DataMover = datamover.DataMoverTypeVeleroBlock
+
+	crClient := &dataMoverExposeClient{Client: velerotest.NewFakeControllerRuntimeClient(t, pvc, pv)}
+
+	requireDataMoverExposeUsesContext(t, du.Namespace, func(ctx context.Context, kubeClient kubernetes.Interface) {
+		r := &DataUploadReconciler{client: crClient, kubeClient: kubeClient, logger: velerotest.NewLogger()}
+		_, err := r.setupExposeParam(ctx, du)
+		require.NoError(t, err)
+	})
+
+	// The source PVC and PV are read through the controller-runtime client.
+	require.Equal(t, []any{"sentinel", "sentinel"}, crClient.getCtxValues)
 }
