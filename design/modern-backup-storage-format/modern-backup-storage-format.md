@@ -361,13 +361,13 @@ Below is the spec of RSD:
 type StorageDescriptor struct {
 	FormatVersion     string               `json:"formatVersion"`
 	BSLID             string               `json:"bslID"`
-	HeaderChecksum    string               `json:"headerChecksum"`
 	Encryption        []EncryptionEnvelope `json:"encryption"`
+   KeyFingerprint    string               `json:"keyFingerprint"`   
+	HeaderChecksum    string               `json:"headerChecksum"`
 }
 
 type EncryptionEnvelope struct {
     WrappedKey       string `json:"wrappedKey"`
-    KeyFingerprint   string `json:"keyFingerprint"`
     Salt             string `json:"salt"`
 }
 ```
