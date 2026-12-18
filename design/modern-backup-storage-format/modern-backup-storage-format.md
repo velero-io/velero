@@ -568,64 +568,71 @@ A CLI `velero rsd verify` is provided to provide this verification. The CLI supp
 For BSL verification, BSL name is the only parameter.  
 For standalone RSD verification, `rsd-file` and `password-file` should be specified for the location of the RSD and password.  
 
-### BMK Envelope Delivery
+### Backup Repository Credential Delivery
 
-Velero server reads and verifies the RSD from backup storage, then copies the verified BMK envelope into an intermediate Kubernetes Secret.  
-Data mover pods and backup repository maintenance jobs receive references to that Secret and the matching BSL passphrase Secret. The workers unwrap the BMK in memory, verify its fingerprint, and derive `DEK_repo` for their assigned repository.  
-After the data movement or backup repository maintenance complete, the BMK envelope secret is deleted automatically.  
+Velero server reads and verifies the RSD from backup storage, unwraps the BMK, and derives `DEK_repo` for the assigned repository. The `DEK_repo`is encrypted and delivered in a delivery Secret, to data mover pods and backup repository maintenance pods which need to access the backup repository.  
+The delivery Secret request is authenticated to make sure the `DEK_repo` in the delivery Secret is only encrytable by the issuer pod.  
 
-The diagram shows the data mover flow. Repository maintenance jobs use the same envelope delivery.
+The `DEK_repo` request and delivery process is like below (take data movers for example):  
+1. The data mover pod generates an ephemeral key pair and keeps the private key in memory. It submits a Kubernetes CertificateSigningRequest (CSR) with its payload signed with the private signing key. The payload includes the data mover task ID, such as the DataUpload or DataDownload UID.
+2. The data mover pod waits for the delivery Secret before opening the backup repository.
+3. The API server authenticates the CSR creation request using the Pod-bound token and records the authenticated data mover Pod UID in the CSR.
+4. The node-agent watches for these CSRs and approves a request after matching the recorded Pod UID and task ID.
+5. Velero server watches approved CSRs for credential delivery. It derives `DEK_repo`, encrypts it to the approved public key, and writes it to a Secret associated with the CSR UID.
+6. The data mover pod reads the Secret, decrypts `DEK_repo` in memory, and opens the backup repository.
+7. The delivery Secret is owned by the data mover Pod, and deleted on data mover completion.
+
+Repository maintenance Pods use the same delivery flow, merely, node-agent is not involved, the backup repository controller authenticates and approves the CSR.  
+
+Custom data mover should do the same CSR request, authentication by its data mover pods and data mover controllers.  
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│     Backup Repository           API Server              Velero Server           Backup Storage        Data Mover Controller             Data Mover   │
-│             │                        │                        │                        │                        │                            │       │
-│             │                        │                        │       Read BSL         │                        │                            │       │
-│             │                        ◄──────────────────────────────────────────────────────────────────────────│                            │       │
-│             │                        │                        │       BSL phase        │                        │                            │       │
-│             │                        │──────────────────────────────────────────────────────────────────────────►                            │       │
-│             │                        │                        │                        │   Require Available    │                            │       │
-│             │                        │                        │                        │                        │                            │       │
-│             │                        │                        │  Read RSD via plugin   │                        │                            │       │
-│             │                        │                        │────────────────────────►                        │                            │       │
-│             │                        │                        │      Storage RSD       │                        │                            │       │
-│             │                        │                        ◄────────────────────────│                        │                            │       │
-│             │                        │Read BSL and Secret     │                        │                        │                            │       │
-│             │                        ◄────────────────────────│                        │                        │                            │       │
-│             │                        │BSL status + password   │                        │                        │                            │       │
-│             │                        │────────────────────────►                        │                        │                            │       │
-│             │                        │Verify the storage RSD  │                        │                        │                            │       │
-│             │                        │Create envelope Secret  │                        │                        │                            │       │
-│             │                        ◄────────────────────────│                        │                        │                            │       │
-│             │                        │                      Get worker Secret references                        │                            │       │
-│             │                        ◄──────────────────────────────────────────────────────────────────────────│                            │       │
-│             │                        │                Envelope and passphrase Secret references                 │                            │       │
-│             │                        │──────────────────────────────────────────────────────────────────────────►                            │       │
-│             │                        │                        │                        │                        │                            │       │
-│             │                        │                        │                        │                        │  Launch with Secret refs   │       │
-│             │                        │                        │                        │                        │────────────────────────────►       │
-│             │                        │                        │        Read both Secrets and BSL status         │                            │       │
-│             │                        ◄───────────────────────────────────────────────────────────────────────────────────────────────────────│       │
-│             │                        │                        │           Envelope, password, and BSL ID        │                            │       │
-│             │                        │───────────────────────────────────────────────────────────────────────────────────────────────────────►       │
-│             │                        │                        │                        │                        │      Unwrap BMK in memory  │       │
-│             │                        │                        │                        │                        │  Match BMK fingerprint to  │       │
-│             │                        │                        │                        │                        │fingerprint in envelope     │       │
-│             │                        │                        │                        │                        │            Derive DEK_repo │       │
-│             │                        │                        │   Connect with DEK_repo│                        │                            │       │
-│             ◄────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│       │
-│             │                        │                        │                        │                        │                            │       │
-│             │                        │After consumers finish  │                        │                        │                            │       │
-│             │                        │Delete envelope Secret  │                        │                        │                            │       │
-│             │                        ◄────────────────────────│                        │                        │                            │       │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│   Backup Repository           API Server             Velero Server          Backup Storage         Data Mover Controller             Data Mover       │
+│           │                        │                       │                       │                         │                            │           │
+│           │                        │                      Check BSL and launch worker                        │                            │           │
+│           │                        ◄─────────────────────────────────────────────────────────────────────────│                            │           │
+│           │                        │                       │                       │                         │                            │ Build CSR │
+│           │                        │                                          Create signed CSR                                           │           │
+│           │                        ◄──────────────────────────────────────────────────────────────────────────────────────────────────────│           │
+│           │                        │ Authenticate caller   │                       │                         │                            │           │
+│           │                        │ Record worker Pod UID │                       │                         │                            │           │
+│           │                        │                 Pending CSR and authenticated Pod UID                   │                            │           │
+│           │                        │─────────────────────────────────────────────────────────────────────────►                            │           │
+│           │                        │                       │                       │                         │ Check Pod UID and task     │           │
+│           │                        │                               Approve CSR                               │                            │           │
+│           │                        ◄─────────────────────────────────────────────────────────────────────────│                            │           │
+│           │                        │     Approved CSR      │                       │                         │                            │           │
+│           │                        │───────────────────────►                       │                         │                            │           │
+│           │                        │                       │   Read CSR payload    │                         │                            │           │
+│           │                        │  Read BSL             │                       │                         │                            │           │
+│           │                        ◄───────────────────────│                       │                         │                            │           │
+│           │                        │ BSL and passphrase    │                       │                         │                            │           │
+│           │                        │───────────────────────►                       │                         │                            │           │
+│           │                        │                       │       Read RSD        │                         │                            │           │
+│           │                        │                       │───────────────────────►                         │                            │           │
+│           │                        │                       │     Storage RSD       │                         │                            │           │
+│           │                        │                       ◄───────────────────────│                         │                            │           │
+│           │                        │                       │ Verify and unwrap BMK │                         │                            │           │
+│           │                        │                       │ Derive DEK_repo       │                         │                            │           │
+│           │                        │                       │ Encrypt DEK_repo      │                         │                            │           │
+│           │                        │Create delivery Secret │                       │                         │                            │           │
+│           │                        ◄───────────────────────│                       │                         │                            │           │
+│           │                        │                                 Read delivery Secret and BSL status                                  │           │
+│           │                        ◄──────────────────────────────────────────────────────────────────────────────────────────────────────│           │
+│           │                        │                                         Encrypted DEK_repo                                           │           │
+│           │                        │──────────────────────────────────────────────────────────────────────────────────────────────────────►           │
+│           │                        │                       │                       │                         │                            │ Decrypt   │
+│           │                                                    Connect with DEK_repo                                                      │           │
+│           ◄───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│           │
+│           │                        │ Worker Pod deleted    │                       │                         │                            │           │
+│           │                        │ Delete owned Secret   │                       │                         │                            │           │
+└───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 BSL status is probed in two steps. Failure of the check will trigger retries so won't fail the tasks:
-- At the beginning of the controllers reconciling a data mover CR (e.g., DataUpload, DataDownload, PodVolumeBackup, PodVolumeRestore), if the BSL is not in `available` state, the reconcile aborts and the next reconcile will retry
-- At the beginning of the data mover pods retrieving DEK_repo to connect to the backup repository, if the BSL is not in `available` state, the data mover execution will wait and retry
-
-The BMK fingerprint check is also done by the data mover, once the check fails, the task will fail.  
+- At the beginning of the controllers reconciling a data mover CR, if the BSL is not in `available` state, the reconcile aborts and the next reconcile will retry
+- At the beginning of the data mover pods retrieving `DEK_repo` to connect to the backup repository, if the BSL is not in `available` state, the data mover execution will wait and retry until timeout
 
 ### Password Rotation
 
