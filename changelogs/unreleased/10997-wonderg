@@ -1,0 +1,1 @@
+Restore archived Kubernetes field ownership on newly created namespaces so the original field managers can continue to use server-side apply.

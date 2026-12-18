@@ -29,6 +29,7 @@ import (
 	"github.com/velero-io/velero/internal/resourcepolicies"
 	"github.com/velero-io/velero/pkg/util/boolptr"
 	"github.com/velero-io/velero/pkg/util/collections"
+	"github.com/velero-io/velero/pkg/util/filesystem"
 
 	"github.com/cockroachdb/errors"
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
@@ -44,6 +45,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/dynamic"
 	kubetesting "k8s.io/client-go/testing"
@@ -1205,6 +1207,178 @@ func TestRestoreNamespaceMapping(t *testing.T) {
 
 			assertEmptyResults(t, warnings, errs)
 			assertAPIContents(t, h, tc.want)
+		})
+	}
+}
+
+func TestRestoreNamespaceManagedFields(t *testing.T) {
+	const source = "team"
+	const targetOwner = "target-controller"
+	const resourceVersion = "42"
+	fields := []metav1.ManagedFieldsEntry{{
+		Manager: "gitops-controller", Operation: metav1.ManagedFieldsOperationApply,
+		APIVersion: "v1", FieldsType: "FieldsV1",
+		FieldsV1: metav1.NewFieldsV1(`{"f:metadata":{"f:labels":{"f:team":{}}}}`),
+	}}
+	nsResource := test.Namespaces().GVR()
+	notFound := apierrors.NewNotFound(nsResource.GroupResource(), source)
+	conflict := apierrors.NewConflict(nsResource.GroupResource(), source, errors.New("resource version changed"))
+	forbidden := apierrors.NewForbidden(nsResource.GroupResource(), source, errors.New("patch denied"))
+
+	for _, tc := range []struct {
+		name, mappedTo          string
+		pod, additional         bool
+		noNamespace, noFields   bool
+		existing, alreadyExists bool
+		patchError              error
+	}{
+		{name: "namespace-only backup"},
+		{name: "remapped namespace", mappedTo: "mapped-team"},
+		{name: "namespace created for selected pod", mappedTo: "mapped-team", pod: true},
+		{name: "namespace created for additional pod", mappedTo: "mapped-team", pod: true, additional: true},
+		{name: "namespace missing from backup", pod: true, noNamespace: true},
+		{name: "archived namespace has no ownership", noFields: true},
+		{name: "existing target namespace", existing: true},
+		{name: "namespace concurrently created", pod: true, alreadyExists: true},
+		{name: "namespace disappeared before patch", patchError: notFound},
+		{name: "patch conflicts but dependent pod restores", pod: true, patchError: conflict},
+		{name: "patch denied", patchError: forbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.restorer.fileSystem = filesystem.NewFileSystem()
+			h.AddItems(t, test.Namespaces())
+			h.AddItems(t, test.Pods())
+
+			target := source
+			restore := defaultRestore().IncludedResources("namespaces")
+			if tc.mappedTo != "" {
+				target = tc.mappedTo
+				restore.NamespaceMappings(source, target)
+			}
+			targetNS := &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: target, Labels: map[string]string{"team": "target"},
+				ManagedFields: []metav1.ManagedFieldsEntry{{
+					Manager: targetOwner, Operation: metav1.ManagedFieldsOperationApply,
+					APIVersion: "v1", FieldsType: "FieldsV1", FieldsV1: fields[0].FieldsV1.DeepCopy(),
+				}},
+			}}
+			if tc.existing {
+				require.NoError(t, h.KubeClient.Tracker().Add(targetNS))
+			}
+
+			h.KubeClient.PrependReactor("create", "namespaces", func(action kubetesting.Action) (bool, runtime.Object, error) {
+				ns := action.(kubetesting.CreateAction).GetObject().(*corev1api.Namespace)
+				require.Empty(t, ns.ManagedFields, "archived ownership should be restored after Create")
+				if ns.Name == target && tc.alreadyExists {
+					require.NoError(t, h.KubeClient.Tracker().Add(targetNS))
+					return true, nil, apierrors.NewAlreadyExists(nsResource.GroupResource(), target)
+				}
+				ns.ResourceVersion = resourceVersion
+				return false, nil, nil
+			})
+			h.KubeClient.PrependReactor("patch", "namespaces", func(action kubetesting.Action) (bool, runtime.Object, error) {
+				patch := action.(kubetesting.PatchAction)
+				require.Equal(t, target, patch.GetName())
+				require.Equal(t, k8stypes.MergePatchType, patch.GetPatchType())
+				want, err := json.Marshal(map[string]any{"metadata": map[string]any{
+					"resourceVersion": resourceVersion, "managedFields": fields,
+				}})
+				require.NoError(t, err)
+				require.JSONEq(t, string(want), string(patch.GetPatch()))
+				return tc.patchError != nil, nil, tc.patchError
+			})
+
+			tar := test.NewTarWriter(t)
+			if !tc.noNamespace {
+				ns := &corev1api.Namespace{
+					TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+					ObjectMeta: metav1.ObjectMeta{Name: source, Labels: map[string]string{"team": "backup"}},
+				}
+				if !tc.noFields {
+					ns.ManagedFields = fields
+				}
+				tar.AddItems("namespaces", ns)
+			}
+			if tc.pod {
+				restore.IncludedResources("pods")
+				tar.AddItems("pods", builder.ForPod(source, "pod-1").Result())
+			}
+			var actions []riav2.RestoreItemAction
+			if tc.additional {
+				const origin = "origin"
+				restore.IncludedNamespaces(origin)
+				tar.AddItems("pods", builder.ForPod(origin, "trigger").Result())
+				actions = []riav2.RestoreItemAction{&pluggableAction{
+					selector: velero.ResourceSelector{IncludedNamespaces: []string{origin}},
+					executeFunc: func(in *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+						item := in.Item.(*unstructured.Unstructured)
+						item.SetAnnotations(map[string]string{velerov1api.MustIncludeAdditionalItemRestoreAnnotation: "true"})
+						return &velero.RestoreItemActionExecuteOutput{
+							UpdatedItem: item,
+							AdditionalItems: []velero.ResourceIdentifier{{
+								GroupResource: kuberesource.Pods, Namespace: source, Name: "pod-1",
+							}},
+						}, nil
+					},
+				}}
+			}
+
+			req := &Request{Log: h.log, Restore: restore.Result(), Backup: defaultBackup().Result(), BackupReader: tar.Done()}
+			warnings, errs := h.restorer.Restore(req, actions, nil)
+			if tc.patchError != nil {
+				if apierrors.IsNotFound(tc.patchError) {
+					require.Len(t, warnings.Cluster, 1)
+					require.Contains(t, warnings.Cluster[0], tc.patchError.Error())
+					require.True(t, errs.IsEmpty(), "expected no errors, got %v", errs)
+				} else {
+					require.Len(t, errs.Cluster, 1)
+					require.Contains(t, errs.Cluster[0], tc.patchError.Error())
+					require.Empty(t, errs.Velero)
+					require.Empty(t, errs.Namespaces)
+					require.True(t, warnings.IsEmpty(), "expected no warnings, got %v", warnings)
+				}
+			} else {
+				assertEmptyResults(t, warnings, errs)
+			}
+			got, err := h.KubeClient.CoreV1().Namespaces().Get(t.Context(), target, metav1.GetOptions{})
+			require.NoError(t, err)
+			created := !tc.existing && !tc.alreadyExists
+			wantPatch := created && !tc.noNamespace && !tc.noFields
+			patches := 0
+			for _, action := range h.KubeClient.Actions() {
+				if action.Matches("patch", "namespaces") {
+					patches++
+				}
+			}
+			archived := &corev1api.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}}
+			status, recorded := req.RestoredItems[itemKey{resource: resourceKey(archived), name: target}]
+			require.Equal(t, created, recorded)
+			if created {
+				require.Equal(t, restoredItemStatus{action: ItemRestoreResultCreated, itemExists: true, createdName: target}, status)
+			}
+			if tc.pod {
+				pods := []string{target + "/pod-1"}
+				if tc.additional {
+					pods = append(pods, "origin/trigger")
+				}
+				assertAPIContents(t, h, map[*test.APIResource][]string{test.Pods(): pods})
+			}
+			if wantPatch {
+				require.Equal(t, 1, patches)
+				if tc.patchError == nil {
+					require.Equal(t, fields, got.ManagedFields)
+				}
+			} else {
+				require.Zero(t, patches)
+			}
+			switch {
+			case !created:
+				require.Equal(t, targetNS.ManagedFields, got.ManagedFields)
+				require.Equal(t, "target", got.Labels["team"])
+			case !tc.noNamespace:
+				require.Equal(t, "backup", got.Labels["team"])
+			}
 		})
 	}
 }
