@@ -573,8 +573,10 @@ For standalone RSD verification, `rsd-file` and `password-file` should be specif
 Velero server reads and verifies the RSD from backup storage, unwraps the BMK, and derives `DEK_repo` for the assigned repository. The `DEK_repo`is encrypted and delivered in a delivery Secret, to data mover pods and backup repository maintenance pods which need to access the backup repository.  
 The delivery Secret request is authenticated to make sure the `DEK_repo` in the delivery Secret is only encrytable by the issuer pod.  
 
+The Kubernetes CertificateSigningRequest (CSR) is borrowed as the delivery Secret request. In this way, node-agent could also authenticate that the request is from a tracked data mover pod.  
+
 The `DEK_repo` request and delivery process is like below (take data movers for example):  
-1. The data mover pod generates an ephemeral key pair and keeps the private key in memory. It submits a Kubernetes CertificateSigningRequest (CSR) with its payload signed with the private signing key. The payload includes the data mover task ID, such as the DataUpload or DataDownload UID.
+1. The data mover pod generates an ephemeral key pair and keeps the private key in memory. It submits a CSR with its payload signed with the private signing key. The payload includes the data mover task ID, such as the DataUpload or DataDownload UID.
 2. The data mover pod waits for the delivery Secret before opening the backup repository.
 3. The API server authenticates the CSR creation request using the Pod-bound token and records the authenticated data mover Pod UID in the CSR.
 4. The node-agent watches for these CSRs and approves a request after matching the recorded Pod UID and task ID.
