@@ -362,6 +362,7 @@ func (kr *kubernetesRestorer) RestoreWithResolvers(
 		renamedPVs:                     make(map[string]string),
 		pvRenamer:                      kr.pvRenamer,
 		discoveryHelper:                kr.discoveryHelper,
+		vacChecker:                     newVACChecker(req.Log, kr.dynamicFactory, kr.discoveryHelper),
 		resourcePriorities:             kr.resourcePriorities,
 		kbClient:                       kr.kbClient,
 		itemOperationsList:             req.GetItemOperationsList(),
@@ -416,6 +417,7 @@ type restoreContext struct {
 	renamedPVs                     map[string]string
 	pvRenamer                      func(string) (string, error)
 	discoveryHelper                discovery.Helper
+	vacChecker                     *vacChecker
 	resourcePriorities             types.Priorities
 	kbClient                       crclient.Client
 	itemOperationsList             *[]*itemoperation.RestoreOperation
@@ -1911,6 +1913,12 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 				itemExists:  itemExists,
 				createdName: createdObj.GetName(),
 			}
+			if newGR == kuberesource.PersistentVolumeClaims {
+				if err := ctx.vacChecker.checkUnstructured(obj, nil); err != nil {
+					restoreLogger.Warn(err.Error())
+					warnings.Add(namespace, err)
+				}
+			}
 		}
 	}
 
@@ -2060,6 +2068,13 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 						if warningsFromUpdateRP.IsEmpty() && errsFromUpdateRP.IsEmpty() {
 							itemStatus.action = ItemRestoreResultUpdated
 							ctx.restoredItems[itemKey] = itemStatus
+							// Only a full patch writes the VolumeAttributesClass; the label-only fallback does not.
+							if newGR == kuberesource.PersistentVolumeClaims && volumeAttributesClassChanged(fromCluster, obj) {
+								if err := ctx.vacChecker.checkUnstructured(obj, fromCluster); err != nil {
+									restoreLogger.Warn(err.Error())
+									warnings.Add(namespace, err)
+								}
+							}
 						}
 						warnings.Merge(&warningsFromUpdateRP)
 						errs.Merge(&errsFromUpdateRP)
