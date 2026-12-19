@@ -233,6 +233,18 @@ func StorageClasses(items ...metav1.Object) *APIResource {
 	}
 }
 
+func VolumeAttributesClasses(items ...metav1.Object) *APIResource {
+	return &APIResource{
+		Group:      "storage.k8s.io",
+		Version:    "v1",
+		Name:       "volumeattributesclasses",
+		ShortName:  "vac",
+		Kind:       "VolumeAttributesClass",
+		Namespaced: false,
+		Items:      items,
+	}
+}
+
 func VolumeSnapshotContents(items ...metav1.Object) *APIResource {
 	return &APIResource{
 		Group:      "snapshot.storage.k8s.io",
