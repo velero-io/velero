@@ -1,0 +1,1 @@
+Fix issue #8173, do not return static aws credentials if they can expire
