@@ -241,27 +241,18 @@ func (c *vacChecker) getDefaultProvisioner() (string, error) {
 	return provisioner, nil
 }
 
-// checkUnstructured runs check for the PVC Velero wrote. desired is the PVC as restored and bound is the
-// PVC whose spec.volumeName and spec.storageClassName identify the volume, which is the in-cluster PVC
-// when an existing one was updated.
-func (c *vacChecker) checkUnstructured(desired, bound *unstructured.Unstructured) error {
+// checkUnstructured runs check for a PVC returned by the API server after Velero created or patched it,
+// so it sees any changes made by admission, such as the default StorageClass.
+func (c *vacChecker) checkUnstructured(obj *unstructured.Unstructured) error {
 	if c == nil {
 		return nil
 	}
 	pvc := new(corev1api.PersistentVolumeClaim)
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(desired.UnstructuredContent(), pvc); err != nil {
-		c.log.WithError(err).Warnf("Unable to convert PVC %s, skipping the VolumeAttributesClass check", kube.NamespaceAndName(desired))
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), pvc); err != nil {
+		c.log.WithError(err).Warnf("Unable to convert PVC %s, skipping the VolumeAttributesClass check", kube.NamespaceAndName(obj))
 		return nil
 	}
-	boundPVC := pvc
-	if bound != nil {
-		boundPVC = new(corev1api.PersistentVolumeClaim)
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(bound.UnstructuredContent(), boundPVC); err != nil {
-			c.log.WithError(err).Warnf("Unable to convert PVC %s, skipping the VolumeAttributesClass check", kube.NamespaceAndName(bound))
-			return nil
-		}
-	}
-	return c.check(pvc, boundPVC.Spec.VolumeName, boundPVC.Spec.StorageClassName)
+	return c.check(pvc, pvc.Spec.VolumeName, pvc.Spec.StorageClassName)
 }
 
 func volumeAttributesClassChanged(fromCluster, desired *unstructured.Unstructured) bool {

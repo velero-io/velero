@@ -156,6 +156,18 @@ func TestRestorePVCVolumeAttributesClassWarning(t *testing.T) {
 			wantWarning: "for driver driver-a, but its volume uses driver driver-b",
 		},
 		{
+			name:    "existing unbound PVC is bound by the update to a PV of a different driver",
+			restore: defaultRestore().ExistingResourcePolicy(string(velerov1api.ResourcePolicyTypeUpdate)).Result(),
+			apiServer: []*test.APIResource{
+				test.VolumeAttributesClasses(vac("gold", "driver-a")),
+				test.StorageClasses(builder.ForStorageClass("sc-a").Provisioner("driver-a").Result()),
+				test.PVs(builder.ForPersistentVolume("pv-1").CSI("driver-b", "handle-1").Result()),
+				test.PVCs(pvc("silver", "", sc("sc-a"))),
+			},
+			backupPVC:   pvc("gold", "pv-1", sc("sc-a")),
+			wantWarning: "for driver driver-a, but its volume uses driver driver-b",
+		},
+		{
 			name:    "existing PVC is updated without changing the VAC",
 			restore: defaultRestore().ExistingResourcePolicy(string(velerov1api.ResourcePolicyTypeUpdate)).Result(),
 			apiServer: []*test.APIResource{
