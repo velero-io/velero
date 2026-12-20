@@ -26,8 +26,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/vmware-tanzu/velero/pkg/nodeagent"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	"github.com/velero-io/velero/pkg/nodeagent"
+	"github.com/velero-io/velero/pkg/util/kube"
 
 	appsv1api "k8s.io/api/apps/v1"
 	corev1api "k8s.io/api/core/v1"
@@ -275,6 +275,39 @@ func TestGetInheritedPodInfo(t *testing.T) {
 		},
 	}
 
+	daemonSetWithNetworkSettings := &appsv1api.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "fake-ns",
+			Name:      "node-agent",
+		},
+		TypeMeta: metav1.TypeMeta{
+			Kind: "DaemonSet",
+		},
+		Spec: appsv1api.DaemonSetSpec{
+			Template: corev1api.PodTemplateSpec{
+				Spec: corev1api.PodSpec{
+					Containers: []corev1api.Container{
+						{
+							Name:  "container-1",
+							Image: "image-1",
+						},
+					},
+					ServiceAccountName: "sa-1",
+					HostAliases: []corev1api.HostAlias{
+						{
+							IP:        "10.0.0.10",
+							Hostnames: []string{"s3.example.com", "s3-alt.example.com"},
+						},
+					},
+					DNSPolicy: corev1api.DNSNone,
+					DNSConfig: &corev1api.PodDNSConfig{
+						Nameservers: []string{"172.30.0.10"},
+					},
+				},
+			},
+		},
+	}
+
 	scratchAndCredentialMounts := []corev1api.VolumeMount{
 		{
 			Name:      "scratch",
@@ -443,6 +476,27 @@ func TestGetInheritedPodInfo(t *testing.T) {
 					{
 						Name: "imagePullSecret1",
 					},
+				},
+			},
+		},
+		{
+			name:      "host aliases and DNS settings are inherited",
+			namespace: "fake-ns",
+			kubeClientObj: []runtime.Object{
+				daemonSetWithNetworkSettings,
+			},
+			result: inheritedPodInfo{
+				image:          "image-1",
+				serviceAccount: "sa-1",
+				hostAliases: []corev1api.HostAlias{
+					{
+						IP:        "10.0.0.10",
+						Hostnames: []string{"s3.example.com", "s3-alt.example.com"},
+					},
+				},
+				dnsPolicy: corev1api.DNSNone,
+				dnsConfig: &corev1api.PodDNSConfig{
+					Nameservers: []string{"172.30.0.10"},
 				},
 			},
 		},

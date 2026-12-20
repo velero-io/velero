@@ -17,9 +17,10 @@ limitations under the License.
 package types
 
 import (
+	corev1api "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	"github.com/velero-io/velero/pkg/util/kube"
 )
 
 type LoadConcurrency struct {
@@ -78,6 +79,10 @@ type BackupPVC struct {
 	// namespace-scoped configmaps for volume provisioning (e.g., tenant-specific
 	// Vault connection overrides for encrypted volumes).
 	ConfigMapNames []string `json:"configMapNames,omitempty"`
+
+	// IntolerateSourceNode specifies whether the backupPVC is allowed to be attached to the
+	// same node as the sourcePVC
+	IntolerateSourceNode bool `json:"intolerateSourceNode,omitempty"`
 }
 
 type RestorePVC struct {
@@ -142,4 +147,9 @@ type NodeAgentConfigs struct {
 
 	// CSISnapshotMetadataServiceConfigs is the config for CSI snapshot metadata service
 	CSISnapshotMetadataServiceConfigs *CSISnapshotMetadataService `json:"csiSnapshotMetadataServiceConfigs,omitempty"`
+
+	// Tolerations are tolerations to be added to pods created by node-agent, i.e., data mover pods.
+	// These are merged with (and deduplicated against) any node-agent DaemonSet tolerations
+	// whose key is in util.ThirdPartyTolerations.
+	Tolerations []corev1api.Toleration `json:"tolerations,omitempty"`
 }

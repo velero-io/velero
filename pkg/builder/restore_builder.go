@@ -22,7 +22,7 @@ import (
 	corev1api "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 )
 
 // RestoreBuilder builds Restore objects.
@@ -108,6 +108,12 @@ func (b *RestoreBuilder) ExistingVolumeDataPolicy(policy string) *RestoreBuilder
 	return b
 }
 
+// AllowExistingVolumeMismatch sets the Restore's allowExistingVolumeMismatch flag.
+func (b *RestoreBuilder) AllowExistingVolumeMismatch(val bool) *RestoreBuilder {
+	b.object.Spec.AllowExistingVolumeMismatch = &val
+	return b
+}
+
 // IncludeClusterResources sets the Restore's "include cluster resources" flag.
 func (b *RestoreBuilder) IncludeClusterResources(val bool) *RestoreBuilder {
 	b.object.Spec.IncludeClusterResources = &val
@@ -176,6 +182,12 @@ func (b *RestoreBuilder) CompletionTimestamp(val time.Time) *RestoreBuilder {
 // ItemOperationTimeout sets the Restore's ItemOperationTimeout
 func (b *RestoreBuilder) ItemOperationTimeout(timeout time.Duration) *RestoreBuilder {
 	b.object.Spec.ItemOperationTimeout.Duration = timeout
+	return b
+}
+
+// CSISnapshotTimeout sets the Restore's CSISnapshotTimeout
+func (b *RestoreBuilder) CSISnapshotTimeout(timeout time.Duration) *RestoreBuilder {
+	b.object.Spec.CSISnapshotTimeout.Duration = timeout
 	return b
 }
 

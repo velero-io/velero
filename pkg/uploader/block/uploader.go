@@ -31,10 +31,11 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
-	"github.com/vmware-tanzu/velero/pkg/repository/udmrepo"
-	"github.com/vmware-tanzu/velero/pkg/uploader"
-	cbt "github.com/vmware-tanzu/velero/pkg/uploader/cbt/types"
-	"github.com/vmware-tanzu/velero/pkg/util/freelist"
+	"github.com/velero-io/velero/pkg/repository/udmrepo"
+	"github.com/velero-io/velero/pkg/uploader"
+	cbt "github.com/velero-io/velero/pkg/uploader/cbt/types"
+	uploaderutil "github.com/velero-io/velero/pkg/uploader/util"
+	"github.com/velero-io/velero/pkg/util/freelist"
 )
 
 var ErrCanceled = errors.New("uploader is canceled")
@@ -86,9 +87,24 @@ func (blkup *blockUploader) Backup(source sourceInfo, parentObject udmrepo.ID, b
 		return udmrepo.Snapshot{}, 0, errors.New("bitmap is not available")
 	}
 
+	if bitmap.Errors() != nil {
+		for _, err := range bitmap.Errors() {
+			blkup.progress.UpdateProgress(&uploader.Progress{BytesDone: -1, TotalBytes: -1, Message: err.Error()})
+		}
+	}
+
 	backupMode := udmrepo.ObjectDataBackupModeInc
 	if parentObject == "" {
 		backupMode = udmrepo.ObjectDataBackupModeFull
+	}
+
+	asyncWrite := runtime.GOMAXPROCS(0)
+	if len(configs) > 0 {
+		if parallelUpload, err := uploaderutil.GetParallelBlocksUpload(configs); err != nil {
+			return udmrepo.Snapshot{}, 0, errors.Wrap(err, "failed to get uploader config")
+		} else if parallelUpload > 0 {
+			asyncWrite = parallelUpload
+		}
 	}
 
 	destObj, err := blkup.repoWriter.NewObjectWriter(blkup.ctx, udmrepo.ObjectWriteOptions{
@@ -97,7 +113,7 @@ func (blkup *blockUploader) Backup(source sourceInfo, parentObject udmrepo.ID, b
 		AccessMode:   udmrepo.ObjectDataAccessModeBlock,
 		ParentObject: parentObject,
 		BackupMode:   backupMode,
-		AsyncWrites:  runtime.NumCPU(),
+		AsyncWrites:  asyncWrite,
 	})
 	if err != nil {
 		return udmrepo.Snapshot{}, 0, errors.Wrap(err, "error creating object writer")
@@ -153,19 +169,25 @@ func (blkup *blockUploader) Restore(snapshot udmrepo.Snapshot, dest destInfo, bi
 		return 0, 0, errors.New("bitmap is not available")
 	}
 
+	if bitmap.Errors() != nil {
+		for _, err := range bitmap.Errors() {
+			blkup.progress.UpdateProgress(&uploader.Progress{BytesDone: -1, TotalBytes: -1, Message: err.Error()})
+		}
+	}
+
 	meta, err := blkup.repoWriter.ReadMetadata(blkup.ctx, snapshot.RootObject.ID)
 	if err != nil {
-		return 0, 0, errors.Wrapf(err, "error reading snapshot metadata for %s", snapshot.Description)
+		return 0, 0, errors.Wrapf(err, "error reading snapshot metadata for %s", snapshot.ID)
 	}
 
 	if len(meta.SubObjects) != 1 {
-		return 0, 0, errors.Errorf("unexpected number of bdev object (%d) for snapshot %s", len(meta.SubObjects), snapshot.Description)
+		return 0, 0, errors.Errorf("unexpected number of bdev object (%d) for snapshot %s", len(meta.SubObjects), snapshot.ID)
 	}
 
 	sourceSize, err := getSourceSize(snapshot)
 	if err != nil {
 		sourceSize = meta.SubObjects[0].Size
-		blkup.log.Warnf("Failed to get source size from snapshot %s, use backup size %v", snapshot.Description, sourceSize)
+		blkup.log.Warnf("Failed to get source size from snapshot %s, use backup size %v", snapshot.ID, sourceSize)
 	}
 
 	if sourceSize > meta.SubObjects[0].Size {
@@ -655,11 +677,11 @@ func loadObjectFromSnapshot(ctx context.Context, rep udmrepo.BackupRepo, snapsho
 
 	meta, err := rep.ReadMetadata(ctx, snapshot.RootObject.ID)
 	if err != nil {
-		return "", errors.Wrapf(err, "error reading snapshot metadata for %s", snapshot.Description)
+		return "", errors.Wrap(err, "error reading snapshot metadata")
 	}
 
 	if len(meta.SubObjects) != 1 {
-		return "", errors.Errorf("unexpected number of bdev object (%d) for snapshot %s", len(meta.SubObjects), snapshot.Description)
+		return "", errors.Errorf("unexpected number of bdev object (%d)", len(meta.SubObjects))
 	}
 
 	return meta.SubObjects[0].ID, nil

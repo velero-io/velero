@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,34 +54,34 @@ import (
 	"k8s.io/client-go/util/retry"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/internal/credentials"
-	"github.com/vmware-tanzu/velero/internal/hook"
-	"github.com/vmware-tanzu/velero/internal/resourcemodifiers"
-	"github.com/vmware-tanzu/velero/internal/resourcepolicies"
-	"github.com/vmware-tanzu/velero/internal/volume"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/archive"
-	"github.com/vmware-tanzu/velero/pkg/client"
-	"github.com/vmware-tanzu/velero/pkg/discovery"
-	"github.com/vmware-tanzu/velero/pkg/features"
-	"github.com/vmware-tanzu/velero/pkg/itemoperation"
-	"github.com/vmware-tanzu/velero/pkg/kuberesource"
-	"github.com/vmware-tanzu/velero/pkg/label"
-	"github.com/vmware-tanzu/velero/pkg/plugin/framework"
-	"github.com/vmware-tanzu/velero/pkg/plugin/velero"
-	riav2 "github.com/vmware-tanzu/velero/pkg/plugin/velero/restoreitemaction/v2"
-	vsv1 "github.com/vmware-tanzu/velero/pkg/plugin/velero/volumesnapshotter/v1"
-	"github.com/vmware-tanzu/velero/pkg/podexec"
-	"github.com/vmware-tanzu/velero/pkg/podvolume"
-	"github.com/vmware-tanzu/velero/pkg/podvolume/configs"
-	"github.com/vmware-tanzu/velero/pkg/types"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
-	"github.com/vmware-tanzu/velero/pkg/util/collections"
-	csiutil "github.com/vmware-tanzu/velero/pkg/util/csi"
-	"github.com/vmware-tanzu/velero/pkg/util/filesystem"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
-	"github.com/vmware-tanzu/velero/pkg/util/results"
-	"github.com/vmware-tanzu/velero/pkg/util/wildcard"
+	"github.com/velero-io/velero/internal/credentials"
+	"github.com/velero-io/velero/internal/hook"
+	"github.com/velero-io/velero/internal/resourcepolicies"
+	"github.com/velero-io/velero/internal/volume"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/archive"
+	"github.com/velero-io/velero/pkg/client"
+	"github.com/velero-io/velero/pkg/discovery"
+	"github.com/velero-io/velero/pkg/features"
+	"github.com/velero-io/velero/pkg/itemoperation"
+	"github.com/velero-io/velero/pkg/kuberesource"
+	"github.com/velero-io/velero/pkg/label"
+	"github.com/velero-io/velero/pkg/plugin/framework"
+	"github.com/velero-io/velero/pkg/plugin/velero"
+	riav2 "github.com/velero-io/velero/pkg/plugin/velero/restoreitemaction/v2"
+	vsv1 "github.com/velero-io/velero/pkg/plugin/velero/volumesnapshotter/v1"
+	"github.com/velero-io/velero/pkg/podexec"
+	"github.com/velero-io/velero/pkg/podvolume"
+	"github.com/velero-io/velero/pkg/podvolume/configs"
+	"github.com/velero-io/velero/pkg/resourcemodifiers"
+	"github.com/velero-io/velero/pkg/types"
+	"github.com/velero-io/velero/pkg/util/boolptr"
+	"github.com/velero-io/velero/pkg/util/collections"
+	csiutil "github.com/velero-io/velero/pkg/util/csi"
+	"github.com/velero-io/velero/pkg/util/filesystem"
+	"github.com/velero-io/velero/pkg/util/kube"
+	"github.com/velero-io/velero/pkg/util/results"
+	"github.com/velero-io/velero/pkg/util/wildcard"
 )
 
 const ObjectStatusRestoreAnnotationKey = "velero.io/restore-status"
@@ -369,6 +370,7 @@ func (kr *kubernetesRestorer) RestoreWithResolvers(
 		disableInformerCache:           req.DisableInformerCache,
 		multiHookTracker:               kr.multiHookTracker,
 		backupVolumeInfoMap:            req.BackupVolumeInfoMap,
+		volumeGroupMemberHandles:       groupMemberHandlesFromVolumeInfo(req.BackupVolumeInfoMap),
 		restoreVolumeInfoTracker:       req.RestoreVolumeInfoTracker,
 		hooksWaitExecutor:              hooksWaitExecutor,
 		resourceDeletionStatusTracker:  req.ResourceDeletionStatusTracker,
@@ -423,6 +425,7 @@ type restoreContext struct {
 	disableInformerCache           bool
 	multiHookTracker               *hook.MultiHookTracker
 	backupVolumeInfoMap            map[string]volume.BackupVolumeInfo
+	volumeGroupMemberHandles       map[string][]string
 	restoreVolumeInfoTracker       *volume.RestoreVolumeInfoTracker
 	hooksWaitExecutor              *hooksWaitExecutor
 	resourceDeletionStatusTracker  kube.ResourceDeletionStatusTracker
@@ -466,7 +469,7 @@ type resolvedNamespaceFilter struct {
 // glob so that getNamespaceFilter does not recompile on every call.
 type namespacedFilterPattern struct {
 	pattern  string
-	compiled glob.Glob // compiled once at restore start; nil for exact-match patterns
+	compiled *glob.Pattern // compiled once at restore start; nil for exact-match patterns
 }
 
 func (ctx *restoreContext) getNamespaceFilter(namespace string) *resolvedNamespaceFilter {
@@ -617,7 +620,7 @@ func resolveRestoreNamespacedFilterPolicies(
 		}
 		for _, nsPattern := range policy.Namespaces {
 			result[nsPattern] = nsFilter
-			var compiled glob.Glob
+			var compiled *glob.Pattern
 			if strings.ContainsAny(nsPattern, "*?[") {
 				var err error
 				compiled, err = glob.Compile(nsPattern)
@@ -707,7 +710,11 @@ func getOrderedResources(resourcePriorities types.Priorities, backupResources ma
 	// alphabetize resources in the backup
 	sort.Strings(orderedBackupResources)
 
-	list := append(resourcePriorities.HighPriorities, orderedBackupResources...)
+	// Build a new slice: appending to HighPriorities can write into a backing
+	// array it shares with LowPriorities (see types.Priorities.Set).
+	list := make([]string, 0, len(resourcePriorities.HighPriorities)+len(orderedBackupResources)+len(resourcePriorities.LowPriorities))
+	list = append(list, resourcePriorities.HighPriorities...)
+	list = append(list, orderedBackupResources...)
 	return append(list, resourcePriorities.LowPriorities...)
 }
 
@@ -1012,18 +1019,6 @@ func (ctx *restoreContext) processSelectedResource(
 				}
 			}
 
-			// Make sure the resource in the "resourceMustHave" set will always be created in the namespace where velero is installed.
-			if ctx.resourceMustHave.Has(groupResource.String()) && targetNS != "" && targetNS != ctx.restore.Namespace {
-				err := fmt.Errorf("resource %s/%s is must-have per velero internal setting, and is namespace-scoped, but its target namespace %q is not Velero's namespace %q", groupResource.String(), selectedItem.name, targetNS, ctx.restore.Namespace)
-				ctx.log.WithFields(logrus.Fields{
-					"resource":        groupResource.String(),
-					"name":            selectedItem.name,
-					"targetNamespace": targetNS,
-					"veleroNamespace": ctx.restore.Namespace,
-				}).Error(err.Error())
-				errs.Add(targetNS, err)
-				continue
-			}
 			// If we don't know whether this namespace exists yet, attempt to create
 			// it in order to ensure it exists. Try to get it from the backup tarball
 			// (in order to get any backed-up metadata), but if we don't find it there,
@@ -1039,6 +1034,7 @@ func (ctx *restoreContext) processSelectedResource(
 
 				ns := getNamespace(logger, nsPath, targetNS)
 				_, nsCreated, err := kube.EnsureNamespaceExistsAndIsReady(
+					go_context.Background(),
 					ns,
 					ctx.namespaceClient,
 					ctx.resourceTerminatingTimeout,
@@ -1497,7 +1493,7 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		}
 
 		nsToEnsure := getNamespace(restoreLogger, nsPath, namespace)
-		_, nsCreated, err := kube.EnsureNamespaceExistsAndIsReady(nsToEnsure, ctx.namespaceClient, ctx.resourceTerminatingTimeout, ctx.resourceDeletionStatusTracker)
+		_, nsCreated, err := kube.EnsureNamespaceExistsAndIsReady(go_context.Background(), nsToEnsure, ctx.namespaceClient, ctx.resourceTerminatingTimeout, ctx.resourceDeletionStatusTracker)
 		if err != nil {
 			errs.AddVeleroError(err)
 			return warnings, errs, itemExists
@@ -1555,6 +1551,12 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		itemStatus.action = ItemRestoreResultFailed
 		ctx.restoredItems[itemKey] = itemStatus
 	}()
+
+	// Fill in on obj only, so the restore actions get the item as a backup taken
+	// by this version would have recorded it, and itemFromBackup stays unchanged.
+	if groupResource == kuberesource.VolumeSnapshots {
+		ctx.addGroupMemberHandles(restoreLogger, obj)
+	}
 
 	// TODO: move to restore item action if/when we add a ShouldRestore() method
 	// to the interface.
@@ -1671,15 +1673,29 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		return warnings, errs, itemExists
 	}
 
-	// Strip any pre-existing Velero-internal in-place restore carrier annotation coming from
-	// the backup metadata before RestoreItemActions run. The carrier is only trusted when it
-	// is set by a RestoreItemAction (the PVC CSI RIA) during this restore; a stale carrier
-	// baked into the backup must not be translated into the Kubernetes "selected-node"
-	// annotation, which could pin a newly provisioned PVC to a stale node.
-	if annotations := obj.GetAnnotations(); annotations != nil {
-		if _, present := annotations[velerov1api.InplaceRestoreSelectedNodeAnnotation]; present {
-			restoreLogger.Infof("Removing pre-existing %q annotation from backup metadata", velerov1api.InplaceRestoreSelectedNodeAnnotation)
-			delete(annotations, velerov1api.InplaceRestoreSelectedNodeAnnotation)
+	// Strip any pre-existing Velero-internal in-place restore carrier annotations coming from
+	// the backup metadata before RestoreItemActions run. A carrier is only trusted when it is
+	// set during this restore (by the engine below or by the PVC CSI RIA); a stale carrier
+	// baked into the backup must not be acted on, e.g. a stale "selected-node" could pin a
+	// newly provisioned PVC to a stale node.
+	stripInplaceRestoreCarrierAnnotations(obj)
+
+	// Carry backup volume info the PVC CSI RIA needs for the in-place restore pre-flight
+	// checks but has no access to: the source volume size and the backed-up volume handle.
+	if groupResource == kuberesource.PersistentVolumeClaims {
+		pvName, _, _ := unstructured.NestedString(obj.Object, "spec", "volumeName")
+		volumeInfo := ctx.backupVolumeInfoMap[pvName]
+		annotations := obj.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		if sourceSize := volumeInfo.SourceSize(); sourceSize > 0 {
+			annotations[velerov1api.InplaceRestoreSourceSizeAnnotation] = strconv.FormatInt(sourceSize, 10)
+		}
+		if volumeInfo.PVInfo != nil && volumeInfo.PVInfo.VolumeHandle != "" {
+			annotations[velerov1api.InplaceRestoreVolumeHandleAnnotation] = volumeInfo.PVInfo.VolumeHandle
+		}
+		if len(annotations) > 0 {
 			obj.SetAnnotations(annotations)
 		}
 	}
@@ -1792,12 +1808,7 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 				continue
 			}
 
-			additionalItemNamespace := additionalItem.Namespace
-			if additionalItemNamespace != "" {
-				if remapped, ok := ctx.restore.Spec.NamespaceMapping[additionalItemNamespace]; ok {
-					additionalItemNamespace = remapped
-				}
-			}
+			additionalItemNamespace := ctx.getTargetNamespace(additionalItem.GroupResource.String(), additionalItem.Namespace)
 
 			w, e, additionalItemExists := ctx.restoreItem(additionalObj, additionalItem.GroupResource, additionalItemNamespace, mustIncludeAdditionalItems)
 			if additionalItemExists {
@@ -1823,15 +1834,13 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 	// while the carrier annotation passes through untouched. The carrier itself is always
 	// stripped so it never lands on the cluster.
 	if annotations := obj.GetAnnotations(); annotations != nil {
-		if selectedNode, present := annotations[velerov1api.InplaceRestoreSelectedNodeAnnotation]; present {
-			if selectedNode != "" {
-				restoreLogger.Infof("Restoring %q annotation with value %q from in-place restore carrier annotation", kube.KubeAnnSelectedNode, selectedNode)
-				annotations[kube.KubeAnnSelectedNode] = selectedNode
-			}
-			delete(annotations, velerov1api.InplaceRestoreSelectedNodeAnnotation)
+		if selectedNode := annotations[velerov1api.InplaceRestoreSelectedNodeAnnotation]; selectedNode != "" {
+			restoreLogger.Infof("Restoring %q annotation with value %q from in-place restore carrier annotation", kube.KubeAnnSelectedNode, selectedNode)
+			annotations[kube.KubeAnnSelectedNode] = selectedNode
 			obj.SetAnnotations(annotations)
 		}
 	}
+	stripInplaceRestoreCarrierAnnotations(obj)
 
 	// This comes after running item actions because we have built-in actions that restore
 	// a PVC's associated PV (if applicable). As part of the PV being restored, the 'pvsToProvision'
@@ -1968,6 +1977,51 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		itemStatus := ctx.restoredItems[itemKey]
 		itemStatus.itemExists = itemExists
 		ctx.restoredItems[itemKey] = itemStatus
+
+		// PodVolumeRestores are only created for pods Velero creates, so an
+		// existing pod silently skips the volume data restore. For an in-place
+		// restore this fails the pre-flight check: the pod is still consuming
+		// the PVCs that were supposed to be restored in place. Otherwise it is
+		// only worth a warning.
+		if newGR == kuberesource.Pods {
+			pod := new(corev1api.Pod)
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), pod); err != nil {
+				errs.Add(namespace, err)
+				return warnings, errs, itemExists
+			}
+			if len(podvolume.GetVolumeBackupsForPod(ctx.podVolumeBackups, pod, originalNamespace)) > 0 {
+				if ctx.restore.IsVolumeDataInplaceRestore() {
+					err := errors.Errorf("in-place restore pre-flight check failed, skipping volume data restore: pod %s already exists and is still using the backed-up volumes: delete the pod and its owning workload and retry", kube.NamespaceAndName(obj))
+					restoreLogger.Error(err.Error())
+					errs.Add(namespace, err)
+					return warnings, errs, itemExists
+				} else {
+					err := errors.Errorf("skipping volume data restore: pod %s already exists, its PodVolumeBackups will not be restored", kube.NamespaceAndName(obj))
+					restoreLogger.Warn(err.Error())
+					warnings.Add(namespace, err)
+				}
+			}
+		}
+
+		// Snapshot-based volume data is never restored into an existing volume:
+		// the existing PVC (CSI snapshot) or PV (native snapshot) is left untouched.
+		// Warn so the user knows the volume data was not restored rather than assuming it was.
+		if newGR == kuberesource.PersistentVolumeClaims {
+			if info, ok := backupVolumeInfoForPVC(ctx.backupVolumeInfoMap, originalNamespace, obj.GetName()); ok &&
+				info.BackupMethod == volume.CSISnapshot {
+				err := errors.Errorf("skipping volume data restore: PVC %s already exists, its backed-up volume data will not be restored to it", kube.NamespaceAndName(obj))
+				restoreLogger.Warn(err.Error())
+				warnings.Add(namespace, err)
+			}
+		}
+		if newGR == kuberesource.PersistentVolumes {
+			if info, ok := ctx.backupVolumeInfoMap[backupResourceName]; ok && info.BackupMethod == volume.NativeSnapshot {
+				err := errors.Errorf("skipping volume data restore: PV %s already exists, its backed-up volume data will not be restored to it", obj.GetName())
+				restoreLogger.Warn(err.Error())
+				warnings.Add(namespace, err)
+			}
+		}
+
 		// Remove insubstantial metadata.
 		fromCluster, err = resetMetadataAndStatus(fromCluster)
 		if err != nil {
@@ -2201,7 +2255,7 @@ func isAlreadyExistsError(ctx *restoreContext, obj *unstructured.Unstructured, e
 	// 1. For NodePort service, the service has nodePort preservation while the same nodePort service already exists. - Get invalid value error
 	// 2. For LoadBalancer service, the "healthCheckNodePort" already exists. - Get internal error
 	// If this is the case, the function returns true to avoid reporting error.
-	// Refer to https://github.com/vmware-tanzu/velero/issues/2308 for more details
+	// Refer to https://github.com/velero-io/velero/issues/2308 for more details
 	if obj.GetKind() != "Service" {
 		return false, nil
 	}
@@ -2304,6 +2358,17 @@ func remapClaimRefNS(ctx *restoreContext, obj *unstructured.Unstructured) (bool,
 	return true, nil
 }
 
+// backupVolumeInfoForPVC returns the backup volume info of the PV the given
+// source-namespace PVC was bound to at backup time.
+func backupVolumeInfoForPVC(infos map[string]volume.BackupVolumeInfo, pvcNamespace, pvcName string) (volume.BackupVolumeInfo, bool) {
+	for _, info := range infos {
+		if info.PVCNamespace == pvcNamespace && info.PVCName == pvcName {
+			return info, true
+		}
+	}
+	return volume.BackupVolumeInfo{}, false
+}
+
 // restorePodVolumeBackups restores the PodVolumeBackups for the given restored pod
 func restorePodVolumeBackups(ctx *restoreContext, createdObj *unstructured.Unstructured, originalNamespace string) {
 	if ctx.podVolumeRestorer == nil {
@@ -2323,11 +2388,12 @@ func restorePodVolumeBackups(ctx *restoreContext, createdObj *unstructured.Unstr
 			}
 
 			data := podvolume.RestoreData{
-				Restore:          ctx.restore,
-				Pod:              pod,
-				PodVolumeBackups: ctx.podVolumeBackups,
-				SourceNamespace:  originalNamespace,
-				BackupLocation:   ctx.backup.Spec.StorageLocation,
+				Restore:           ctx.restore,
+				Pod:               pod,
+				PodVolumeBackups:  ctx.podVolumeBackups,
+				SourceNamespace:   originalNamespace,
+				BackupLocation:    ctx.backup.Spec.StorageLocation,
+				BackupVolumeInfos: ctx.backupVolumeInfoMap,
 			}
 			if errs := ctx.podVolumeRestorer.RestorePodVolumes(data, ctx.restoreVolumeInfoTracker); errs != nil {
 				ctx.log.WithError(kubeerrs.NewAggregate(errs)).Error("unable to successfully complete pod volume restores of pod's volumes")
@@ -2394,6 +2460,59 @@ func hasSnapshot(pvName string, snapshots []*volume.Snapshot) bool {
 	}
 
 	return false
+}
+
+// groupMemberHandlesFromVolumeInfo groups the snapshot handles of the backed-up
+// CSI snapshots by the VolumeGroupSnapshot they were taken in. The handles are
+// sorted, because the volume info map has no order.
+func groupMemberHandlesFromVolumeInfo(volumeInfos map[string]volume.BackupVolumeInfo) map[string][]string {
+	groups := map[string][]string{}
+	for _, info := range volumeInfos {
+		snapshot := info.CSISnapshotInfo
+		if snapshot == nil || snapshot.VolumeGroupSnapshotHandle == "" || snapshot.SnapshotHandle == "" {
+			continue
+		}
+		if !slices.Contains(groups[snapshot.VolumeGroupSnapshotHandle], snapshot.SnapshotHandle) {
+			groups[snapshot.VolumeGroupSnapshotHandle] = append(groups[snapshot.VolumeGroupSnapshotHandle], snapshot.SnapshotHandle)
+		}
+	}
+	for _, handles := range groups {
+		slices.Sort(handles)
+	}
+	return groups
+}
+
+// addGroupMemberHandles fills in the member snapshot handles of a VolumeSnapshot
+// taken in a VolumeGroupSnapshot, for backups taken before Velero recorded them.
+// The CSI VolumeSnapshot restore action needs every member's handle for the stub
+// VolumeGroupSnapshotContent it creates, or the CSI driver rejects the stub.
+// The backup volume info only lists the volumes the backup snapshotted, so a
+// member whose volume was not snapshotted, such as one a volume policy skipped,
+// is still missing. The handles are set on vs only. The item from the backup
+// stays unchanged, so the restore action reads them from the item it restores.
+func (ctx *restoreContext) addGroupMemberHandles(log logrus.FieldLogger, vs *unstructured.Unstructured) {
+	annotations := vs.GetAnnotations()
+	groupHandle := annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation]
+	if groupHandle == "" {
+		return
+	}
+	if _, recorded := annotations[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]; recorded {
+		return
+	}
+
+	handles := ctx.volumeGroupMemberHandles[groupHandle]
+	if len(handles) == 0 {
+		log.Warnf("The backup volume info lists no snapshots of VolumeGroupSnapshot %s", groupHandle)
+		return
+	}
+	encoded, err := json.Marshal(handles)
+	if err != nil {
+		log.WithError(err).Warnf("Failed to encode the snapshot handles of VolumeGroupSnapshot %s", groupHandle)
+		return
+	}
+	annotations[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation] = string(encoded)
+	vs.SetAnnotations(annotations)
+	log.Infof("The backup has no member snapshot handles for VolumeGroupSnapshot %s, using the %d recorded in the backup volume info", groupHandle, len(handles))
 }
 
 func hasCSIVolumeSnapshot(ctx *restoreContext, unstructuredPV *unstructured.Unstructured) bool {
@@ -2546,6 +2665,23 @@ func resetMetadataAndStatus(obj *unstructured.Unstructured) (*unstructured.Unstr
 	}
 	resetStatus(obj)
 	return obj, nil
+}
+
+// inplaceRestoreCarrierAnnotations are the Velero-internal annotations used to pass data
+// between the restore engine and the in-place restore RestoreItemActions. They never land on
+// the cluster.
+var inplaceRestoreCarrierAnnotations = []string{
+	velerov1api.InplaceRestoreSelectedNodeAnnotation,
+	velerov1api.InplaceRestoreSourceSizeAnnotation,
+	velerov1api.InplaceRestoreVolumeHandleAnnotation,
+}
+
+func stripInplaceRestoreCarrierAnnotations(obj metav1.Object) {
+	annotations := obj.GetAnnotations()
+	for _, k := range inplaceRestoreCarrierAnnotations {
+		delete(annotations, k)
+	}
+	obj.SetAnnotations(annotations)
 }
 
 // addRestoreLabels labels the provided object with the restore name and the
@@ -2717,6 +2853,22 @@ func (ctx *restoreContext) getOrderedResourceCollection(
 	return restoreResourceCollection, processedResources, warnings, errs
 }
 
+// getTargetNamespace returns the namespace that an item backed up in originalNamespace is restored into.
+// The resources in the "resourceMustHave" set are always restored into the namespace where velero is installed,
+// which may differ from the velero namespace of the cluster where the backup was taken.
+func (ctx *restoreContext) getTargetNamespace(resource string, originalNamespace string) string {
+	if originalNamespace == "" {
+		return ""
+	}
+	if ctx.resourceMustHave.Has(resource) {
+		return ctx.restore.Namespace
+	}
+	if target, ok := ctx.restore.Spec.NamespaceMapping[originalNamespace]; ok {
+		return target
+	}
+	return originalNamespace
+}
+
 // getSelectedRestoreableItems applies Kubernetes selectors on individual items
 // of each resource type to create a list of items which will be actually
 // restored.
@@ -2731,15 +2883,15 @@ func (ctx *restoreContext) getSelectedRestoreableItems(resource string, original
 		restorable.selectedItemsByNamespace = make(map[string][]restoreableItem)
 	}
 
-	targetNamespace := originalNamespace
-	if target, ok := ctx.restore.Spec.NamespaceMapping[originalNamespace]; ok {
-		targetNamespace = target
-	}
+	targetNamespace := ctx.getTargetNamespace(resource, originalNamespace)
 
-	if targetNamespace != "" {
-		ctx.log.Infof("Resource '%s' will be restored into namespace '%s'", resource, targetNamespace)
-	} else {
+	switch {
+	case targetNamespace == "":
 		ctx.log.Infof("Resource '%s' will be restored at cluster scope", resource)
+	case ctx.resourceMustHave.Has(resource) && targetNamespace != originalNamespace:
+		ctx.log.Infof("Resource '%s' is must-have per velero internal setting, it will be restored into velero's namespace '%s' instead of '%s'", resource, targetNamespace, originalNamespace)
+	default:
+		ctx.log.Infof("Resource '%s' will be restored into namespace '%s'", resource, targetNamespace)
 	}
 
 	resourceForPath := resource

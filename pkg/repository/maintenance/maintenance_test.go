@@ -38,15 +38,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	velerolabel "github.com/vmware-tanzu/velero/pkg/label"
-	"github.com/vmware-tanzu/velero/pkg/repository/provider"
-	velerotest "github.com/vmware-tanzu/velero/pkg/test"
-	velerotypes "github.com/vmware-tanzu/velero/pkg/types"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
-	"github.com/vmware-tanzu/velero/pkg/util/logging"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
+	velerolabel "github.com/velero-io/velero/pkg/label"
+	"github.com/velero-io/velero/pkg/repository/provider"
+	velerotest "github.com/velero-io/velero/pkg/test"
+	velerotypes "github.com/velero-io/velero/pkg/types"
+	"github.com/velero-io/velero/pkg/util/boolptr"
+	"github.com/velero-io/velero/pkg/util/kube"
+	"github.com/velero-io/velero/pkg/util/logging"
 )
 
 func TestGenerateJobName(t *testing.T) {
@@ -128,7 +128,7 @@ func TestDeleteOldJobs(t *testing.T) {
 	require.NoError(t, cli.Create(t.Context(), newJob))
 
 	// Call the function
-	require.NoError(t, DeleteOldJobs(cli, *repo, keep, velerotest.NewLogger()))
+	require.NoError(t, DeleteOldJobs(t.Context(), cli, *repo, keep, velerotest.NewLogger()))
 
 	// Get the remaining jobs
 	jobList := &batchv1api.JobList{}
@@ -293,14 +293,14 @@ func TestGetResultFromJob(t *testing.T) {
 	cli := fake.NewClientBuilder().Build()
 
 	// test an error should be returned
-	result, err := getResultFromJob(cli, job)
+	result, err := getResultFromJob(t.Context(), cli, job)
 	require.EqualError(t, err, "no pod found for job test-job")
 	assert.Empty(t, result)
 
 	cli = fake.NewClientBuilder().WithObjects(job, pod).Build()
 
 	// test an error should be returned
-	result, err = getResultFromJob(cli, job)
+	result, err = getResultFromJob(t.Context(), cli, job)
 	require.EqualError(t, err, "no container statuses found for job test-job")
 	assert.Empty(t, result)
 
@@ -315,7 +315,7 @@ func TestGetResultFromJob(t *testing.T) {
 
 	// Test an error should be returned
 	cli = fake.NewClientBuilder().WithObjects(job, pod).Build()
-	result, err = getResultFromJob(cli, job)
+	result, err = getResultFromJob(t.Context(), cli, job)
 	require.EqualError(t, err, "container for job test-job is not terminated")
 	assert.Empty(t, result)
 
@@ -332,7 +332,7 @@ func TestGetResultFromJob(t *testing.T) {
 
 	// This call should return the termination message with no error
 	cli = fake.NewClientBuilder().WithObjects(job, pod).Build()
-	result, err = getResultFromJob(cli, job)
+	result, err = getResultFromJob(t.Context(), cli, job)
 	require.NoError(t, err)
 	assert.Empty(t, result)
 
@@ -350,7 +350,7 @@ func TestGetResultFromJob(t *testing.T) {
 	}
 
 	cli = fake.NewClientBuilder().WithObjects(job, pod).Build()
-	result, err = getResultFromJob(cli, job)
+	result, err = getResultFromJob(t.Context(), cli, job)
 	require.EqualError(t, err, "error to locate repo maintenance error indicator from termination message")
 	assert.Empty(t, result)
 
@@ -368,7 +368,7 @@ func TestGetResultFromJob(t *testing.T) {
 	}
 
 	cli = fake.NewClientBuilder().WithObjects(job, pod).Build()
-	result, err = getResultFromJob(cli, job)
+	result, err = getResultFromJob(t.Context(), cli, job)
 	require.EqualError(t, err, "nothing after repo maintenance error indicator in termination message")
 	assert.Empty(t, result)
 
@@ -386,7 +386,7 @@ func TestGetResultFromJob(t *testing.T) {
 	}
 
 	cli = fake.NewClientBuilder().WithObjects(job, pod).Build()
-	result, err = getResultFromJob(cli, job)
+	result, err = getResultFromJob(t.Context(), cli, job)
 	require.NoError(t, err)
 	assert.Equal(t, "fake-error", result)
 }
@@ -546,8 +546,8 @@ func TestGetJobConfig(t *testing.T) {
 					Name:      repoMaintenanceJobConfig,
 				},
 				Data: map[string]string{
-					GlobalKeyForRepoMaintenanceJobCM: "{\"keepLatestMaintenanceJobs\":1,\"podResources\":{\"cpuRequest\":\"50m\",\"cpuLimit\":\"100m\",\"memoryRequest\":\"50Mi\",\"memoryLimit\":\"100Mi\"},\"loadAffinity\":[{\"nodeSelector\":{\"matchExpressions\":[{\"key\":\"cloud.google.com/machine-family\",\"operator\":\"In\",\"values\":[\"n2\"]}]}}],\"priorityClassName\":\"global-priority\",\"podAnnotations\":{\"global-key\":\"global-value\"},\"podLabels\":{\"global-key\":\"global-value\"}}",
-					"test-default-kopia":             "{\"podResources\":{\"cpuRequest\":\"100m\",\"cpuLimit\":\"200m\",\"memoryRequest\":\"100Mi\",\"memoryLimit\":\"200Mi\"},\"loadAffinity\":[{\"nodeSelector\":{\"matchExpressions\":[{\"key\":\"cloud.google.com/machine-family\",\"operator\":\"In\",\"values\":[\"e2\"]}]}}],\"priorityClassName\":\"specific-priority\",\"podAnnotations\":{\"specific-key\":\"specific-value\"},\"podLabels\":{\"specific-key\":\"specific-value\"}}",
+					GlobalKeyForRepoMaintenanceJobCM: "{\"keepLatestMaintenanceJobs\":1,\"podResources\":{\"cpuRequest\":\"50m\",\"cpuLimit\":\"100m\",\"memoryRequest\":\"50Mi\",\"memoryLimit\":\"100Mi\"},\"loadAffinity\":[{\"nodeSelector\":{\"matchExpressions\":[{\"key\":\"cloud.google.com/machine-family\",\"operator\":\"In\",\"values\":[\"n2\"]}]}}],\"priorityClassName\":\"global-priority\",\"podAnnotations\":{\"global-key\":\"global-value\"},\"podLabels\":{\"global-key\":\"global-value\"},\"tolerations\":[{\"key\":\"global-taint\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]}",
+					"test-default-kopia":             "{\"podResources\":{\"cpuRequest\":\"100m\",\"cpuLimit\":\"200m\",\"memoryRequest\":\"100Mi\",\"memoryLimit\":\"200Mi\"},\"loadAffinity\":[{\"nodeSelector\":{\"matchExpressions\":[{\"key\":\"cloud.google.com/machine-family\",\"operator\":\"In\",\"values\":[\"e2\"]}]}}],\"priorityClassName\":\"specific-priority\",\"podAnnotations\":{\"specific-key\":\"specific-value\"},\"podLabels\":{\"specific-key\":\"specific-value\"},\"tolerations\":[{\"key\":\"specific-taint\",\"operator\":\"Equal\",\"value\":\"dedicated\",\"effect\":\"NoSchedule\"}]}",
 				},
 			},
 			expectedConfig: &velerotypes.JobConfigs{
@@ -574,6 +574,79 @@ func TestGetJobConfig(t *testing.T) {
 				PriorityClassName: "global-priority",
 				PodAnnotations:    map[string]string{"global-key": "global-value"},
 				PodLabels:         map[string]string{"global-key": "global-value"},
+				Tolerations: []corev1api.Toleration{
+					{
+						Key:      "global-taint",
+						Operator: corev1api.TolerationOpExists,
+						Effect:   corev1api.TaintEffectNoSchedule,
+					},
+				},
+			},
+			expectedError: nil,
+		},
+		{
+			name: "Find config with tolerations in global section",
+			repoJobConfig: &corev1api.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: veleroNamespace,
+					Name:      repoMaintenanceJobConfig,
+				},
+				Data: map[string]string{
+					GlobalKeyForRepoMaintenanceJobCM: "{\"tolerations\":[{\"key\":\"global-taint\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]}",
+				},
+			},
+			expectedConfig: &velerotypes.JobConfigs{
+				Tolerations: []corev1api.Toleration{
+					{
+						Key:      "global-taint",
+						Operator: corev1api.TolerationOpExists,
+						Effect:   corev1api.TaintEffectNoSchedule,
+					},
+				},
+			},
+			expectedError: nil,
+		},
+		{
+			name: "Tolerations in specific config should be ignored",
+			repoJobConfig: &corev1api.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: veleroNamespace,
+					Name:      repoMaintenanceJobConfig,
+				},
+				Data: map[string]string{
+					"test-default-kopia": "{\"podResources\":{\"cpuRequest\":\"100m\"},\"tolerations\":[{\"key\":\"specific-taint\",\"operator\":\"Equal\",\"value\":\"dedicated\",\"effect\":\"NoSchedule\"}]}",
+				},
+			},
+			expectedConfig: &velerotypes.JobConfigs{
+				PodResources: &kube.PodResources{
+					CPURequest: "100m",
+				},
+			},
+			expectedError: nil,
+		},
+		{
+			name: "Global tolerations apply when specific config does not specify global configs",
+			repoJobConfig: &corev1api.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: veleroNamespace,
+					Name:      repoMaintenanceJobConfig,
+				},
+				Data: map[string]string{
+					GlobalKeyForRepoMaintenanceJobCM: "{\"tolerations\":[{\"key\":\"global-taint\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]}",
+					"test-default-kopia":             "{\"podResources\":{\"cpuRequest\":\"100m\"}}",
+				},
+			},
+			expectedConfig: &velerotypes.JobConfigs{
+				PodResources: &kube.PodResources{
+					CPURequest: "100m",
+				},
+				Tolerations: []corev1api.Toleration{
+					{
+						Key:      "global-taint",
+						Operator: corev1api.TolerationOpExists,
+						Effect:   corev1api.TaintEffectNoSchedule,
+					},
+				},
 			},
 			expectedError: nil,
 		},
@@ -1926,6 +1999,108 @@ func TestBuildJobWithPriorityClassName(t *testing.T) {
 	}
 }
 
+func TestBuildJobWithNetworkSettings(t *testing.T) {
+	testCases := []struct {
+		name        string
+		hostAliases []corev1api.HostAlias
+		dnsPolicy   corev1api.DNSPolicy
+		dnsConfig   *corev1api.PodDNSConfig
+	}{
+		{
+			name: "no host aliases or DNS settings on the Velero server",
+		},
+		{
+			name: "host aliases only",
+			hostAliases: []corev1api.HostAlias{
+				{
+					IP:        "10.0.0.10",
+					Hostnames: []string{"s3.example.com", "s3-alt.example.com"},
+				},
+				{
+					IP:        "fd00::10",
+					Hostnames: []string{"s3-v6.example.com"},
+				},
+			},
+		},
+		{
+			name:      "DNS settings only",
+			dnsPolicy: corev1api.DNSNone,
+			dnsConfig: &corev1api.PodDNSConfig{
+				Nameservers: []string{"172.30.0.10"},
+				Searches:    []string{"velero.svc.cluster.local"},
+			},
+		},
+		{
+			name: "host aliases and DNS settings",
+			hostAliases: []corev1api.HostAlias{
+				{
+					IP:        "10.0.0.10",
+					Hostnames: []string{"s3.example.com"},
+				},
+			},
+			dnsPolicy: corev1api.DNSClusterFirst,
+			dnsConfig: &corev1api.PodDNSConfig{
+				Options: []corev1api.PodDNSConfigOption{
+					{
+						Name:  "ndots",
+						Value: func() *string { v := "2"; return &v }(),
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			localScheme := runtime.NewScheme()
+			require.NoError(t, velerov1api.AddToScheme(localScheme))
+			require.NoError(t, appsv1api.AddToScheme(localScheme))
+			require.NoError(t, batchv1api.AddToScheme(localScheme))
+
+			deployment := &appsv1api.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "velero",
+					Namespace: "velero",
+				},
+				Spec: appsv1api.DeploymentSpec{
+					Template: corev1api.PodTemplateSpec{
+						Spec: corev1api.PodSpec{
+							Containers: []corev1api.Container{
+								{
+									Name:  "velero",
+									Image: "velero/velero:latest",
+								},
+							},
+							HostAliases: tc.hostAliases,
+							DNSPolicy:   tc.dnsPolicy,
+							DNSConfig:   tc.dnsConfig,
+						},
+					},
+				},
+			}
+			client := fake.NewClientBuilder().WithScheme(localScheme).WithObjects(deployment).Build()
+
+			repo := &velerov1api.BackupRepository{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-repo",
+					Namespace: "velero",
+				},
+				Spec: velerov1api.BackupRepositorySpec{
+					VolumeNamespace:       "velero",
+					BackupStorageLocation: "default",
+				},
+			}
+
+			job, err := buildJob(client, t.Context(), repo, "default", nil, logrus.InfoLevel, logging.NewFormatFlag(), logrus.New())
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.hostAliases, job.Spec.Template.Spec.HostAliases)
+			assert.Equal(t, tc.dnsPolicy, job.Spec.Template.Spec.DNSPolicy)
+			assert.Equal(t, tc.dnsConfig, job.Spec.Template.Spec.DNSConfig)
+		})
+	}
+}
+
 func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 	windowsToleration := corev1api.Toleration{
 		Key:      "os",
@@ -1937,11 +2112,13 @@ func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 	testCases := []struct {
 		name                  string
 		deploymentTolerations []corev1api.Toleration
+		configuredTolerations []corev1api.Toleration
 		expectedTolerations   []corev1api.Toleration
 	}{
 		{
 			name:                  "no tolerations should only include Windows toleration",
 			deploymentTolerations: nil,
+			configuredTolerations: nil,
 			expectedTolerations: []corev1api.Toleration{
 				windowsToleration,
 			},
@@ -1949,12 +2126,13 @@ func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 		{
 			name:                  "empty tolerations should only include Windows toleration",
 			deploymentTolerations: []corev1api.Toleration{},
+			configuredTolerations: []corev1api.Toleration{},
 			expectedTolerations: []corev1api.Toleration{
 				windowsToleration,
 			},
 		},
 		{
-			name: "non-allowed toleration should not be inherited",
+			name: "non-allowed deployment toleration should not be inherited",
 			deploymentTolerations: []corev1api.Toleration{
 				{
 					Key:      "vng-ondemand",
@@ -1963,12 +2141,13 @@ func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 					Value:    "amd64",
 				},
 			},
+			configuredTolerations: nil,
 			expectedTolerations: []corev1api.Toleration{
 				windowsToleration,
 			},
 		},
 		{
-			name: "allowed toleration should be inherited",
+			name: "allowed deployment tolerations should be inherited",
 			deploymentTolerations: []corev1api.Toleration{
 				{
 					Key:      "kubernetes.azure.com/scalesetpriority",
@@ -1976,7 +2155,13 @@ func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 					Effect:   "NoSchedule",
 					Value:    "spot",
 				},
+				{
+					Key:      "CriticalAddonsOnly",
+					Operator: "Exists",
+					Effect:   "NoSchedule",
+				},
 			},
+			configuredTolerations: nil,
 			expectedTolerations: []corev1api.Toleration{
 				windowsToleration,
 				{
@@ -1985,29 +2170,35 @@ func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 					Effect:   "NoSchedule",
 					Value:    "spot",
 				},
+				{
+					Key:      "CriticalAddonsOnly",
+					Operator: "Exists",
+					Effect:   "NoSchedule",
+				},
 			},
 		},
 		{
-			name: "mixed allowed and non-allowed tolerations should only inherit allowed",
+			name: "mixed allowed and non-allowed deployment tolerations should only inherit allowed",
 			deploymentTolerations: []corev1api.Toleration{
 				{
-					Key:      "vng-ondemand", // not in allowlist
+					Key:      "vng-ondemand",
 					Operator: "Equal",
 					Effect:   "NoSchedule",
 					Value:    "amd64",
 				},
 				{
-					Key:      "CriticalAddonsOnly", // in allowlist
+					Key:      "CriticalAddonsOnly",
 					Operator: "Exists",
 					Effect:   "NoSchedule",
 				},
 				{
-					Key:      "custom-key", // not in allowlist
+					Key:      "custom-key",
 					Operator: "Equal",
-					Effect:   "NoSchedule",
+					Effect:   "NoExecute",
 					Value:    "custom-value",
 				},
 			},
+			configuredTolerations: nil,
 			expectedTolerations: []corev1api.Toleration{
 				windowsToleration,
 				{
@@ -2018,14 +2209,100 @@ func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 			},
 		},
 		{
-			name: "multiple allowed tolerations should all be inherited",
-			deploymentTolerations: []corev1api.Toleration{
+			name:                  "configured tolerations should be included along with Windows toleration",
+			deploymentTolerations: nil,
+			configuredTolerations: []corev1api.Toleration{
 				{
-					Key:      "kubernetes.azure.com/scalesetpriority",
+					Key:      "dedicated",
 					Operator: "Equal",
 					Effect:   "NoSchedule",
-					Value:    "spot",
+					Value:    "backup",
 				},
+			},
+			expectedTolerations: []corev1api.Toleration{
+				{
+					Key:      "dedicated",
+					Operator: "Equal",
+					Effect:   "NoSchedule",
+					Value:    "backup",
+				},
+				windowsToleration,
+			},
+		},
+		{
+			name: "configured tolerations merged with allowed deployment tolerations and Windows toleration",
+			deploymentTolerations: []corev1api.Toleration{
+				{
+					Key:      "CriticalAddonsOnly",
+					Operator: "Exists",
+					Effect:   "NoSchedule",
+				},
+				{
+					Key:      "unallowed-key",
+					Operator: "Exists",
+					Effect:   "NoSchedule",
+				},
+			},
+			configuredTolerations: []corev1api.Toleration{
+				{
+					Key:      "karpenter.sh/nodepool",
+					Operator: "Equal",
+					Effect:   "NoSchedule",
+					Value:    "maintenance",
+				},
+			},
+			expectedTolerations: []corev1api.Toleration{
+				{
+					Key:      "karpenter.sh/nodepool",
+					Operator: "Equal",
+					Effect:   "NoSchedule",
+					Value:    "maintenance",
+				},
+				windowsToleration,
+				{
+					Key:      "CriticalAddonsOnly",
+					Operator: "Exists",
+					Effect:   "NoSchedule",
+				},
+			},
+		},
+		{
+			name:                  "duplicate tolerations in configured list should be deduplicated",
+			deploymentTolerations: nil,
+			configuredTolerations: []corev1api.Toleration{
+				{
+					Key:      "dedicated",
+					Operator: "Equal",
+					Effect:   "NoSchedule",
+					Value:    "backup",
+				},
+				{
+					Key:      "dedicated",
+					Operator: "Equal",
+					Effect:   "NoSchedule",
+					Value:    "backup",
+				},
+			},
+			expectedTolerations: []corev1api.Toleration{
+				{
+					Key:      "dedicated",
+					Operator: "Equal",
+					Effect:   "NoSchedule",
+					Value:    "backup",
+				},
+				windowsToleration,
+			},
+		},
+		{
+			name: "configured toleration duplicate of allowed deployment toleration keeps configured",
+			deploymentTolerations: []corev1api.Toleration{
+				{
+					Key:      "CriticalAddonsOnly",
+					Operator: "Exists",
+					Effect:   "NoSchedule",
+				},
+			},
+			configuredTolerations: []corev1api.Toleration{
 				{
 					Key:      "CriticalAddonsOnly",
 					Operator: "Exists",
@@ -2033,18 +2310,22 @@ func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 				},
 			},
 			expectedTolerations: []corev1api.Toleration{
-				windowsToleration,
-				{
-					Key:      "kubernetes.azure.com/scalesetpriority",
-					Operator: "Equal",
-					Effect:   "NoSchedule",
-					Value:    "spot",
-				},
 				{
 					Key:      "CriticalAddonsOnly",
 					Operator: "Exists",
 					Effect:   "NoSchedule",
 				},
+				windowsToleration,
+			},
+		},
+		{
+			name:                  "configured toleration duplicate of Windows toleration keeps configured",
+			deploymentTolerations: nil,
+			configuredTolerations: []corev1api.Toleration{
+				windowsToleration,
+			},
+			expectedTolerations: []corev1api.Toleration{
+				windowsToleration,
 			},
 		},
 	}
@@ -2052,53 +2333,26 @@ func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Create a deployment with the specified tolerations
-			deployment := &appsv1api.Deployment{
-				Spec: appsv1api.DeploymentSpec{
-					Template: corev1api.PodTemplateSpec{
-						Spec: corev1api.PodSpec{
-							Tolerations: tc.deploymentTolerations,
+			var deployment *appsv1api.Deployment
+			if tc.deploymentTolerations != nil {
+				deployment = &appsv1api.Deployment{
+					Spec: appsv1api.DeploymentSpec{
+						Template: corev1api.PodTemplateSpec{
+							Spec: corev1api.PodSpec{
+								Tolerations: tc.deploymentTolerations,
+							},
 						},
 					},
-				},
+				}
 			}
 
-			result := buildTolerationsForMaintenanceJob(deployment)
+			result := buildTolerationsForMaintenanceJob(deployment, tc.configuredTolerations)
 			assert.Equal(t, tc.expectedTolerations, result)
 		})
 	}
 }
 
 func TestBuildJobWithTolerationsInheritance(t *testing.T) {
-	// Define allowed tolerations that would be set on Velero deployment
-	allowedTolerations := []corev1api.Toleration{
-		{
-			Key:      "kubernetes.azure.com/scalesetpriority",
-			Operator: "Equal",
-			Effect:   "NoSchedule",
-			Value:    "spot",
-		},
-		{
-			Key:      "CriticalAddonsOnly",
-			Operator: "Exists",
-			Effect:   "NoSchedule",
-		},
-	}
-
-	// Mixed tolerations (allowed and non-allowed)
-	mixedTolerations := []corev1api.Toleration{
-		{
-			Key:      "vng-ondemand", // not in allowlist
-			Operator: "Equal",
-			Effect:   "NoSchedule",
-			Value:    "amd64",
-		},
-		{
-			Key:      "CriticalAddonsOnly", // in allowlist
-			Operator: "Exists",
-			Effect:   "NoSchedule",
-		},
-	}
-
 	// Windows toleration that should always be present
 	windowsToleration := corev1api.Toleration{
 		Key:      "os",
@@ -2110,6 +2364,7 @@ func TestBuildJobWithTolerationsInheritance(t *testing.T) {
 	testCases := []struct {
 		name                  string
 		deploymentTolerations []corev1api.Toleration
+		jobConfig             *velerotypes.JobConfigs
 		expectedTolerations   []corev1api.Toleration
 	}{
 		{
@@ -2120,8 +2375,21 @@ func TestBuildJobWithTolerationsInheritance(t *testing.T) {
 			},
 		},
 		{
-			name:                  "allowed tolerations should be inherited along with Windows toleration",
-			deploymentTolerations: allowedTolerations,
+			name: "allowed tolerations should be inherited along with Windows toleration",
+			deploymentTolerations: []corev1api.Toleration{
+				{
+					Key:      "kubernetes.azure.com/scalesetpriority",
+					Operator: "Equal",
+					Effect:   "NoSchedule",
+					Value:    "spot",
+				},
+				{
+					Key:      "custom-taint",
+					Operator: "Equal",
+					Effect:   "NoExecute",
+					Value:    "dedicated",
+				},
+			},
 			expectedTolerations: []corev1api.Toleration{
 				windowsToleration,
 				{
@@ -2130,6 +2398,35 @@ func TestBuildJobWithTolerationsInheritance(t *testing.T) {
 					Effect:   "NoSchedule",
 					Value:    "spot",
 				},
+			},
+		},
+		{
+			name: "configured tolerations should be applied to job",
+			deploymentTolerations: []corev1api.Toleration{
+				{
+					Key:      "CriticalAddonsOnly",
+					Operator: "Exists",
+					Effect:   "NoSchedule",
+				},
+			},
+			jobConfig: &velerotypes.JobConfigs{
+				Tolerations: []corev1api.Toleration{
+					{
+						Key:      "karpenter.sh/nodepool",
+						Operator: "Equal",
+						Effect:   "NoSchedule",
+						Value:    "maintenance",
+					},
+				},
+			},
+			expectedTolerations: []corev1api.Toleration{
+				{
+					Key:      "karpenter.sh/nodepool",
+					Operator: "Equal",
+					Effect:   "NoSchedule",
+					Value:    "maintenance",
+				},
+				windowsToleration,
 				{
 					Key:      "CriticalAddonsOnly",
 					Operator: "Exists",
@@ -2138,15 +2435,30 @@ func TestBuildJobWithTolerationsInheritance(t *testing.T) {
 			},
 		},
 		{
-			name:                  "mixed tolerations should only inherit allowed ones",
-			deploymentTolerations: mixedTolerations,
-			expectedTolerations: []corev1api.Toleration{
-				windowsToleration,
+			name: "duplicate tolerations between configured and deployment should be deduplicated",
+			deploymentTolerations: []corev1api.Toleration{
 				{
 					Key:      "CriticalAddonsOnly",
 					Operator: "Exists",
 					Effect:   "NoSchedule",
 				},
+			},
+			jobConfig: &velerotypes.JobConfigs{
+				Tolerations: []corev1api.Toleration{
+					{
+						Key:      "CriticalAddonsOnly",
+						Operator: "Exists",
+						Effect:   "NoSchedule",
+					},
+				},
+			},
+			expectedTolerations: []corev1api.Toleration{
+				{
+					Key:      "CriticalAddonsOnly",
+					Operator: "Exists",
+					Effect:   "NoSchedule",
+				},
+				windowsToleration,
 			},
 		},
 	}
@@ -2199,7 +2511,10 @@ func TestBuildJobWithTolerationsInheritance(t *testing.T) {
 			client := fake.NewClientBuilder().WithScheme(localScheme).WithObjects(deployment).Build()
 
 			// Create minimal job configs and resources
-			jobConfig := &velerotypes.JobConfigs{}
+			jobConfig := tc.jobConfig
+			if jobConfig == nil {
+				jobConfig = &velerotypes.JobConfigs{}
+			}
 			logLevel := logrus.InfoLevel
 			logFormat := logging.NewFormatFlag()
 			logFormat.Set("text")
@@ -2212,4 +2527,111 @@ func TestBuildJobWithTolerationsInheritance(t *testing.T) {
 			assert.Equal(t, tc.expectedTolerations, job.Spec.Template.Spec.Tolerations)
 		})
 	}
+}
+
+type maintenanceCtxKey struct{}
+
+// maintenanceContextTrackingClient records the context passed to the List and
+// Delete calls made by the maintenance helpers.
+type maintenanceContextTrackingClient struct {
+	client.Client
+	jobListCtxs []context.Context
+	podListCtxs []context.Context
+	deleteCtxs  []context.Context
+}
+
+func (c *maintenanceContextTrackingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	switch list.(type) {
+	case *batchv1api.JobList:
+		c.jobListCtxs = append(c.jobListCtxs, ctx)
+	case *corev1api.PodList:
+		c.podListCtxs = append(c.podListCtxs, ctx)
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func (c *maintenanceContextTrackingClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	c.deleteCtxs = append(c.deleteCtxs, ctx)
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func requireSentinelCtx(t *testing.T, ctxs []context.Context, call string) {
+	t.Helper()
+	require.NotEmpty(t, ctxs, "expected at least one %s call", call)
+	for _, ctx := range ctxs {
+		assert.Equal(t, "sentinel", ctx.Value(maintenanceCtxKey{}), "%s should use the caller's context", call)
+	}
+}
+
+func TestMaintenanceHelpers_ContextPropagation(t *testing.T) {
+	repo := &velerov1api.BackupRepository{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-repo",
+			Namespace: velerov1api.DefaultNamespace,
+		},
+	}
+	repoLabels := map[string]string{RepositoryNameLabel: velerolabel.ReturnNameOrHash(repo.Name)}
+
+	newFailedJob := func(name string, created time.Time) *batchv1api.Job {
+		return &batchv1api.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				Namespace:         velerov1api.DefaultNamespace,
+				Labels:            repoLabels,
+				CreationTimestamp: metav1.Time{Time: created},
+			},
+			Status: batchv1api.JobStatus{Failed: 1},
+		}
+	}
+	newJobPod := func(job *batchv1api.Job) *corev1api.Pod {
+		return &corev1api.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      job.Name + "-pod",
+				Namespace: job.Namespace,
+				Labels:    map[string]string{"job-name": job.Name},
+			},
+		}
+	}
+
+	now := time.Now()
+	job1 := newFailedJob("job-1", now.Add(-2*time.Hour))
+	job2 := newFailedJob("job-2", now.Add(-time.Hour))
+
+	newTrackingClient := func() *maintenanceContextTrackingClient {
+		return &maintenanceContextTrackingClient{
+			Client: fake.NewClientBuilder().WithObjects(job1, job2, newJobPod(job1), newJobPod(job2)).Build(),
+		}
+	}
+
+	t.Run("DeleteOldJobs", func(t *testing.T) {
+		cli := newTrackingClient()
+		ctx := context.WithValue(t.Context(), maintenanceCtxKey{}, "sentinel")
+
+		require.NoError(t, DeleteOldJobs(ctx, cli, *repo, 1, velerotest.NewLogger()))
+
+		requireSentinelCtx(t, cli.jobListCtxs, "job List")
+		requireSentinelCtx(t, cli.deleteCtxs, "job Delete")
+	})
+
+	t.Run("WaitJobComplete", func(t *testing.T) {
+		cli := newTrackingClient()
+		ctx := context.WithValue(t.Context(), maintenanceCtxKey{}, "sentinel")
+
+		_, err := WaitJobComplete(cli, ctx, job1.Name, job1.Namespace, velerotest.NewLogger())
+		require.NoError(t, err)
+
+		requireSentinelCtx(t, cli.podListCtxs, "pod List")
+	})
+
+	t.Run("WaitAllJobsComplete", func(t *testing.T) {
+		cli := newTrackingClient()
+		ctx := context.WithValue(t.Context(), maintenanceCtxKey{}, "sentinel")
+
+		history, err := WaitAllJobsComplete(ctx, cli, repo, 3, velerotest.NewLogger())
+		require.NoError(t, err)
+		require.Len(t, history, 2)
+
+		requireSentinelCtx(t, cli.jobListCtxs, "job List")
+		requireSentinelCtx(t, cli.podListCtxs, "pod List")
+	})
 }

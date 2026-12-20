@@ -15,6 +15,8 @@ Only specific resources are included, all others are excluded.
 
 Wildcard takes precedence when both a wildcard and specific resource are included.
 
+Resource include and exclude lists accept glob patterns. A malformed pattern (for example `foo[`) is rejected when the backup or restore is validated, rather than silently skipping resources.
+
 ### --include-namespaces
 
 Namespaces to include. Accepts glob patterns (`*`, `?`, `[abc]`). Default is `*`, all namespaces.
@@ -32,7 +34,7 @@ Note: `*` alone is reserved for empty fields, which means all namespaces.
 * Restore two namespaces and their objects.
 
   ```bash
-  velero restore create <backup-name> --include-namespaces <namespace1>,<namespace2>
+  velero restore create --from-backup <backup-name> --include-namespaces <namespace1>,<namespace2>
   ```
 
 ### --include-resources
@@ -48,7 +50,7 @@ Kubernetes resources to include in the backup, formatted as resource.group, such
 * Restore all deployments and configmaps in the cluster.
 
   ```bash
-  velero restore create <backup-name> --include-resources deployments,configmaps
+  velero restore create --from-backup <backup-name> --include-resources deployments,configmaps
   ```
 
 * Backup the deployments in a namespace.
@@ -82,7 +84,7 @@ Includes cluster-scoped resources. Cannot work with `--include-cluster-scoped-re
 * Restore only namespaced resources in the cluster.
 
   ```bash
-  velero restore create <backup-name> --include-cluster-resources=false
+  velero restore create --from-backup <backup-name> --include-cluster-resources=false
   ```
 
 * Backup a namespace and include cluster-scoped resources.
@@ -102,6 +104,30 @@ Includes cluster-scoped resources. Cannot work with `--include-cluster-scoped-re
   ```bash
   velero backup create <backup-name> --selector "<key> notin (<value>)"
   ```
+
+The same selector syntax works on restore. Set-based selectors are useful for phased restores: restore labeled resources first, then everything else.
+
+* Restore only resources matching the label selector.
+
+  ```bash
+  velero restore create --from-backup <backup-name> --selector <key>=<value>
+  ```
+
+* Restore everything in the backup except resources matching the selector.
+
+  ```bash
+  velero restore create --from-backup <backup-name> --selector "<key> notin (<value>)"
+  ```
+
+  `notin` also matches resources that don't have the `<key>` label at all: this restores resources whose `<key>` label has any other value, as well as resources without the `<key>` label.
+
+* Restore only resources that do not have a particular label key.
+
+  ```bash
+  velero restore create --from-backup <backup-name> --selector '!<key>'
+  ```
+
+Note: resources pulled in as dependencies of selected items by restore item actions (for example, a restored pod's service account or persistent volume claims) are restored even if the label selector would exclude them.
 
 For more information read the [Kubernetes label selector documentation](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors)
 
@@ -175,7 +201,7 @@ See [Namespace Glob Patterns](namespace-glob-patterns.md) for more details on su
 * Exclude two namespaces during a restore.
 
   ```bash
-  velero restore create <backup-name> --exclude-namespaces <namespace1>,<namespace2>
+  velero restore create --from-backup <backup-name> --exclude-namespaces <namespace1>,<namespace2>
   ```
 
 ### --exclude-resources
@@ -197,6 +223,27 @@ Kubernetes resources to exclude, formatted as resource.group, such as storagecla
 ### velero.io/exclude-from-backup=true
 
 * Resources with the label `velero.io/exclude-from-backup=true` are not included in backup, even if it contains a matching selector label.
+* Namespaces with this label are excluded from backup entirely. Excluding them doesn't count as filtering namespaces, so a backup of all namespaces still includes cluster-scoped resources.
+
+#### Velero's own namespace
+
+Velero does not support backing up its own namespace, so `velero install` adds this label to the Velero namespace.
+
+* **Existing installations:** re-run `velero install --apply` with your usual options to add the label, or add it manually:
+
+  ```bash
+  kubectl label namespace <velero-namespace> velero.io/exclude-from-backup=true
+  ```
+
+  Installations that use other methods (such as Helm) also need to add the label themselves.
+* **Opting out:** install with `--exclude-namespace-from-backup=false` so the label isn't added. If the label is already there, remove it:
+
+  ```bash
+  kubectl label namespace <velero-namespace> velero.io/exclude-from-backup-
+  ```
+
+  `velero install --apply` adds the label back unless you also pass `--exclude-namespace-from-backup=false`.
+* **Multiple Velero instances:** the label isn't tied to a Velero instance. Every Velero instance in the cluster skips every namespace with this label, so by default one instance doesn't back up another instance's namespace. To back up another instance's namespace, remove the label from that namespace, and add `--exclude-namespaces <namespace>` to that instance's own backups and schedules so it doesn't back up its own namespace. Because an explicit `--exclude-namespaces` counts as filtering namespaces, also set `--include-cluster-resources=true` on those backups if they should include cluster-scoped resources.
 
 ### --exclude-cluster-scoped-resources
 Kubernetes cluster-scoped resources to exclude from the backup, formatted as resource.group, such as `storageclasses.storage.k8s.io`(use '*' for all resources). Cannot work with `--include-resources`, `--exclude-resources` and `--include-cluster-resources`. This parameter only works for backup, not for restore.
@@ -240,8 +287,9 @@ Resource policies support both **Backup** and **Restore** operations, though cer
 | --- | --- | --- | --- |
 | `namespacedFilterPolicies` | Fine-grained per-namespace and per-kind filters with label selectors and resource name patterns. | **Backup** & **Restore** | [Fine-Grained Backup Filters](fine-grained-backup-filters.md) / [Fine-Grained Restore Filters](fine-grained-restore-filters.md) |
 | `clusterScopedFilterPolicy` | Fine-grained cluster-scoped filter overlays with per-kind label selectors and resource name patterns. | **Backup** & **Restore** | [Fine-Grained Backup Filters](fine-grained-backup-filters.md) / [Fine-Grained Restore Filters](fine-grained-restore-filters.md) |
-| `volumePolicies` | Rules to control volume data backup methods (`skip`, `snapshot`, `fs-backup`) based on conditions. | **Backup** only | See [VolumePolicy](#volumepolicy-backup-only) |
+| `volumePolicies` | Rules to control volume data backup methods (`skip`, `snapshot`, `fs-backup`, `custom`) based on conditions. | **Backup** only | See [VolumePolicy](#volumepolicy-backup-only) |
 | `includeExcludePolicy` | Reusable scoped resource include/exclude filters. | **Backup** only | See [IncludeExcludePolicy](#includeexcludepolicy-backup-only) |
+| `includeExcludePolicy.includedNamespacesByLabel` / `excludedNamespacesByLabel` / `labelSelectorLogic` | Dynamically include/exclude whole namespaces by label selector; `labelSelectorLogic` picks OR (default, any entry matches) or AND (every entry must match) across multiple entries in the same list. | **Backup** only | See [Namespace selection by label](#namespace-selection-by-label-backup-only) |
 
 ### Creating and referencing resource policies
 
@@ -400,14 +448,110 @@ velero backup create <backup-name> --resource-policies-configmap my-policy --inc
 The backup will include all resources in namespace `my-workload-ns`, including `configmap` and `event`, and all CRDs and
 `apiservices` in the cluster.
 
+### Namespace selection by label (Backup only)
+`includedNamespacesByLabel` and `excludedNamespacesByLabel` let you dynamically include or exclude entire namespaces from
+a backup based on Kubernetes label selectors applied to the namespace objects themselves, without enumerating namespace
+names in `BackupSpec` or a schedule. This is useful when namespaces are created and labeled dynamically and you don't want
+to update `--include-namespaces`/`--exclude-namespaces` (or a schedule) every time.
+
+Both fields live in `includeExcludePolicy`, alongside the resource-scoped filters above, and are lists of Kubernetes label
+selector strings (same syntax as `kubectl get ns -l <selector>`). A realistic policy commonly sets both together — include
+any namespace opted into a schedule by team, but always exclude confidential ones regardless of team:
+
+```yaml
+version: v1
+includeExcludePolicy:
+  includedNamespacesByLabel:
+    - "velero-backup-schedule=weekly"
+    - "team=platform"
+  excludedNamespacesByLabel:
+    - "confidential=true"
+```
+
+With the policy above, a namespace labeled `velero-backup-schedule=weekly` AND `confidential=true` is still excluded —
+`excludedNamespacesByLabel` always wins (see [Precedence](#precedence) below).
+
+By default, multiple entries within `includedNamespacesByLabel` (and, independently, within `excludedNamespacesByLabel`)
+are OR'd together: a namespace matching *any* entry in the list is included/excluded. Set `labelSelectorLogic: "AND"` to
+require a namespace to match *every* entry in the list instead:
+
+```yaml
+version: v1
+includeExcludePolicy:
+  labelSelectorLogic: "AND"
+  includedNamespacesByLabel:
+    - "tier=critical"
+    - "compliance=pci"
+```
+
+(A single selector string can already express AND via comma-separated requirements, e.g. `"tier=critical,compliance=pci"`
+— that's standard `labels.Parse` syntax and unrelated to `labelSelectorLogic`, which only controls how *separate list
+entries* combine.)
+
+#### Precedence
+
+- If `includedNamespacesByLabel` is configured and `BackupSpec.IncludedNamespaces` was left empty (the common case — a
+  schedule with no explicit namespace list), the namespaces resolved by label become the entire inclusion baseline
+  instead of "all namespaces." If the selector currently matches nothing, the backup selects nothing — it does not fall
+  back to "everything."
+- If `BackupSpec.IncludedNamespaces` is also set explicitly, the label-resolved namespaces are added to that list. An
+  explicit `--include-namespaces '*'` is treated the same way as any other explicit value here — it is **preserved**,
+  not narrowed down to just the label matches, since `*` already means "every namespace" regardless of what else is in
+  the list.
+- `excludedNamespacesByLabel` always subtracts from the effective set, the same way `--exclude-namespaces` does, whether
+  or not `includedNamespacesByLabel` is configured.
+- `BackupSpec.LabelSelector`/`--selector` is unaffected by any of this — it continues to filter individual resources, not
+  namespaces. A namespace selected via `includedNamespacesByLabel` gets its own `Namespace` object backed up even if that
+  namespace doesn't separately match `--selector`; resources inside it are still filtered by `--selector` as usual. This
+  matches how an explicitly-named `--include-namespaces` entry already behaves today.
+
+This union-vs-replacement distinction is subtle but matters in practice — the same `includedNamespacesByLabel` policy
+produces a different effective namespace set depending on what else is configured on the backup:
+
+| `BackupSpec.IncludedNamespaces` | `includedNamespacesByLabel` matches | Effective included namespaces |
+| --- | --- | --- |
+| *(empty)* | `team-a`, `team-b` | `team-a`, `team-b` (**replaces** the "all namespaces" default) |
+| `ops` | `team-a`, `team-b` | `ops`, `team-a`, `team-b` (**unions** with the explicit list) |
+| `*` (explicit) | `team-a`, `team-b` | `*` (**preserved as-is** — already "every namespace", not narrowed) |
+| *(empty)* | *(no matches yet)* | *(none)* — not "all namespaces" |
+
+Selectors are evaluated once, when the backup starts — a namespace labeled to match *after* that point isn't picked up
+until the next backup runs. The resolved names are written into the created Backup's own `spec.includedNamespaces` (and
+`spec.excludedNamespaces`), so `velero backup describe` and `kubectl get backup <name> -o yaml` show exactly which
+namespaces were actually selected. When a selector matches nothing, that field shows the internal `[-]*` pattern
+(`resourcepolicies.NoNamespaceMatchesPattern`) rather than an actual namespace name — a placeholder namespace glob
+guaranteed to match nothing, not a sign anything went wrong.
+
+#### Limitations
+
+- Not usable in a `RestoreSpec.ResourcePolicy` ConfigMap — like the rest of `includeExcludePolicy`, a ConfigMap containing
+  these fields is rejected for Restore.
+- Not honored in the global `--global-backup-volume-policies-configmap`; set these on a per-backup (or per-schedule) ResourcePolicy
+  ConfigMap referenced via `--resource-policies-configmap` / `BackupSpec.ResourcePolicy`.
+- An empty (or whitespace-only) selector string is rejected at validation time rather than silently matching every
+  namespace.
+- `labelSelectorLogic` applies the same OR/AND choice to both `includedNamespacesByLabel` and
+  `excludedNamespacesByLabel` when both are set — there's no way to set AND for one and OR for the other. Setting
+  `"AND"` to narrow which namespaces are included also requires *every* `excludedNamespacesByLabel` entry to match
+  before a namespace is excluded, which excludes fewer namespaces than the OR default. If you rely on
+  `excludedNamespacesByLabel` as a safety net, keep it to a single selector entry (comma-separated requirements
+  within that one entry already express AND, independent of `labelSelectorLogic`) so its behavior doesn't change
+  based on how `includedNamespacesByLabel` is tuned.
+- Narrowing `BackupSpec.IncludedNamespaces` from "all namespaces" down to a resolved subset — whether via
+  `includedNamespacesByLabel` or a plain explicit namespace list — also stops cluster-scoped resources (CRDs,
+  ClusterRoles, StorageClasses, etc.) from being backed up by default, per Velero's existing
+  `IncludeClusterResources` auto-detection (unset means "only include cluster-scoped resources on a full,
+  all-namespaces backup"). Set `includeClusterResources: true` on the backup explicitly if you still want them.
+
 ### VolumePolicy (Backup only)
 VolumePolicy is a data structure to control how velero handle the volumes matching certain conditions.
 
 #### Supported VolumePolicy actions
-There are three actions supported via the VolumePolicy feature:
+There are four actions supported via the VolumePolicy feature:
 * skip: don't back up the action matching volume's data.
 * snapshot: back up the action matching volume's data by the snapshot way.
 * fs-backup: back up the action matching volumes' data by the fs-backup way.
+* custom: use a compatible third-party BackupItemAction plugin to back up matching volumes. See [Custom volume policy actions](#custom-volume-policy-actions).
 
 #### Supported conditions
 
@@ -763,6 +907,42 @@ volumePolicies:
 ```
 2. User creates a backup using this volume policy
 3. The outcome would be that velero would use `vsc-array-1` VolumeSnapshotClass for volumes on storage class `array-1-sc` and `vsc-array-2` VolumeSnapshotClass for volumes on storage class `array-2-sc`, even though both storage classes use the same CSI driver.
+
+### Custom volume policy actions
+
+Starting with Velero 1.19, you can set `action.type: custom` to select volumes for backup by a third-party BackupItemAction plugin. This lets you use a plugin's backup method for selected volumes alongside `snapshot` and `fs-backup` policies for other volumes.
+
+Install a plugin that supports custom volume policy actions before using this action. The plugin defines the keys and values it expects in `action.parameters`; consult the plugin's documentation for the required configuration. Setting `type: custom` does not install or register a plugin.
+
+For example, save the following policy as `custom-volume-policy.yaml`. This example assumes your plugin recognizes `myCustomAction: true`; replace that parameter with the configuration required by your plugin.
+
+```yaml
+version: v1
+volumePolicies:
+- conditions:
+    storageClass:
+    - custom-storage
+  action:
+    type: custom
+    parameters:
+      myCustomAction: true
+- conditions:
+    storageClass:
+    - standard-storage
+  action:
+    type: snapshot
+```
+
+Create the ConfigMap in the Velero installation namespace and reference it when creating a backup:
+
+```bash
+kubectl create configmap custom-volume-policy --from-file=custom-volume-policy.yaml -n velero
+velero backup create custom-volume-backup --resource-policies-configmap custom-volume-policy
+```
+
+Volumes using `custom-storage` are selected for custom handling, while volumes using `standard-storage` use the snapshot workflow. Replace these storage class names with those used in your cluster. As with other volume policy actions, the first matching policy takes precedence.
+
+For a volume matching a `custom` action, Velero does not perform a built-in snapshot or file system backup. If no plugin handles that action, the volume's data is not backed up; Velero does not fall back to another backup method.
 
 ### Global backup volume policies
 

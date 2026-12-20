@@ -19,12 +19,14 @@ package controller
 import (
 	"context"
 	"fmt"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,14 +40,108 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	"github.com/vmware-tanzu/velero/pkg/label"
-	persistencemocks "github.com/vmware-tanzu/velero/pkg/persistence/mocks"
-	"github.com/vmware-tanzu/velero/pkg/plugin/clientmgmt"
-	pluginmocks "github.com/vmware-tanzu/velero/pkg/plugin/mocks"
-	velerotest "github.com/vmware-tanzu/velero/pkg/test"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/label"
+	persistencemocks "github.com/velero-io/velero/pkg/persistence/mocks"
+	"github.com/velero-io/velero/pkg/plugin/clientmgmt"
+	pluginmocks "github.com/velero-io/velero/pkg/plugin/mocks"
+	velerotest "github.com/velero-io/velero/pkg/test"
 )
+
+func TestBackupSyncPodVolumeBackupPhases(t *testing.T) {
+	type phaseCase struct {
+		phase velerov1api.PodVolumeBackupPhase
+		sync  bool
+	}
+	phases := []phaseCase{
+		{"", false},
+		{velerov1api.PodVolumeBackupPhaseNew, false},
+		{velerov1api.PodVolumeBackupPhaseAccepted, false},
+		{velerov1api.PodVolumeBackupPhasePrepared, false},
+		{velerov1api.PodVolumeBackupPhaseInProgress, false},
+		{velerov1api.PodVolumeBackupPhaseCanceling, false},
+		{"Unknown", false},
+		{velerov1api.PodVolumeBackupPhaseCompleted, true},
+		{velerov1api.PodVolumeBackupPhaseFailed, true},
+		{velerov1api.PodVolumeBackupPhaseCanceled, true},
+	}
+
+	// Exercise each phase alone and a mixed list to ensure an invalid PVB does
+	// not prevent the Backup or its valid PVBs from being imported.
+	for _, testCase := range append(phases, phaseCase{phase: "mixed"}) {
+		t.Run(string(testCase.phase), func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, velerov1api.AddToScheme(scheme))
+			location := defaultLocation("velero")
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(location).Build()
+			backup := builder.ForBackup("source", "backup").
+				ObjectMeta(builder.WithUID("backup-uid")).Phase(velerov1api.BackupPhaseCompleted).Result()
+			cases := phases
+			if testCase.phase != "mixed" {
+				cases = []phaseCase{testCase}
+			}
+			var pvbs []*velerov1api.PodVolumeBackup
+			for i, phase := range cases {
+				pvb := builder.ForPodVolumeBackup("source", fmt.Sprintf("pvb-%d", i)).
+					UploaderType("kopia").Phase(phase.phase).Node("node").
+					PodNamespace("victim").PodName("pod").Volume("volume").
+					SnapshotID("snapshot").BackupStorageLocation("old-location").Result()
+				pvb.Labels = map[string]string{velerov1api.BackupUIDLabel: "old-uid"}
+				pvb.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: velerov1api.SchemeGroupVersion.String(), Kind: "Backup",
+					Name: backup.Name, UID: "old-uid",
+				}}
+				pvbs = append(pvbs, pvb)
+			}
+			store := &persistencemocks.BackupStore{}
+			store.On("ListBackups").Return([]string{backup.Name}, nil)
+			store.On("BackupExists", "bucket-1", backup.Name).Return(true, nil)
+			store.On("GetBackupMetadata", backup.Name).Return(backup, nil)
+			store.On("GetPodVolumeBackups", backup.Name).Return(pvbs, nil)
+			manager := &pluginmocks.Manager{}
+			manager.On("CleanupClients").Return(nil)
+			r := backupSyncReconciler{
+				client: client, namespace: location.Namespace,
+				defaultBackupSyncPeriod: time.Second * 10,
+				newPluginManager:        func(logrus.FieldLogger) clientmgmt.Manager { return manager },
+				backupStoreGetter:       NewFakeObjectBackupStoreGetter(map[string]*persistencemocks.BackupStore{location.Name: store}),
+				logger:                  velerotest.NewLogger(),
+			}
+			// Save independent expectations because Reconcile mutates imported objects.
+			expected := make([]*velerov1api.PodVolumeBackup, len(pvbs))
+			for i, pvb := range pvbs {
+				expected[i] = pvb.DeepCopy()
+			}
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: ctrlClient.ObjectKeyFromObject(location)})
+			require.NoError(t, err)
+			syncedBackup := &velerov1api.Backup{}
+			require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: location.Namespace, Name: backup.Name}, syncedBackup))
+			var actual velerov1api.PodVolumeBackupList
+			require.NoError(t, client.List(ctx, &actual))
+			count := 0
+			for i, phase := range cases {
+				pvb := &velerov1api.PodVolumeBackup{}
+				err := client.Get(ctx, types.NamespacedName{Namespace: location.Namespace, Name: expected[i].Name}, pvb)
+				if !phase.sync {
+					require.True(t, apierrors.IsNotFound(err), "phase %q: %v", phase.phase, err)
+					continue
+				}
+				count++
+				require.NoError(t, err)
+				expected[i].Spec.BackupStorageLocation = location.Name
+				require.Equal(t, expected[i].Spec, pvb.Spec)
+				require.Equal(t, expected[i].Status, pvb.Status)
+				require.Equal(t, syncedBackup.UID, pvb.OwnerReferences[0].UID)
+				require.Equal(t, string(syncedBackup.UID), pvb.Labels[velerov1api.BackupUIDLabel])
+			}
+			require.Len(t, actual.Items, count)
+			store.AssertExpectations(t)
+			manager.AssertExpectations(t)
+		})
+	}
+}
 
 func defaultLocation(namespace string) *velerov1api.BackupStorageLocation {
 	return &velerov1api.BackupStorageLocation{
@@ -179,6 +275,31 @@ var _ = Describe("Backup Sync Reconciler", func() {
 			longLocationNameEnabled  bool
 		}{
 			{
+				name:      "unsupported uploaders are not synced",
+				namespace: "ns-1",
+				location:  defaultLocation("ns-1"),
+				cloudBackups: []*cloudBackupData{
+					{
+						backup: builder.ForBackup("ns-1", "unsupported").Phase(velerov1api.BackupPhaseCompleted).Result(),
+						podVolumeBackups: []*velerov1api.PodVolumeBackup{
+							builder.ForPodVolumeBackup("ns-1", "valid").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
+							builder.ForPodVolumeBackup("ns-1", "invalid").UploaderType("unsupported").Result(),
+						},
+						backupShouldSkipSync: true,
+					},
+					{
+						backup:               builder.ForBackup("ns-1", "restic").Phase(velerov1api.BackupPhaseCompleted).Result(),
+						podVolumeBackups:     []*velerov1api.PodVolumeBackup{builder.ForPodVolumeBackup("ns-1", "restic").UploaderType("restic").Result()},
+						backupShouldSkipSync: true,
+					},
+					{
+						backup:               builder.ForBackup("ns-1", "empty").Phase(velerov1api.BackupPhaseCompleted).Result(),
+						podVolumeBackups:     []*velerov1api.PodVolumeBackup{builder.ForPodVolumeBackup("ns-1", "empty").Result()},
+						backupShouldSkipSync: true,
+					},
+				},
+			},
+			{
 				name:      "no cloud backups",
 				namespace: "ns-1",
 				location:  defaultLocation("ns-1"),
@@ -230,7 +351,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 						backup: builder.ForBackup("ns-1", "backup-3").
 							Phase(velerov1api.BackupPhaseWaitingForPluginOperations).Result(),
 						podVolumeBackups: []*velerov1api.PodVolumeBackup{
-							builder.ForPodVolumeBackup("ns-1", "pvb-1").Result(),
+							builder.ForPodVolumeBackup("ns-1", "pvb-1").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 						},
 						backupShouldSkipSync: true,
 					},
@@ -248,7 +369,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 						backup: builder.ForBackup("ns-1", "backup-6").
 							Phase(velerov1api.BackupPhaseFinalizing).Result(),
 						podVolumeBackups: []*velerov1api.PodVolumeBackup{
-							builder.ForPodVolumeBackup("ns-1", "pvb-2").Result(),
+							builder.ForPodVolumeBackup("ns-1", "pvb-2").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 						},
 						backupShouldSkipSync: true,
 					},
@@ -276,7 +397,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 							Phase(velerov1api.BackupPhaseWaitingForPluginOperations).
 							Expiration(fakeClock.Now().Add(-time.Hour)).Result(),
 						podVolumeBackups: []*velerov1api.PodVolumeBackup{
-							builder.ForPodVolumeBackup("ns-1", "pvb-1").Result(),
+							builder.ForPodVolumeBackup("ns-1", "pvb-1").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 						},
 						backupShouldSkipSync: true,
 					},
@@ -297,7 +418,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 							Phase(velerov1api.BackupPhaseFinalizing).
 							Expiration(fakeClock.Now().Add(-time.Hour)).Result(),
 						podVolumeBackups: []*velerov1api.PodVolumeBackup{
-							builder.ForPodVolumeBackup("ns-1", "pvb-2").Result(),
+							builder.ForPodVolumeBackup("ns-1", "pvb-2").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 						},
 						backupShouldSkipSync: true,
 					},
@@ -385,13 +506,13 @@ var _ = Describe("Backup Sync Reconciler", func() {
 					{
 						backup: builder.ForBackup("ns-1", "backup-1").Phase(velerov1api.BackupPhaseCompleted).Result(),
 						podVolumeBackups: []*velerov1api.PodVolumeBackup{
-							builder.ForPodVolumeBackup("ns-1", "pvb-1").Result(),
+							builder.ForPodVolumeBackup("ns-1", "pvb-1").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 						},
 					},
 					{
 						backup: builder.ForBackup("ns-1", "backup-2").Phase(velerov1api.BackupPhaseCompleted).Result(),
 						podVolumeBackups: []*velerov1api.PodVolumeBackup{
-							builder.ForPodVolumeBackup("ns-1", "pvb-2").Result(),
+							builder.ForPodVolumeBackup("ns-1", "pvb-2").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 						},
 					},
 				},
@@ -404,19 +525,19 @@ var _ = Describe("Backup Sync Reconciler", func() {
 					{
 						backup: builder.ForBackup("ns-1", "backup-1").Phase(velerov1api.BackupPhaseCompleted).Result(),
 						podVolumeBackups: []*velerov1api.PodVolumeBackup{
-							builder.ForPodVolumeBackup("ns-1", "pvb-1").Result(),
+							builder.ForPodVolumeBackup("ns-1", "pvb-1").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 						},
 					},
 					{
 						backup: builder.ForBackup("ns-1", "backup-2").Phase(velerov1api.BackupPhaseCompleted).Result(),
 						podVolumeBackups: []*velerov1api.PodVolumeBackup{
-							builder.ForPodVolumeBackup("ns-1", "pvb-3").Result(),
+							builder.ForPodVolumeBackup("ns-1", "pvb-3").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 						},
 					},
 				},
 				existingPodVolumeBackups: []*velerov1api.PodVolumeBackup{
-					builder.ForPodVolumeBackup("ns-1", "pvb-1").Result(),
-					builder.ForPodVolumeBackup("ns-1", "pvb-2").Result(),
+					builder.ForPodVolumeBackup("ns-1", "pvb-1").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
+					builder.ForPodVolumeBackup("ns-1", "pvb-2").UploaderType("kopia").Phase(velerov1api.PodVolumeBackupPhaseCompleted).Result(),
 				},
 			},
 		}
@@ -439,7 +560,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 			}
 
 			if test.location != nil {
-				Expect(r.client.Create(ctx, test.location)).ShouldNot(HaveOccurred())
+				Expect(r.client.Create(ctx, test.location)).ToNot(HaveOccurred())
 				backupStores[test.location.Name] = &persistencemocks.BackupStore{}
 
 				backupStore, ok := backupStores[test.location.Name]
@@ -457,12 +578,12 @@ var _ = Describe("Backup Sync Reconciler", func() {
 
 			for _, existingBackup := range test.existingBackups {
 				err := client.Create(context.TODO(), existingBackup, &ctrlClient.CreateOptions{})
-				Expect(err).ShouldNot(HaveOccurred())
+				Expect(err).ToNot(HaveOccurred())
 			}
 
 			for _, existingPodVolumeBackup := range test.existingPodVolumeBackups {
 				err := client.Create(context.TODO(), existingPodVolumeBackup, &ctrlClient.CreateOptions{})
-				Expect(err).ShouldNot(HaveOccurred())
+				Expect(err).ToNot(HaveOccurred())
 			}
 
 			actualResult, err := r.Reconcile(ctx, ctrl.Request{
@@ -534,7 +655,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 							cloudBackupData.backup.Status.Expiration.After(fakeClock.Now())) {
 						Expect(apierrors.IsNotFound(err)).To(BeTrue())
 					} else {
-						Expect(err).ShouldNot(HaveOccurred())
+						Expect(err).ToNot(HaveOccurred())
 
 						// did this cloud pod volume backup already exist in the cluster?
 						var existingPodVolumeBackup *velerov1api.PodVolumeBackup
@@ -673,7 +794,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 		}
 
 		queueScheme := runtime.NewScheme()
-		Expect(velerov1api.AddToScheme(queueScheme)).ShouldNot(HaveOccurred())
+		Expect(velerov1api.AddToScheme(queueScheme)).ToNot(HaveOccurred())
 
 		for _, test := range tests {
 			var (
@@ -693,7 +814,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 				logger:                  velerotest.NewLogger(),
 			}
 
-			Expect(client.Create(ctx, location)).ShouldNot(HaveOccurred(), test.name)
+			Expect(client.Create(ctx, location)).ToNot(HaveOccurred(), test.name)
 			backupStore := &persistencemocks.BackupStore{}
 			backupStores[location.Name] = backupStore
 			backupStore.On("ListBackups").Return([]string{test.cloudBackup.Name}, nil)
@@ -704,7 +825,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 			_, err := syncReconciler.Reconcile(ctx, ctrl.Request{
 				NamespacedName: types.NamespacedName{Namespace: location.Namespace, Name: location.Name},
 			})
-			Expect(err).ShouldNot(HaveOccurred(), test.name)
+			Expect(err).ToNot(HaveOccurred(), test.name)
 
 			backupKey := types.NamespacedName{Namespace: "ns-1", Name: test.cloudBackup.Name}
 			synced := &velerov1api.Backup{}
@@ -714,7 +835,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 				Expect(apierrors.IsNotFound(err)).To(BeTrue(), test.name)
 				continue
 			}
-			Expect(err).ShouldNot(HaveOccurred(), test.name)
+			Expect(err).ToNot(HaveOccurred(), test.name)
 
 			// Reconcile the synced backup with the queue controller twice: the first
 			// reconcile would move a New/empty-phase backup to Queued, the second one
@@ -723,11 +844,11 @@ var _ = Describe("Backup Sync Reconciler", func() {
 			queueReconciler := NewBackupQueueReconciler(client, queueScheme, velerotest.NewLogger(), 1, NewBackupTracker())
 			for range 2 {
 				_, err = queueReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: backupKey})
-				Expect(err).ShouldNot(HaveOccurred(), test.name)
+				Expect(err).ToNot(HaveOccurred(), test.name)
 			}
 
 			after := &velerov1api.Backup{}
-			Expect(client.Get(ctx, backupKey, after)).ShouldNot(HaveOccurred(), test.name)
+			Expect(client.Get(ctx, backupKey, after)).ToNot(HaveOccurred(), test.name)
 			Expect(after.Status.Phase).To(BeEquivalentTo(test.expectPhase), test.name)
 			// Hooks are dropped on sync, so the stored metadata cannot carry a payload
 			// that a later code path could execute.
@@ -880,7 +1001,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 			for _, backup := range test.k8sBackups {
 				// add test backup to client
 				err := client.Create(context.TODO(), backup, &ctrlClient.CreateOptions{})
-				Expect(err).ShouldNot(HaveOccurred())
+				Expect(err).ToNot(HaveOccurred())
 			}
 
 			bslName := "default"
@@ -890,7 +1011,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 			r.deleteOrphanedBackups(ctx, bslName, test.cloudBackups, velerotest.NewLogger())
 
 			numBackups, err := numBackups(client)
-			Expect(err).ShouldNot(HaveOccurred())
+			Expect(err).ToNot(HaveOccurred())
 
 			fmt.Println("")
 
@@ -913,7 +1034,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 
 		testObjList := backupSyncSourceOrderFunc(locationList)
 		testObjArray, err := meta.ExtractList(testObjList)
-		Expect(err).ShouldNot(HaveOccurred())
+		Expect(err).ToNot(HaveOccurred())
 
 		expectLocation := testObjArray[0].(*velerov1api.BackupStorageLocation)
 		Expect(expectLocation.Spec.Default).To(BeEquivalentTo(true))
@@ -1085,7 +1206,7 @@ var _ = Describe("Backup Sync Reconciler", func() {
 				//create all required schedules as needed.
 				for _, creatable := range test.toCreate {
 					err := b.client.Create(context.Background(), creatable)
-					Expect(err).ShouldNot(HaveOccurred())
+					Expect(err).ToNot(HaveOccurred())
 				}
 
 				references := b.filterBackupOwnerReferences(context.Background(), test.backup, logger)

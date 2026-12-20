@@ -42,14 +42,15 @@ import (
 	"k8s.io/utils/ptr"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerotest "github.com/vmware-tanzu/velero/pkg/test"
-	velerotypes "github.com/vmware-tanzu/velero/pkg/types"
-	"github.com/vmware-tanzu/velero/pkg/util"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
-	"github.com/vmware-tanzu/velero/pkg/util/csi"
-	"github.com/vmware-tanzu/velero/pkg/util/datamover"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
+	datamovercli "github.com/velero-io/velero/pkg/cmd/cli/datamover"
+	velerotest "github.com/velero-io/velero/pkg/test"
+	velerotypes "github.com/velero-io/velero/pkg/types"
+	"github.com/velero-io/velero/pkg/util"
+	"github.com/velero-io/velero/pkg/util/boolptr"
+	"github.com/velero-io/velero/pkg/util/csi"
+	"github.com/velero-io/velero/pkg/util/datamover"
+	"github.com/velero-io/velero/pkg/util/kube"
 )
 
 type reactor struct {
@@ -985,7 +986,7 @@ func TestExpose(t *testing.T) {
 				ExposeTimeout:    time.Millisecond,
 				BackupPVCConfig: map[string]velerotypes.BackupPVC{
 					"fake-sc": {
-						Annotations: map[string]string{util.VSphereCNSFastCloneAnno: "true"},
+						IntolerateSourceNode: true,
 					},
 				},
 				Affinity: nil,
@@ -1024,7 +1025,6 @@ func TestExpose(t *testing.T) {
 					},
 				},
 			},
-			expectedPVCAnnotation: nil,
 		},
 		{
 			name:        "IntolerateSourceNode, get empty source node",
@@ -1039,7 +1039,7 @@ func TestExpose(t *testing.T) {
 				ExposeTimeout:    time.Millisecond,
 				BackupPVCConfig: map[string]velerotypes.BackupPVC{
 					"fake-sc": {
-						Annotations: map[string]string{util.VSphereCNSFastCloneAnno: "true"},
+						IntolerateSourceNode: true,
 					},
 				},
 				Affinity: nil,
@@ -1069,7 +1069,6 @@ func TestExpose(t *testing.T) {
 					},
 				},
 			},
-			expectedPVCAnnotation: map[string]string{util.VSphereCNSFastCloneAnno: "true"},
 		},
 		{
 			name:        "IntolerateSourceNode, get source nodes",
@@ -1084,7 +1083,7 @@ func TestExpose(t *testing.T) {
 				ExposeTimeout:    time.Millisecond,
 				BackupPVCConfig: map[string]velerotypes.BackupPVC{
 					"fake-sc": {
-						Annotations: map[string]string{util.VSphereCNSFastCloneAnno: "true"},
+						IntolerateSourceNode: true,
 					},
 				},
 				Affinity: nil,
@@ -1121,7 +1120,6 @@ func TestExpose(t *testing.T) {
 					},
 				},
 			},
-			expectedPVCAnnotation: map[string]string{util.VSphereCNSFastCloneAnno: "true"},
 		},
 		{
 			name:        "block data mover success",
@@ -1221,7 +1219,7 @@ func TestExpose(t *testing.T) {
 
 				assert.Equal(t, anno, backupVSC.Annotations)
 				assert.Equal(t, vscObj.Labels, backupVSC.Labels)
-				assert.Equal(t, vscObj.Spec.DeletionPolicy, backupVSC.Spec.DeletionPolicy)
+				assert.Equal(t, snapshotv1api.VolumeSnapshotContentDelete, backupVSC.Spec.DeletionPolicy)
 				assert.Equal(t, vscObj.Spec.Driver, backupVSC.Spec.Driver)
 				assert.Equal(t, *vscObj.Spec.VolumeSnapshotClassName, *backupVSC.Spec.VolumeSnapshotClassName)
 
@@ -2536,4 +2534,91 @@ func TestCleanUp_SecretsAndConfigMaps(t *testing.T) {
 
 	_, err = fakeKubeClient.CoreV1().Secrets("velero").Get(t.Context(), "other-secret", metav1.GetOptions{})
 	assert.NoError(t, err, "unrelated secret should not be deleted")
+}
+
+// TestBackupPodCBTServiceSAFlagMatchesDatamoverBackupFlags pins the contract between the
+// flag createBackupPod emits for the CSI snapshot metadata service's service account and
+// the flag NewBackupCommand actually registers to consume it. These previously drifted
+// (exposer emitted --csi-snapshot-metadata-service-sa, the datamover backup command only
+// registered --cbt-sa-name), so cobra rejected the unknown flag and the data mover pod
+// exited immediately whenever a dedicated CBT service account was configured. This test
+// fails if either side changes the flag name without the other.
+func TestBackupPodCBTServiceSAFlagMatchesDatamoverBackupFlags(t *testing.T) {
+	const saName = "cbt-service-account"
+
+	// The exact line in createBackupPod (pkg/exposer/csi_snapshot.go) that builds this arg:
+	//   args = append(args, fmt.Sprintf("--cbt-sa-name=%s", csiSnapshotMetadataServiceConfigs.SAName))
+	arg := fmt.Sprintf("--cbt-sa-name=%s", saName)
+
+	cmd := datamovercli.NewBackupCommand(nil)
+	err := cmd.ParseFlags([]string{
+		"--volume-path=/dev/vol",
+		"--volume-mode=Filesystem",
+		"--data-upload=du-test",
+		"--resource-timeout=1m",
+		arg,
+	})
+	require.NoError(t, err, "datamover backup command must accept the flag the exposer emits")
+
+	got, err := cmd.Flags().GetString("cbt-sa-name")
+	require.NoError(t, err)
+	assert.Equal(t, saName, got)
+}
+
+func TestCreateBackupVSCDeletionPolicy(t *testing.T) {
+	tests := []struct {
+		name           string
+		sourcePolicy   snapshotv1api.DeletionPolicy
+		expectedPolicy snapshotv1api.DeletionPolicy
+	}{
+		{
+			name:           "Delete source policy uses Delete",
+			sourcePolicy:   snapshotv1api.VolumeSnapshotContentDelete,
+			expectedPolicy: snapshotv1api.VolumeSnapshotContentDelete,
+		},
+		{
+			// Data mover cleanup must delete the underlying snapshot even when
+			// the source SnapshotClass uses Retain.
+			name:           "Retain source policy is overridden with Delete",
+			sourcePolicy:   snapshotv1api.VolumeSnapshotContentRetain,
+			expectedPolicy: snapshotv1api.VolumeSnapshotContentDelete,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			handle := "fake-snapshot-handle"
+			className := "fake-snapshot-class"
+
+			sourceVSC := &snapshotv1api.VolumeSnapshotContent{
+				ObjectMeta: metav1.ObjectMeta{Name: "source-vsc"},
+				Spec: snapshotv1api.VolumeSnapshotContentSpec{
+					DeletionPolicy:          test.sourcePolicy,
+					Driver:                  "fake-driver",
+					VolumeSnapshotClassName: &className,
+				},
+				Status: &snapshotv1api.VolumeSnapshotContentStatus{
+					SnapshotHandle: &handle,
+				},
+			}
+
+			exposer := csiSnapshotExposer{
+				csiSnapshotClient: snapshotFake.NewSimpleClientset().SnapshotV1(),
+				log:               velerotest.NewLogger(),
+			}
+
+			ownerObject := corev1api.ObjectReference{
+				Name:      "fake-du",
+				Namespace: "velero",
+			}
+			vs := &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "fake-du", Namespace: "velero"},
+			}
+
+			backupVSC, err := exposer.createBackupVSC(t.Context(), ownerObject, sourceVSC, vs)
+			require.NoError(t, err)
+			assert.Equal(t, test.expectedPolicy, backupVSC.Spec.DeletionPolicy)
+			assert.Equal(t, handle, *backupVSC.Spec.Source.SnapshotHandle)
+		})
+	}
 }

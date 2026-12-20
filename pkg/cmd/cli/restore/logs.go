@@ -27,12 +27,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/client"
-	"github.com/vmware-tanzu/velero/pkg/cmd"
-	"github.com/vmware-tanzu/velero/pkg/cmd/cli"
-	"github.com/vmware-tanzu/velero/pkg/cmd/util/cacert"
-	"github.com/vmware-tanzu/velero/pkg/cmd/util/downloadrequest"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/client"
+	"github.com/velero-io/velero/pkg/cmd"
+	"github.com/velero-io/velero/pkg/cmd/cli"
+	"github.com/velero-io/velero/pkg/cmd/util/cacert"
+	"github.com/velero-io/velero/pkg/cmd/util/downloadrequest"
 )
 
 // LogsOptions holds the state for the restore logs command, mirroring
@@ -74,22 +74,29 @@ func (l *LogsOptions) Run(c *cobra.Command, f client.Factory) error {
 	}
 
 	switch restore.Status.Phase {
-	case velerov1api.RestorePhaseCompleted, velerov1api.RestorePhaseFailed, velerov1api.RestorePhasePartiallyFailed, velerov1api.RestorePhaseWaitingForPluginOperations, velerov1api.RestorePhaseWaitingForPluginOperationsPartiallyFailed:
-		// terminal and waiting for plugin operations phases, do nothing.
+	case velerov1api.RestorePhaseCompleted, velerov1api.RestorePhaseFailed, velerov1api.RestorePhasePartiallyFailed, velerov1api.RestorePhaseWaitingForPluginOperations, velerov1api.RestorePhaseWaitingForPluginOperationsPartiallyFailed, velerov1api.RestorePhaseFinalizing, velerov1api.RestorePhaseFinalizingPartiallyFailed:
+		// terminal, waiting for plugin operations and finalizing phases, do nothing.
+		// The log is uploaded before a restore enters any of the non-terminal ones.
 	default:
 		return fmt.Errorf("logs for restore %q are not available until it's finished processing, please wait "+
 			"until the restore has a phase of Completed or Failed and try again", l.RestoreName)
 	}
 
-	// Get BSL cacert if available
-	bslCACert, err := cacert.GetCACertFromRestore(context.Background(), l.Client, f.Namespace(), restore)
+	bsl, err := cacert.GetBSLFromRestore(context.Background(), l.Client, restore)
 	if err != nil {
-		// Log the error but don't fail - we can still try to download without the BSL cacert
+		// Log the error but don't fail - we can still try to download without the BSL
+		fmt.Fprintf(os.Stderr, "WARNING: Error getting BSL of restore: %v\n", err)
+	}
+	bslCACert, err := cacert.GetCACertFromBSL(context.Background(), l.Client, bsl)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "WARNING: Error getting cacert from BSL: %v\n", err)
-		bslCACert = ""
+	}
+	encryptionKey, err := cacert.GetSSECKeyFromBSL(context.Background(), l.Client, bsl)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: Error getting SSE-C key from BSL: %v\n", err)
 	}
 
-	return downloadrequest.StreamWithBSLCACert(context.Background(), l.Client, f.Namespace(), l.RestoreName, velerov1api.DownloadTargetKindRestoreLog, os.Stdout, l.Timeout, l.InsecureSkipTLSVerify, l.CaCertFile, bslCACert)
+	return downloadrequest.StreamWithBSLCACert(context.Background(), l.Client, f.Namespace(), l.RestoreName, velerov1api.DownloadTargetKindRestoreLog, os.Stdout, l.Timeout, l.InsecureSkipTLSVerify, l.CaCertFile, bslCACert, encryptionKey)
 }
 
 func (l *LogsOptions) Complete(args []string, f client.Factory) error {

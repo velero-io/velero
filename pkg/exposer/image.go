@@ -24,7 +24,7 @@ import (
 	corev1api "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/vmware-tanzu/velero/pkg/nodeagent"
+	"github.com/velero-io/velero/pkg/nodeagent"
 )
 
 const (
@@ -50,6 +50,7 @@ type inheritedPodInfo struct {
 	logFormatArgs    []string
 	dnsPolicy        corev1api.DNSPolicy
 	dnsConfig        *corev1api.PodDNSConfig
+	hostAliases      []corev1api.HostAlias
 	imagePullSecrets []corev1api.LocalObjectReference
 }
 
@@ -79,6 +80,7 @@ func getInheritedPodInfo(ctx context.Context, client kubernetes.Interface, veler
 
 	podInfo.dnsPolicy = podSpec.DNSPolicy
 	podInfo.dnsConfig = podSpec.DNSConfig
+	podInfo.hostAliases = podSpec.HostAliases
 
 	args := podSpec.Containers[0].Args
 	for i, arg := range args {

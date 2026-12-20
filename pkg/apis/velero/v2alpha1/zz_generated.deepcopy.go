@@ -123,9 +123,19 @@ func (in *DataDownloadStatus) DeepCopyInto(out *DataDownloadStatus) {
 		*out = (*in).DeepCopy()
 	}
 	out.Progress = in.Progress
+	if in.IncrementalBytes != nil {
+		in, out := &in.IncrementalBytes, &out.IncrementalBytes
+		*out = new(int64)
+		**out = **in
+	}
 	if in.AcceptedTimestamp != nil {
 		in, out := &in.AcceptedTimestamp, &out.AcceptedTimestamp
 		*out = (*in).DeepCopy()
+	}
+	if in.Activities != nil {
+		in, out := &in.Activities, &out.Activities
+		*out = make([]string, len(*in))
+		copy(*out, *in)
 	}
 }
 
@@ -283,6 +293,11 @@ func (in *DataUploadStatus) DeepCopyInto(out *DataUploadStatus) {
 	if in.AcceptedTimestamp != nil {
 		in, out := &in.AcceptedTimestamp, &out.AcceptedTimestamp
 		*out = (*in).DeepCopy()
+	}
+	if in.Activities != nil {
+		in, out := &in.Activities, &out.Activities
+		*out = make([]string, len(*in))
+		copy(*out, *in)
 	}
 }
 

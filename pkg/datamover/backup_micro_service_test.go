@@ -31,15 +31,16 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	veleroshared "github.com/vmware-tanzu/velero/pkg/apis/velero/shared"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	"github.com/vmware-tanzu/velero/pkg/datapath"
-	datapathmockes "github.com/vmware-tanzu/velero/pkg/datapath/mocks"
-	velerotest "github.com/vmware-tanzu/velero/pkg/test"
-	"github.com/vmware-tanzu/velero/pkg/uploader"
+	veleroshared "github.com/velero-io/velero/pkg/apis/velero/shared"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/datapath"
+	datapathmockes "github.com/velero-io/velero/pkg/datapath/mocks"
+	velerotest "github.com/velero-io/velero/pkg/test"
+	"github.com/velero-io/velero/pkg/uploader"
 )
 
 type backupMsTestHelper struct {
@@ -152,7 +153,7 @@ func TestOnDataUploadCompleted(t *testing.T) {
 		{
 			name:        "marshal fail",
 			marshalErr:  errors.New("fake-marshal-error"),
-			expectedErr: "Failed to marshal backup result { false { } 0 <nil>}: fake-marshal-error",
+			expectedErr: "Failed to marshal backup result { false { } 0 <nil> 0 false}: fake-marshal-error",
 		},
 		{
 			name:                "succeed",
@@ -529,6 +530,54 @@ func TestRunCancelableDataPathParentSnapshot(t *testing.T) {
 			require.NotNil(t, startParam)
 			assert.Equal(t, test.expectedParentSnapshot, startParam.ParentSnapshot)
 			assert.Equal(t, test.expectedForceFull, startParam.ForceFull)
+		})
+	}
+}
+
+func TestRunCancelableDataPathRetriesGetError(t *testing.T) {
+	for _, recover := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recover=%t", recover), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			scheme := runtime.NewScheme()
+			require.NoError(t, velerov2alpha1api.AddToScheme(scheme))
+			du := builder.ForDataUpload(velerov1api.DefaultNamespace, "test-du").
+				Phase(velerov2alpha1api.DataUploadPhaseInProgress).Result()
+			getErr := errors.New("API server unavailable")
+			calls := 0
+			fakeClient := clientFake.NewClientBuilder().WithScheme(scheme).WithObjects(du).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c kbclient.WithWatch, key kbclient.ObjectKey, obj kbclient.Object, opts ...kbclient.GetOption) error {
+						calls++
+						if calls == 1 {
+							return getErr
+						}
+						if !recover {
+							cancel()
+							return getErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).Build()
+			bs := &BackupMicroService{
+				namespace:      du.Namespace,
+				dataUploadName: du.Name,
+				client:         fakeClient,
+				logger:         velerotest.NewLogger(),
+				dataPathMgr:    datapath.NewManager(0),
+			}
+
+			_, err := bs.RunCancelableDataPath(ctx)
+			require.Equal(t, 2, calls)
+			if recover {
+				// Reaching data path creation proves the lookup recovered.
+				require.EqualError(t, err, "error to create data path: Concurrent number exceeds")
+				assert.NotErrorIs(t, err, getErr)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorIs(t, err, getErr)
+				assert.Contains(t, err.Error(), "error to get du test-du")
+			}
 		})
 	}
 }

@@ -19,7 +19,7 @@ package v2alpha1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/vmware-tanzu/velero/pkg/apis/velero/shared"
+	"github.com/velero-io/velero/pkg/apis/velero/shared"
 )
 
 // DataUploadSpec is the specification for a DataUpload.
@@ -97,6 +97,10 @@ type CSISnapshotSpec struct {
 	// Driver is the driver used by the VolumeSnapshotContent
 	// +optional
 	Driver string `json:"driver,omitempty"`
+
+	// CleanUp indicates request to clean up the volume snapshot after the backup/restore is completed.
+	// +optional
+	CleanUp bool `json:"cleanUp,omitempty"`
 }
 
 // DataUploadPhase represents the lifecycle phase of a DataUpload.
@@ -143,7 +147,7 @@ type DataUploadStatus struct {
 	// +nullable
 	DataMoverResult *map[string]string `json:"dataMoverResult,omitempty"`
 
-	// Message is a message about the DataUpload's status.
+	// Message is a message describing the DataUpload when it reaches to a terminal status.
 	// +optional
 	Message string `json:"message,omitempty"`
 
@@ -177,6 +181,10 @@ type DataUploadStatus struct {
 	// +optional
 	IncrementalBytes *int64 `json:"incrementalBytes,omitempty"`
 
+	// SourceSize holds the total size of the source volume.
+	// +optional
+	SourceSize int64 `json:"sourceSize,omitempty"`
+
 	// Node is name of the node where the DataUpload is processed.
 	// +optional
 	Node string `json:"node,omitempty"`
@@ -194,6 +202,14 @@ type DataUploadStatus struct {
 	// +optional
 	// +nullable
 	AcceptedTimestamp *metav1.Time `json:"acceptedTimestamp,omitempty"`
+
+	// FallbackFull indicates whether the incremental backup has fallen back to full backup
+	FallbackFull bool `json:"fallbackFull,omitempty"`
+
+	// Activities contains one or more messages about what have been done for this DataUpload.
+	// +optional
+	// +nullable
+	Activities []string `json:"activities,omitempty"`
 }
 
 // TODO(2.0) After converting all resources to use the runttime-controller client,

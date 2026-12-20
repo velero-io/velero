@@ -37,27 +37,27 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/internal/credentials"
-	"github.com/vmware-tanzu/velero/internal/delete"
-	"github.com/vmware-tanzu/velero/internal/volume"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	"github.com/vmware-tanzu/velero/pkg/constant"
-	"github.com/vmware-tanzu/velero/pkg/discovery"
-	"github.com/vmware-tanzu/velero/pkg/label"
-	"github.com/vmware-tanzu/velero/pkg/metrics"
-	"github.com/vmware-tanzu/velero/pkg/persistence"
-	"github.com/vmware-tanzu/velero/pkg/plugin/clientmgmt"
-	vsv1 "github.com/vmware-tanzu/velero/pkg/plugin/velero/volumesnapshotter/v1"
-	"github.com/vmware-tanzu/velero/pkg/podvolume"
-	"github.com/vmware-tanzu/velero/pkg/repository"
-	repomanager "github.com/vmware-tanzu/velero/pkg/repository/manager"
-	repotypes "github.com/vmware-tanzu/velero/pkg/repository/types"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
-	"github.com/vmware-tanzu/velero/pkg/util/csi"
-	"github.com/vmware-tanzu/velero/pkg/util/filesystem"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
-	veleroutil "github.com/vmware-tanzu/velero/pkg/util/velero"
+	"github.com/velero-io/velero/internal/credentials"
+	"github.com/velero-io/velero/internal/delete"
+	"github.com/velero-io/velero/internal/volume"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	"github.com/velero-io/velero/pkg/constant"
+	"github.com/velero-io/velero/pkg/discovery"
+	"github.com/velero-io/velero/pkg/label"
+	"github.com/velero-io/velero/pkg/metrics"
+	"github.com/velero-io/velero/pkg/persistence"
+	"github.com/velero-io/velero/pkg/plugin/clientmgmt"
+	vsv1 "github.com/velero-io/velero/pkg/plugin/velero/volumesnapshotter/v1"
+	"github.com/velero-io/velero/pkg/podvolume"
+	"github.com/velero-io/velero/pkg/repository"
+	repomanager "github.com/velero-io/velero/pkg/repository/manager"
+	repotypes "github.com/velero-io/velero/pkg/repository/types"
+	"github.com/velero-io/velero/pkg/util/boolptr"
+	"github.com/velero-io/velero/pkg/util/csi"
+	"github.com/velero-io/velero/pkg/util/filesystem"
+	"github.com/velero-io/velero/pkg/util/kube"
+	veleroutil "github.com/velero-io/velero/pkg/util/velero"
 )
 
 const (
@@ -66,6 +66,10 @@ const (
 
 type backupDeletionReconciler struct {
 	client.Client
+	// crClient is not limited to the Velero namespace like the controller
+	// manager's cached client, so it can reach the CSI VolumeSnapshots that
+	// a backup created in the workload namespaces.
+	crClient          client.Client
 	logger            logrus.FieldLogger
 	backupTracker     BackupTracker
 	repoMgr           repomanager.Manager
@@ -82,6 +86,7 @@ type backupDeletionReconciler struct {
 func NewBackupDeletionReconciler(
 	logger logrus.FieldLogger,
 	client client.Client,
+	crClient client.Client,
 	backupTracker BackupTracker,
 	repoMgr repomanager.Manager,
 	metrics *metrics.ServerMetrics,
@@ -93,6 +98,7 @@ func NewBackupDeletionReconciler(
 ) *backupDeletionReconciler {
 	return &backupDeletionReconciler{
 		Client:            client,
+		crClient:          crClient,
 		logger:            logger,
 		backupTracker:     backupTracker,
 		repoMgr:           repoMgr,
@@ -183,10 +189,9 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	} else if err != nil {
 		return ctrl.Result{}, errors.Wrap(err, "error getting backup")
 	}
-
 	// Don't allow deleting backups in read-only storage locations
 	location := &velerov1api.BackupStorageLocation{}
-	if err := r.Get(context.Background(), client.ObjectKey{
+	if err := r.Get(ctx, client.ObjectKey{
 		Namespace: backup.Namespace,
 		Name:      backup.Spec.StorageLocation,
 	}, location); err != nil {
@@ -205,6 +210,10 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if !veleroutil.BSLIsAvailable(*location) {
 		err := r.patchDeleteBackupRequestWithError(ctx, dbr, fmt.Errorf("cannot delete backup because backup storage location %s is currently in Unavailable state", location.Name))
 		return ctrl.Result{}, err
+	}
+
+	if err := podvolume.ValidateBackupUploadersIfAny(ctx, r.Client, backup); err != nil {
+		return ctrl.Result{}, r.patchDeleteBackupRequestWithError(ctx, dbr, err)
 	}
 
 	// if the request object has no labels defined, initialize an empty map since
@@ -301,6 +310,12 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 	}
 
+	// VGS/VGSC resources are not stored in the Backup tarball, so clean them
+	// independently of whether DeleteItemActions used the tarball.
+	if err := csi.CleanupBackupVolumeGroupSnapshots(ctx, backup, r.Client, log); err != nil {
+		log.WithError(err).Warn("Could not clean up VolumeGroupSnapshots")
+	}
+
 	if backupStore != nil {
 		log.Info("Removing PV snapshots")
 
@@ -315,7 +330,7 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				volumeSnapshotter, ok := volumeSnapshotters[snapshot.Spec.Location]
 				if !ok {
 					if volumeSnapshotter, err = r.volumeSnapshottersForVSL(ctx, backup.Namespace, snapshot.Spec.Location, pluginManager); err != nil {
-						errs = append(errs, err.Error())
+						errs = append(errs, errors.Wrapf(err, "error getting volume snapshotter for location %q", snapshot.Spec.Location).Error())
 						continue
 					}
 					volumeSnapshotters[snapshot.Spec.Location] = volumeSnapshotter
@@ -334,7 +349,7 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	log.Info("Removing pod volume snapshots")
 	if deleteErrs := r.deletePodVolumeSnapshots(ctx, backup); len(deleteErrs) > 0 {
 		for _, err := range deleteErrs {
-			errs = append(errs, err.Error())
+			errs = append(errs, errors.Wrap(err, "error deleting pod volume snapshots").Error())
 		}
 	}
 
@@ -342,7 +357,7 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		log.Info("Removing snapshot data by data mover")
 		if deleteErrs := r.deleteMovedSnapshots(ctx, backup); len(deleteErrs) > 0 {
 			for _, err := range deleteErrs {
-				errs = append(errs, err.Error())
+				errs = append(errs, errors.Wrap(err, "error deleting moved snapshot data").Error())
 			}
 		}
 		duList := &velerov2alpha1.DataUploadList{}
@@ -354,12 +369,12 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			}),
 		}); err != nil {
 			log.WithError(err).Error("Error listing datauploads")
-			errs = append(errs, err.Error())
+			errs = append(errs, errors.Wrap(err, "error listing datauploads for backup").Error())
 		} else {
 			for i := range duList.Items {
 				du := duList.Items[i]
 				if err := r.Delete(ctx, &du); err != nil {
-					errs = append(errs, err.Error())
+					errs = append(errs, errors.Wrapf(err, "error deleting dataupload %q", du.Name).Error())
 				}
 			}
 		}
@@ -368,7 +383,7 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if backupStore != nil && len(errs) == 0 {
 		log.Info("Removing backup from backup storage")
 		if err := backupStore.DeleteBackup(backup.Name); err != nil {
-			errs = append(errs, err.Error())
+			errs = append(errs, errors.Wrap(err, "error removing backup from backup storage").Error())
 		}
 	} else if len(errs) > 0 {
 		log.Info("Skipping removal of backup from backup storage due to previous errors")
@@ -525,7 +540,7 @@ func (r *backupDeletionReconciler) deleteExistingDeletionRequests(ctx context.Co
 // when it's running, e.g. due to velero pod restart, and the backup.tar is failed to be downloaded from storage.
 func (r *backupDeletionReconciler) deleteCSIVolumeSnapshotsIfAny(ctx context.Context, backup *velerov1api.Backup, log logrus.FieldLogger) {
 	vsList := snapshotv1api.VolumeSnapshotList{}
-	if err := r.Client.List(ctx, &vsList, &client.ListOptions{
+	if err := r.crClient.List(ctx, &vsList, &client.ListOptions{
 		LabelSelector: labels.SelectorFromSet(map[string]string{
 			velerov1api.BackupNameLabel: label.GetValidName(backup.Name),
 		}),
@@ -535,8 +550,28 @@ func (r *backupDeletionReconciler) deleteCSIVolumeSnapshotsIfAny(ctx context.Con
 	}
 	for _, item := range vsList.Items {
 		vs := item
-		csi.CleanupVolumeSnapshot(ctx, &vs, r.Client, log)
+		if !volumeSnapshotOwnedByBackup(&vs, backup) {
+			log.Debugf("Skipping VolumeSnapshot %s/%s: not owned by backup %s/%s (uid %s)",
+				vs.Namespace, vs.Name, backup.Namespace, backup.Name, backup.UID)
+			continue
+		}
+		csi.CleanupVolumeSnapshot(ctx, &vs, r.crClient, log)
 	}
+}
+
+// volumeSnapshotOwnedByBackup reports whether a VolumeSnapshot carrying the
+// backup's name label can be proven to belong to this backup. Backup names
+// are only unique within a Velero namespace, so another Velero installation
+// may have a same-named backup whose snapshots must not be touched.
+// VolumeSnapshots without a backup UID label (created by older Velero
+// versions) are only accepted in the backup's own namespace, which is the
+// scope the cleanup was limited to before it could reach workload namespaces.
+func volumeSnapshotOwnedByBackup(vs *snapshotv1api.VolumeSnapshot, backup *velerov1api.Backup) bool {
+	uid, hasUID := vs.Labels[velerov1api.BackupUIDLabel]
+	if hasUID {
+		return backup.UID != "" && uid == string(backup.UID)
+	}
+	return vs.Namespace == backup.Namespace
 }
 
 func (r *backupDeletionReconciler) deletePodVolumeSnapshots(ctx context.Context, backup *velerov1api.Backup) []error {
@@ -631,7 +666,7 @@ func (r *backupDeletionReconciler) patchDeleteBackupRequest(ctx context.Context,
 func (r *backupDeletionReconciler) patchDeleteBackupRequestWithError(ctx context.Context, req *velerov1api.DeleteBackupRequest, err error) error {
 	_, err = r.patchDeleteBackupRequest(ctx, req, func(r *velerov1api.DeleteBackupRequest) {
 		r.Status.Phase = velerov1api.DeleteBackupRequestPhaseProcessed
-		r.Status.Errors = []string{err.Error()}
+		r.Status.Errors = []string{errors.WithMessage(err, "backup deletion failed").Error()}
 	})
 	return err
 }
@@ -726,9 +761,11 @@ func isTarballNotFoundError(err error) bool {
 	//   - "nosuchkey":                    AWS S3
 	//   - "blobnotfound":                 Azure Blob Storage
 	//   - "objectnotexist":               GCS
+	//   - "doesn't exist":                GCS
 	return strings.Contains(msg, "not found") ||
 		strings.Contains(msg, "does not exist") ||
 		strings.Contains(msg, "nosuchkey") ||
 		strings.Contains(msg, "blobnotfound") ||
-		strings.Contains(msg, "objectnotexist")
+		strings.Contains(msg, "objectnotexist") ||
+		strings.Contains(msg, "doesn't exist")
 }

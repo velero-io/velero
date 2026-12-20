@@ -22,16 +22,18 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/vmware-tanzu/velero/internal/resourcepolicies"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
-	"github.com/vmware-tanzu/velero/pkg/util/collections"
+	"github.com/velero-io/velero/internal/resourcepolicies"
+	"github.com/velero-io/velero/pkg/util/boolptr"
+	"github.com/velero-io/velero/pkg/util/collections"
 
 	"github.com/cockroachdb/errors"
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -44,29 +46,29 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/dynamic"
-	k8sfake "k8s.io/client-go/kubernetes/fake"
 	kubetesting "k8s.io/client-go/testing"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/internal/volume"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/archive"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	"github.com/vmware-tanzu/velero/pkg/client"
-	"github.com/vmware-tanzu/velero/pkg/discovery"
-	"github.com/vmware-tanzu/velero/pkg/features"
-	"github.com/vmware-tanzu/velero/pkg/itemoperation"
-	"github.com/vmware-tanzu/velero/pkg/kuberesource"
-	"github.com/vmware-tanzu/velero/pkg/plugin/velero"
-	riav2 "github.com/vmware-tanzu/velero/pkg/plugin/velero/restoreitemaction/v2"
-	vsv1 "github.com/vmware-tanzu/velero/pkg/plugin/velero/volumesnapshotter/v1"
-	"github.com/vmware-tanzu/velero/pkg/podvolume"
-	uploadermocks "github.com/vmware-tanzu/velero/pkg/podvolume/mocks"
-	riav1 "github.com/vmware-tanzu/velero/pkg/restore/actions"
-	"github.com/vmware-tanzu/velero/pkg/test"
-	"github.com/vmware-tanzu/velero/pkg/types"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
-	kubeutil "github.com/vmware-tanzu/velero/pkg/util/kube"
-	. "github.com/vmware-tanzu/velero/pkg/util/results"
+	"github.com/velero-io/velero/internal/volume"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/archive"
+	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/client"
+	"github.com/velero-io/velero/pkg/discovery"
+	"github.com/velero-io/velero/pkg/features"
+	"github.com/velero-io/velero/pkg/itemoperation"
+	"github.com/velero-io/velero/pkg/kuberesource"
+	"github.com/velero-io/velero/pkg/plugin/velero"
+	riav2 "github.com/velero-io/velero/pkg/plugin/velero/restoreitemaction/v2"
+	vsv1 "github.com/velero-io/velero/pkg/plugin/velero/volumesnapshotter/v1"
+	"github.com/velero-io/velero/pkg/podvolume"
+	uploadermocks "github.com/velero-io/velero/pkg/podvolume/mocks"
+	riav1 "github.com/velero-io/velero/pkg/restore/actions"
+	"github.com/velero-io/velero/pkg/test"
+	"github.com/velero-io/velero/pkg/types"
+	"github.com/velero-io/velero/pkg/util/kube"
+	kubeutil "github.com/velero-io/velero/pkg/util/kube"
+	. "github.com/velero-io/velero/pkg/util/results"
 )
 
 func TestRestorePVWithVolumeInfo(t *testing.T) {
@@ -118,7 +120,7 @@ func TestRestorePVWithVolumeInfo(t *testing.T) {
 				"pv-1": {
 					BackupMethod: volume.PodVolumeBackup,
 					PVName:       "pv-1",
-					PVBInfo: &volume.PodVolumeInfo{
+					PVBInfo: &volume.PodVolumeBackupInfo{
 						SnapshotHandle: "testSnapshotHandle",
 						Size:           100,
 						NodeName:       "testNode",
@@ -173,7 +175,7 @@ func TestRestorePVWithVolumeInfo(t *testing.T) {
 					CSISnapshotInfo: &volume.CSISnapshotInfo{
 						Driver: "pd.csi.storage.gke.io",
 					},
-					SnapshotDataMovementInfo: &volume.SnapshotDataMovementInfo{
+					SnapshotDataMovementInfo: &volume.BackupSnapshotDataMovementInfo{
 						DataMover: "velero",
 					},
 				},
@@ -450,6 +452,99 @@ func TestRestoreResourceFiltering(t *testing.T) {
 			want: map[*test.APIResource][]string{
 				test.Pods():        {"ns-1/pod-1"},
 				test.Deployments(): {"ns-2/deploy-2"},
+				test.PVs():         {"/pv-1"},
+			},
+		},
+		{
+			name: "notin label selector excludes matching resources",
+			restore: defaultRestore().LabelSelector(&metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "pr-label", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"1"}},
+			}}).Result(),
+			backup: defaultBackup().Result(),
+			tarball: test.NewTarWriter(t).
+				AddItems("pods",
+					builder.ForPod("ns-1", "pod-1").ObjectMeta(builder.WithLabels("pr-label", "1")).Result(),
+					builder.ForPod("ns-2", "pod-2").Result(),
+				).
+				AddItems("deployments.apps",
+					builder.ForDeployment("ns-1", "deploy-1").Result(),
+					builder.ForDeployment("ns-2", "deploy-2").ObjectMeta(builder.WithLabels("pr-label", "1")).Result(),
+				).
+				AddItems("persistentvolumes",
+					builder.ForPersistentVolume("pv-1").ObjectMeta(builder.WithLabels("pr-label", "1")).Result(),
+					builder.ForPersistentVolume("pv-2").ObjectMeta(builder.WithLabels("pr-label", "2")).Result(),
+				).
+				Done(),
+			apiResources: []*test.APIResource{
+				test.Pods(),
+				test.Deployments(),
+				test.PVs(),
+			},
+			want: map[*test.APIResource][]string{
+				test.Pods():        {"ns-2/pod-2"},
+				test.Deployments(): {"ns-1/deploy-1"},
+				test.PVs():         {"/pv-2"},
+			},
+		},
+		{
+			name: "in label selector only restores matching resources",
+			restore: defaultRestore().LabelSelector(&metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "pr-label", Operator: metav1.LabelSelectorOpIn, Values: []string{"1", "2"}},
+			}}).Result(),
+			backup: defaultBackup().Result(),
+			tarball: test.NewTarWriter(t).
+				AddItems("pods",
+					builder.ForPod("ns-1", "pod-1").ObjectMeta(builder.WithLabels("pr-label", "1")).Result(),
+					builder.ForPod("ns-2", "pod-2").ObjectMeta(builder.WithLabels("pr-label", "3")).Result(),
+				).
+				AddItems("deployments.apps",
+					builder.ForDeployment("ns-1", "deploy-1").Result(),
+					builder.ForDeployment("ns-2", "deploy-2").ObjectMeta(builder.WithLabels("pr-label", "2")).Result(),
+				).
+				AddItems("persistentvolumes",
+					builder.ForPersistentVolume("pv-1").ObjectMeta(builder.WithLabels("pr-label", "2")).Result(),
+					builder.ForPersistentVolume("pv-2").Result(),
+				).
+				Done(),
+			apiResources: []*test.APIResource{
+				test.Pods(),
+				test.Deployments(),
+				test.PVs(),
+			},
+			want: map[*test.APIResource][]string{
+				test.Pods():        {"ns-1/pod-1"},
+				test.Deployments(): {"ns-2/deploy-2"},
+				test.PVs():         {"/pv-1"},
+			},
+		},
+		{
+			name: "doesnotexist label selector only restores resources without the label key",
+			restore: defaultRestore().LabelSelector(&metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "pr-label", Operator: metav1.LabelSelectorOpDoesNotExist},
+			}}).Result(),
+			backup: defaultBackup().Result(),
+			tarball: test.NewTarWriter(t).
+				AddItems("pods",
+					builder.ForPod("ns-1", "pod-1").ObjectMeta(builder.WithLabels("pr-label", "1")).Result(),
+					builder.ForPod("ns-2", "pod-2").Result(),
+				).
+				AddItems("deployments.apps",
+					builder.ForDeployment("ns-1", "deploy-1").Result(),
+					builder.ForDeployment("ns-2", "deploy-2").ObjectMeta(builder.WithLabels("pr-label", "2")).Result(),
+				).
+				AddItems("persistentvolumes",
+					builder.ForPersistentVolume("pv-1").ObjectMeta(builder.WithLabels("other-label", "x")).Result(),
+					builder.ForPersistentVolume("pv-2").ObjectMeta(builder.WithLabels("pr-label", "1")).Result(),
+				).
+				Done(),
+			apiResources: []*test.APIResource{
+				test.Pods(),
+				test.Deployments(),
+				test.PVs(),
+			},
+			want: map[*test.APIResource][]string{
+				test.Pods():        {"ns-2/pod-2"},
+				test.Deployments(): {"ns-1/deploy-1"},
 				test.PVs():         {"/pv-1"},
 			},
 		},
@@ -817,13 +912,14 @@ func TestRestoreResourceFiltering(t *testing.T) {
 
 func TestRestoreMustHaveResourceNamespaceEnforcement(t *testing.T) {
 	tests := []struct {
-		name         string
-		restore      *velerov1api.Restore
-		backup       *velerov1api.Backup
-		apiResources []*test.APIResource
-		tarball      io.Reader
-		want         map[*test.APIResource][]string
-		expectError  bool
+		name             string
+		restore          *velerov1api.Restore
+		backup           *velerov1api.Backup
+		apiResources     []*test.APIResource
+		tarball          io.Reader
+		want             map[*test.APIResource][]string
+		wantNoNamespaces []string
+		expectError      bool
 	}{
 		{
 			name:    "resourceMustHave item in velero namespace is restored",
@@ -843,7 +939,7 @@ func TestRestoreMustHaveResourceNamespaceEnforcement(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name:    "resourceMustHave item outside velero namespace is rejected and produces error",
+			name:    "resourceMustHave item outside velero namespace is restored into velero namespace",
 			restore: defaultRestore().IncludedNamespaces("app-foo").Result(),
 			backup:  defaultBackup().Result(),
 			tarball: test.NewTarWriter(t).
@@ -855,9 +951,46 @@ func TestRestoreMustHaveResourceNamespaceEnforcement(t *testing.T) {
 				test.DataUploads(),
 			},
 			want: map[*test.APIResource][]string{
-				test.DataUploads(): {},
+				test.DataUploads(): {"velero/du-2"},
 			},
-			expectError: true,
+			wantNoNamespaces: []string{"attacker-ns"},
+			expectError:      false,
+		},
+		{
+			name:    "resourceMustHave item from a backup taken by velero in another namespace is restored into velero namespace",
+			restore: builder.ForRestore("velero-b", "restore-1").Backup("backup-1").IncludedNamespaces("app-foo").Result(),
+			backup:  defaultBackup().Result(),
+			tarball: test.NewTarWriter(t).
+				AddItems("datauploads.velero.io",
+					builder.ForDataUpload("velero", "du-1").Result(),
+				).
+				Done(),
+			apiResources: []*test.APIResource{
+				test.DataUploads(),
+			},
+			want: map[*test.APIResource][]string{
+				test.DataUploads(): {"velero-b/du-1"},
+			},
+			wantNoNamespaces: []string{"velero"},
+			expectError:      false,
+		},
+		{
+			name:    "resourceMustHave item ignores namespace mappings and is restored into velero namespace",
+			restore: defaultRestore().NamespaceMappings("velero", "mapped-ns").Result(),
+			backup:  defaultBackup().Result(),
+			tarball: test.NewTarWriter(t).
+				AddItems("datauploads.velero.io",
+					builder.ForDataUpload("velero", "du-1").Result(),
+				).
+				Done(),
+			apiResources: []*test.APIResource{
+				test.DataUploads(),
+			},
+			want: map[*test.APIResource][]string{
+				test.DataUploads(): {"velero/du-1"},
+			},
+			wantNoNamespaces: []string{"mapped-ns"},
+			expectError:      false,
 		},
 	}
 
@@ -892,8 +1025,108 @@ func TestRestoreMustHaveResourceNamespaceEnforcement(t *testing.T) {
 				assert.True(t, errs.IsEmpty(), "expected no errors but got %v", errs)
 			}
 			assertAPIContents(t, h, tc.want)
+
+			for _, ns := range tc.wantNoNamespaces {
+				_, err := h.KubeClient.CoreV1().Namespaces().Get(t.Context(), ns, metav1.GetOptions{})
+				assert.True(t, apierrors.IsNotFound(err), "expected namespace %q not to be created, got err: %v", ns, err)
+			}
 		})
 	}
+}
+
+// TestRestoreDataUploadResultInVeleroNamespace verifies that a DataUpload backed up by velero
+// installed in another namespace is turned into a DataUploadResult ConfigMap in the namespace
+// of the restoring velero, which is where the CSI PVC restore action looks for it.
+func TestRestoreDataUploadResultInVeleroNamespace(t *testing.T) {
+	h := newHarness(t)
+	h.DiscoveryClient.WithAPIResource(test.DataUploads())
+	h.DiscoveryClient.WithAPIResource(test.Pods())
+	require.NoError(t, h.discoveryHelper.Refresh())
+
+	require.NoError(t, h.restorer.kbClient.Create(t.Context(),
+		builder.ForBackup("velero-b", "backup-1").StorageLocation("default").Result()))
+
+	dataUploadAction := riav1.NewDataUploadRetrieveAction(h.log, h.restorer.kbClient)
+	selector, err := dataUploadAction.AppliesTo()
+	require.NoError(t, err)
+	// The restore deletes the DataUploadResult ConfigMaps when it finishes, so list them right after the action runs.
+	cmList := new(corev1api.ConfigMapList)
+	action := &pluggableAction{
+		selector: selector,
+		executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+			output, err := dataUploadAction.Execute(input)
+			assert.NoError(t, h.restorer.kbClient.List(t.Context(), cmList, crclient.MatchingLabels{
+				velerov1api.RestoreUIDLabel:       "restore-uid",
+				velerov1api.PVCNamespaceNameLabel: "app.pvc-1",
+				velerov1api.ResourceUsageLabel:    string(velerov1api.VeleroResourceUsageDataUploadResult),
+			}))
+			return output, err
+		},
+	}
+
+	data := &Request{
+		Log: h.log,
+		Restore: builder.ForRestore("velero-b", "restore-1").
+			ObjectMeta(builder.WithUID("restore-uid")).
+			Backup("backup-1").
+			IncludedNamespaces("app").
+			Result(),
+		Backup: defaultBackup().Result(),
+		BackupReader: test.NewTarWriter(t).
+			AddItems("pods", builder.ForPod("app", "pod-1").Result()).
+			AddItems("datauploads.velero.io",
+				builder.ForDataUpload("velero", "du-1").SourceNamespace("app").SourcePVC("pvc-1").Result(),
+			).
+			Done(),
+	}
+	_, errs := h.restorer.Restore(data, []riav2.RestoreItemAction{action}, nil)
+	require.True(t, errs.IsEmpty(), "expected no errors but got %v", errs)
+
+	require.Len(t, cmList.Items, 1)
+	assert.Equal(t, "velero-b", cmList.Items[0].Namespace)
+
+	_, err = h.KubeClient.CoreV1().Namespaces().Get(t.Context(), "velero", metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "expected namespace %q not to be created, got err: %v", "velero", err)
+}
+
+// TestRestoreMustHaveAdditionalItemInVeleroNamespace verifies that a resourceMustHave item returned as an
+// additional item by a restore item action is restored into the namespace of the restoring velero, the same as
+// when the item is restored from the backup contents, and that its namespace in the backup is not created.
+func TestRestoreMustHaveAdditionalItemInVeleroNamespace(t *testing.T) {
+	h := newHarness(t)
+	h.DiscoveryClient.WithAPIResource(test.DataUploads())
+	h.DiscoveryClient.WithAPIResource(test.Pods())
+	require.NoError(t, h.discoveryHelper.Refresh())
+
+	action := &pluggableAction{
+		selector: velero.ResourceSelector{IncludedResources: []string{"pods"}},
+		executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+			return &velero.RestoreItemActionExecuteOutput{
+				UpdatedItem: input.Item,
+				AdditionalItems: []velero.ResourceIdentifier{
+					{GroupResource: schema.GroupResource{Group: "velero.io", Resource: "datauploads"}, Namespace: "velero", Name: "du-1"},
+				},
+			}, nil
+		},
+	}
+
+	data := &Request{
+		Log:     h.log,
+		Restore: builder.ForRestore("velero-b", "restore-1").Backup("backup-1").IncludedNamespaces("app").Result(),
+		Backup:  defaultBackup().Result(),
+		BackupReader: test.NewTarWriter(t).
+			AddItems("pods", builder.ForPod("app", "pod-1").Result()).
+			AddItems("datauploads.velero.io", builder.ForDataUpload("velero", "du-1").Result()).
+			Done(),
+	}
+	_, errs := h.restorer.Restore(data, []riav2.RestoreItemAction{action}, nil)
+	require.True(t, errs.IsEmpty(), "expected no errors but got %v", errs)
+
+	assertAPIContents(t, h, map[*test.APIResource][]string{
+		test.DataUploads(): {"velero-b/du-1"},
+	})
+	_, err := h.KubeClient.CoreV1().Namespaces().Get(t.Context(), "velero", metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "expected namespace %q not to be created, got err: %v", "velero", err)
 }
 
 // TestRestoreNamespaceMapping runs restores with namespace mappings specified,
@@ -2894,11 +3127,9 @@ func TestRestoreInplaceSelectedNodeCarrierAnnotation(t *testing.T) {
 				// action proves the carrier survives the real strip regardless of action order.
 				&pluggableAction{
 					executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
-						clientset := k8sfake.NewSimpleClientset()
 						return riav1.NewPVCAction(
 							h.log,
-							clientset.CoreV1().ConfigMaps("velero"),
-							clientset.CoreV1().Nodes(),
+							nil,
 						).Execute(input)
 					},
 				},
@@ -4246,6 +4477,191 @@ func TestRestoreWithPodVolume(t *testing.T) {
 	}
 }
 
+// TestRestoreInplaceExistingPodWithPodVolumeBackups verifies that an in-place
+// restore reports an error when the backed-up pod has PodVolumeBackups to
+// restore but already exists in the cluster: the PodVolumeRestores are never
+// created for an existing pod, so the volume data restore must not be skipped
+// silently. A regular restore keeps the plain "already exists" warning.
+func TestRestoreInplaceExistingPodWithPodVolumeBackups(t *testing.T) {
+	pvbs := []*velerov1api.PodVolumeBackup{
+		builder.ForPodVolumeBackup("velero", "pvb-1").PodName("pod-1").PodNamespace("ns-1").Volume("data").SnapshotID("foo").Result(),
+	}
+	backedUpPod := builder.ForPod("ns-1", "pod-1").
+		Volumes(builder.ForVolume("data").PersistentVolumeClaimSource("pvc-1").Result()).
+		Result()
+	existingPod := backedUpPod.DeepCopy()
+	existingPod.Spec.NodeName = "node-1"
+
+	tests := []struct {
+		name         string
+		restore      *velerov1api.Restore
+		pvbs         []*velerov1api.PodVolumeBackup
+		wantErrs     bool
+		wantWarnings bool
+		wantPVBSkip  bool
+	}{
+		{
+			name:     "in-place restore with an existing pod consuming the backed-up volumes fails the pre-flight check",
+			restore:  defaultRestore().ExistingVolumeDataPolicy(string(velerov1api.VolumeDataPolicyTypeFull)).Result(),
+			pvbs:     pvbs,
+			wantErrs: true,
+		},
+		{
+			name:     "in-place restore with existingResourcePolicy=update and an existing pod still fails the pre-flight check",
+			restore:  defaultRestore().ExistingVolumeDataPolicy(string(velerov1api.VolumeDataPolicyTypeFull)).ExistingResourcePolicy(string(velerov1api.ResourcePolicyTypeUpdate)).Result(),
+			pvbs:     pvbs,
+			wantErrs: true,
+		},
+		{
+			name:         "in-place restore with an existing pod without PodVolumeBackups only warns",
+			restore:      defaultRestore().ExistingVolumeDataPolicy(string(velerov1api.VolumeDataPolicyTypeIncremental)).Result(),
+			pvbs:         nil,
+			wantWarnings: true,
+		},
+		{
+			name:         "regular restore with an existing pod warns that the PodVolumeBackups are not restored",
+			restore:      defaultRestore().Result(),
+			pvbs:         pvbs,
+			wantWarnings: true,
+			wantPVBSkip:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			restorer := new(uploadermocks.Restorer)
+			defer restorer.AssertExpectations(t)
+			h.restorer.podVolumeRestorerFactory = &fakePodVolumeRestorerFactory{restorer: restorer}
+
+			h.AddItems(t, test.Pods(existingPod))
+
+			tarball := test.NewTarWriter(t)
+			tarball.AddItems("pods", backedUpPod)
+
+			warnings, errs := h.restorer.Restore(
+				&Request{
+					Log:              h.log,
+					Restore:          tc.restore,
+					Backup:           defaultBackup().Result(),
+					PodVolumeBackups: tc.pvbs,
+					BackupReader:     tarball.Done(),
+				},
+				nil,
+				nil,
+			)
+
+			if tc.wantErrs {
+				require.Len(t, errs.Namespaces["ns-1"], 1)
+				assert.Contains(t, errs.Namespaces["ns-1"][0], "in-place restore pre-flight check failed")
+				assert.Contains(t, errs.Namespaces["ns-1"][0], "pod ns-1/pod-1 already exists")
+				// The restore of the pod stops at the pre-flight failure.
+				assert.Empty(t, warnings.Namespaces)
+			} else {
+				assert.Empty(t, errs.Namespaces)
+			}
+			if tc.wantPVBSkip {
+				require.Len(t, warnings.Namespaces["ns-1"], 2)
+				assert.Contains(t, warnings.Namespaces["ns-1"][0], "PodVolumeBackups will not be restored")
+				assert.Contains(t, warnings.Namespaces["ns-1"][1], "already exists")
+			} else if tc.wantWarnings {
+				require.Len(t, warnings.Namespaces["ns-1"], 1)
+				assert.Contains(t, warnings.Namespaces["ns-1"][0], "already exists")
+			}
+		})
+	}
+}
+
+// TestRestoreExistingPVCWithSnapshot verifies that restoring onto an existing
+// PVC whose volume was backed up by a snapshot warns that the volume data is
+// not restored, while volumes restored through PodVolumeRestores do not.
+func TestRestoreExistingPVCWithSnapshot(t *testing.T) {
+	info := func(method volume.Method, moved bool) map[string]volume.BackupVolumeInfo {
+		return map[string]volume.BackupVolumeInfo{
+			"pv-1": {PVCNamespace: "ns-1", PVCName: "pvc-1", PVName: "pv-1", BackupMethod: method, SnapshotDataMoved: moved},
+		}
+	}
+	inplace := defaultRestore().ExistingVolumeDataPolicy(string(velerov1api.VolumeDataPolicyTypeFull)).Result()
+
+	tests := []struct {
+		name        string
+		restore     *velerov1api.Restore
+		volumeInfos map[string]volume.BackupVolumeInfo
+		wantWarning bool
+	}{
+		{"CSI snapshot without data move", defaultRestore().Result(), info(volume.CSISnapshot, false), true},
+		{"CSI snapshot without data move, in-place", inplace, info(volume.CSISnapshot, false), true},
+		{"CSI snapshot with data move", defaultRestore().Result(), info(volume.CSISnapshot, true), true},
+		{"native snapshot", defaultRestore().Result(), info(volume.NativeSnapshot, false), false},
+		{"pod volume backup, in-place", inplace, info(volume.PodVolumeBackup, false), false},
+		{"no backup volume info", defaultRestore().Result(), nil, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+
+			existing := builder.ForPersistentVolumeClaim("ns-1", "pvc-1").VolumeName("pv-1").StorageClass("changed").Result()
+			h.AddItems(t, test.PVCs(existing))
+
+			warnings, errs := h.restorer.Restore(
+				&Request{
+					Log:     h.log,
+					Restore: tc.restore,
+					Backup:  defaultBackup().Result(),
+					BackupReader: test.NewTarWriter(t).
+						AddItems("persistentvolumeclaims", builder.ForPersistentVolumeClaim("ns-1", "pvc-1").VolumeName("pv-1").Result()).
+						Done(),
+					BackupVolumeInfoMap: tc.volumeInfos,
+				},
+				nil,
+				nil,
+			)
+
+			assert.Empty(t, errs.Namespaces)
+			if tc.wantWarning {
+				require.Len(t, warnings.Namespaces["ns-1"], 2)
+				assert.Contains(t, warnings.Namespaces["ns-1"][0], "its backed-up volume data will not be restored to it")
+			} else {
+				require.Len(t, warnings.Namespaces["ns-1"], 1)
+			}
+			assert.Contains(t, warnings.Namespaces["ns-1"][len(warnings.Namespaces["ns-1"])-1], "already exists")
+		})
+	}
+}
+
+// TestRestoreExistingPVWithNativeSnapshot verifies that restoring onto an existing
+// PV whose volume was backed up by a native snapshot warns that the volume data is
+// not restored.
+func TestRestoreExistingPVWithNativeSnapshot(t *testing.T) {
+	h := newHarness(t)
+
+	existing := builder.ForPersistentVolume("pv-1").ReclaimPolicy(corev1api.PersistentVolumeReclaimRetain).StorageClass("changed").Result()
+	h.AddItems(t, test.PVs(existing))
+
+	warnings, errs := h.restorer.Restore(
+		&Request{
+			Log:     h.log,
+			Restore: defaultRestore().Result(),
+			Backup:  defaultBackup().Result(),
+			BackupReader: test.NewTarWriter(t).
+				AddItems("persistentvolumes", builder.ForPersistentVolume("pv-1").ReclaimPolicy(corev1api.PersistentVolumeReclaimRetain).Result()).
+				Done(),
+			BackupVolumeInfoMap: map[string]volume.BackupVolumeInfo{
+				"pv-1": {PVName: "pv-1", BackupMethod: volume.NativeSnapshot},
+			},
+			RestoreVolumeInfoTracker: volume.NewRestoreVolInfoTracker(defaultRestore().Result(), h.log, test.NewFakeControllerRuntimeClient(t)),
+		},
+		nil,
+		nil,
+	)
+
+	assert.Empty(t, errs.Cluster)
+	require.Len(t, warnings.Cluster, 2)
+	assert.Contains(t, warnings.Cluster[0], "PV pv-1 already exists, its backed-up volume data will not be restored to it")
+	assert.Contains(t, warnings.Cluster[1], "already exists")
+}
+
 func TestResetMetadata(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -5170,4 +5586,327 @@ func TestHasPodVolumeBackup(t *testing.T) {
 			assert.Equal(t, tc.expected, result)
 		})
 	}
+}
+
+func TestRestoreInplaceSourceSizeCarrierAnnotation(t *testing.T) {
+	newRequest := func(t *testing.T, h *harness, volumeInfos map[string]volume.BackupVolumeInfo) *Request {
+		t.Helper()
+		return &Request{
+			Log:     h.log,
+			Restore: defaultRestore().Result(),
+			Backup:  defaultBackup().Result(),
+			BackupReader: test.NewTarWriter(t).
+				AddItems("persistentvolumeclaims", builder.ForPersistentVolumeClaim("ns-1", "pvc-1").VolumeName("pv-1").Result()).
+				Done(),
+			BackupVolumeInfoMap: volumeInfos,
+		}
+	}
+
+	// captureCarrier records the source-size carrier the RIA sees on the item.
+	captureCarrier := func(seen *string) riav2.RestoreItemAction {
+		return &pluggableAction{
+			executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+				item := input.Item.(*unstructured.Unstructured)
+				*seen = item.GetAnnotations()[velerov1api.InplaceRestoreSourceSizeAnnotation]
+				return &velero.RestoreItemActionExecuteOutput{UpdatedItem: item}, nil
+			},
+		}
+	}
+
+	t.Run("source size from volume info is carried to RIAs and stripped from the cluster object", func(t *testing.T) {
+		h := newHarness(t)
+		h.AddItems(t, test.PVCs())
+		var seen string
+
+		warnings, errs := h.restorer.Restore(
+			newRequest(t, h, map[string]volume.BackupVolumeInfo{
+				"pv-1": {PVCNamespace: "ns-1", PVCName: "pvc-1", PVBInfo: &volume.PodVolumeBackupInfo{SourceSize: 31457288}},
+			}),
+			[]riav2.RestoreItemAction{captureCarrier(&seen)},
+			nil,
+		)
+		assertEmptyResults(t, warnings, errs)
+		assert.Equal(t, "31457288", seen)
+
+		got, err := h.DynamicClient.Resource(test.PVCs().GVR()).Namespace("ns-1").Get(t.Context(), "pvc-1", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.NotContains(t, got.GetAnnotations(), velerov1api.InplaceRestoreSourceSizeAnnotation)
+	})
+
+	t.Run("volume handle from volume info is carried to RIAs and stripped from the cluster object", func(t *testing.T) {
+		h := newHarness(t)
+		h.AddItems(t, test.PVCs())
+		var seen string
+		capture := &pluggableAction{
+			executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+				item := input.Item.(*unstructured.Unstructured)
+				seen = item.GetAnnotations()[velerov1api.InplaceRestoreVolumeHandleAnnotation]
+				return &velero.RestoreItemActionExecuteOutput{UpdatedItem: item}, nil
+			},
+		}
+
+		warnings, errs := h.restorer.Restore(
+			newRequest(t, h, map[string]volume.BackupVolumeInfo{
+				"pv-1": {PVCNamespace: "ns-1", PVCName: "pvc-1", PVInfo: &volume.PVInfo{VolumeHandle: "vol-1"}},
+			}),
+			[]riav2.RestoreItemAction{capture},
+			nil,
+		)
+		assertEmptyResults(t, warnings, errs)
+		assert.Equal(t, "vol-1", seen)
+
+		got, err := h.DynamicClient.Resource(test.PVCs().GVR()).Namespace("ns-1").Get(t.Context(), "pvc-1", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.NotContains(t, got.GetAnnotations(), velerov1api.InplaceRestoreVolumeHandleAnnotation)
+	})
+
+	t.Run("no carrier when the volume info has no source size", func(t *testing.T) {
+		h := newHarness(t)
+		h.AddItems(t, test.PVCs())
+		var seen string
+
+		warnings, errs := h.restorer.Restore(
+			newRequest(t, h, map[string]volume.BackupVolumeInfo{
+				"pv-1": {PVCNamespace: "ns-1", PVCName: "pvc-1", PVBInfo: &volume.PodVolumeBackupInfo{}},
+			}),
+			[]riav2.RestoreItemAction{captureCarrier(&seen)},
+			nil,
+		)
+		assertEmptyResults(t, warnings, errs)
+		assert.Empty(t, seen)
+	})
+
+	t.Run("stale carrier from the backup metadata is not trusted", func(t *testing.T) {
+		h := newHarness(t)
+		h.AddItems(t, test.PVCs())
+		var seen string
+
+		req := newRequest(t, h, nil)
+		req.BackupReader = test.NewTarWriter(t).
+			AddItems("persistentvolumeclaims", builder.ForPersistentVolumeClaim("ns-1", "pvc-1").
+				ObjectMeta(builder.WithAnnotations(velerov1api.InplaceRestoreSourceSizeAnnotation, "999")).Result()).
+			Done()
+		warnings, errs := h.restorer.Restore(req, []riav2.RestoreItemAction{captureCarrier(&seen)}, nil)
+		assertEmptyResults(t, warnings, errs)
+		assert.Empty(t, seen)
+
+		got, err := h.DynamicClient.Resource(test.PVCs().GVR()).Namespace("ns-1").Get(t.Context(), "pvc-1", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.NotContains(t, got.GetAnnotations(), velerov1api.InplaceRestoreSourceSizeAnnotation)
+	})
+}
+
+func TestGroupMemberHandlesFromVolumeInfo(t *testing.T) {
+	csiInfo := func(groupHandle, snapshotHandle string) volume.BackupVolumeInfo {
+		return volume.BackupVolumeInfo{
+			BackupMethod: volume.CSISnapshot,
+			CSISnapshotInfo: &volume.CSISnapshotInfo{
+				VolumeGroupSnapshotHandle: groupHandle,
+				SnapshotHandle:            snapshotHandle,
+			},
+		}
+	}
+
+	got := groupMemberHandlesFromVolumeInfo(map[string]volume.BackupVolumeInfo{
+		"pv-1": csiInfo("group-1", "snap-c"),
+		"pv-2": csiInfo("group-1", "snap-a"),
+		"pv-3": csiInfo("group-1", "snap-b"),
+		"pv-4": csiInfo("group-1", "snap-a"),
+		"pv-5": csiInfo("group-2", "snap-d"),
+		"pv-6": csiInfo("", "snap-e"),
+		"pv-7": csiInfo("group-3", ""),
+		"pv-8": {BackupMethod: volume.PodVolumeBackup},
+	})
+
+	assert.Equal(t, map[string][]string{
+		"group-1": {"snap-a", "snap-b", "snap-c"},
+		"group-2": {"snap-d"},
+	}, got)
+}
+
+// TestRestoreFillsGroupMemberHandles covers VolumeGroupSnapshot backups taken
+// before Velero recorded the group members: the restorer fills the member
+// handles in from the backup volume info, so the CSI VolumeSnapshot restore
+// action can create a stub VolumeGroupSnapshotContent that lists all of them.
+func TestRestoreFillsGroupMemberHandles(t *testing.T) {
+	volumeInfos := map[string]volume.BackupVolumeInfo{
+		"pv-1": {BackupMethod: volume.CSISnapshot, CSISnapshotInfo: &volume.CSISnapshotInfo{VolumeGroupSnapshotHandle: "group-1", SnapshotHandle: "snap-c"}},
+		"pv-2": {BackupMethod: volume.CSISnapshot, CSISnapshotInfo: &volume.CSISnapshotInfo{VolumeGroupSnapshotHandle: "group-1", SnapshotHandle: "snap-a"}},
+		"pv-3": {BackupMethod: volume.CSISnapshot, CSISnapshotInfo: &volume.CSISnapshotInfo{VolumeGroupSnapshotHandle: "group-1", SnapshotHandle: "snap-b"}},
+		"pv-4": {BackupMethod: volume.CSISnapshot, CSISnapshotInfo: &volume.CSISnapshotInfo{VolumeGroupSnapshotHandle: "group-2", SnapshotHandle: "snap-d"}},
+	}
+
+	tests := []struct {
+		name        string
+		annotations []string
+		want        string
+		wantSet     bool
+	}{
+		{
+			name: "backup without member handles gets them from the volume info",
+			annotations: []string{
+				velerov1api.VolumeGroupSnapshotHandleAnnotation, "group-1",
+				velerov1api.VolumeSnapshotHandleAnnotation, "snap-b",
+			},
+			want:    `["snap-a","snap-b","snap-c"]`,
+			wantSet: true,
+		},
+		{
+			name: "member handles recorded at backup time are kept",
+			annotations: []string{
+				velerov1api.VolumeGroupSnapshotHandleAnnotation, "group-1",
+				velerov1api.VolumeSnapshotHandleAnnotation, "snap-b",
+				velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation, `["snap-x","snap-b"]`,
+			},
+			want:    `["snap-x","snap-b"]`,
+			wantSet: true,
+		},
+		{
+			name: "group missing from the volume info is left without member handles",
+			annotations: []string{
+				velerov1api.VolumeGroupSnapshotHandleAnnotation, "group-9",
+				velerov1api.VolumeSnapshotHandleAnnotation, "snap-z",
+			},
+		},
+		{
+			name: "snapshot not taken in a group is left alone",
+			annotations: []string{
+				velerov1api.VolumeSnapshotHandleAnnotation, "snap-a",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.AddItems(t, test.VolumeSnapshots())
+
+			var fromItem, fromBackup string
+			var setOnItem, setOnBackup bool
+			capture := &pluggableAction{
+				selector: velero.ResourceSelector{IncludedResources: []string{"volumesnapshots.snapshot.storage.k8s.io"}},
+				executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+					fromItem, setOnItem = input.Item.(*unstructured.Unstructured).GetAnnotations()[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]
+					fromBackup, setOnBackup = input.ItemFromBackup.(*unstructured.Unstructured).GetAnnotations()[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]
+					return &velero.RestoreItemActionExecuteOutput{UpdatedItem: input.Item}, nil
+				},
+			}
+
+			warnings, errs := h.restorer.Restore(
+				&Request{
+					Log:     h.log,
+					Restore: defaultRestore().Result(),
+					Backup:  defaultBackup().Result(),
+					BackupReader: test.NewTarWriter(t).
+						AddItems("volumesnapshots.snapshot.storage.k8s.io",
+							builder.ForVolumeSnapshot("ns-1", "vs-1").ObjectMeta(builder.WithAnnotations(tc.annotations...)).Result()).
+						Done(),
+					BackupVolumeInfoMap: volumeInfos,
+				},
+				[]riav2.RestoreItemAction{capture},
+				nil,
+			)
+			assertEmptyResults(t, warnings, errs)
+
+			assert.Equal(t, tc.wantSet, setOnItem, "member handles on the item")
+			assert.Equal(t, tc.want, fromItem)
+
+			// The item from the backup must reach every restore action unchanged.
+			var inBackup string
+			var setInBackup bool
+			for i := 0; i+1 < len(tc.annotations); i += 2 {
+				if tc.annotations[i] == velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation {
+					inBackup, setInBackup = tc.annotations[i+1], true
+				}
+			}
+			assert.Equal(t, setInBackup, setOnBackup, "member handles on the item from the backup")
+			assert.Equal(t, inBackup, fromBackup)
+		})
+	}
+}
+
+// TestRestoreFillsGroupMemberHandlesOncePerVolumeSnapshot covers a VolumeSnapshot
+// that is reached twice, as an additional item of its PVC and again in the main
+// loop, and a backup with two groups. Each VolumeSnapshot gets its own group's
+// members, and the fallback runs once per VolumeSnapshot.
+func TestRestoreFillsGroupMemberHandlesOncePerVolumeSnapshot(t *testing.T) {
+	h := newHarness(t)
+	h.AddItems(t, test.PVCs())
+	h.AddItems(t, test.VolumeSnapshots())
+
+	logger, hook := logrustest.NewNullLogger()
+	logger.SetLevel(logrus.DebugLevel)
+
+	groupVS := func(name, groupHandle, snapshotHandle string) *snapshotv1api.VolumeSnapshot {
+		return builder.ForVolumeSnapshot("ns-1", name).ObjectMeta(builder.WithAnnotations(
+			velerov1api.VolumeGroupSnapshotHandleAnnotation, groupHandle,
+			velerov1api.VolumeSnapshotHandleAnnotation, snapshotHandle,
+		)).Result()
+	}
+
+	pvcAction := &pluggableAction{
+		selector: velero.ResourceSelector{IncludedResources: []string{"persistentvolumeclaims"}},
+		executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+			return &velero.RestoreItemActionExecuteOutput{
+				UpdatedItem: input.Item,
+				AdditionalItems: []velero.ResourceIdentifier{
+					{GroupResource: kuberesource.VolumeSnapshots, Namespace: "ns-1", Name: "vs-1"},
+				},
+			}, nil
+		},
+	}
+	seen := map[string]string{}
+	inBackupItem := map[string]bool{}
+	vsAction := &pluggableAction{
+		selector: velero.ResourceSelector{IncludedResources: []string{"volumesnapshots.snapshot.storage.k8s.io"}},
+		executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+			item := input.Item.(*unstructured.Unstructured)
+			seen[item.GetName()] = item.GetAnnotations()[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]
+			fromBackup := input.ItemFromBackup.(*unstructured.Unstructured)
+			_, inBackupItem[fromBackup.GetName()] = fromBackup.GetAnnotations()[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]
+			return &velero.RestoreItemActionExecuteOutput{UpdatedItem: input.Item}, nil
+		},
+	}
+
+	warnings, errs := h.restorer.Restore(
+		&Request{
+			Log:     logger,
+			Restore: defaultRestore().Result(),
+			Backup:  defaultBackup().Result(),
+			BackupReader: test.NewTarWriter(t).
+				AddItems("persistentvolumeclaims", builder.ForPersistentVolumeClaim("ns-1", "pvc-1").Result()).
+				AddItems("volumesnapshots.snapshot.storage.k8s.io",
+					groupVS("vs-1", "group-1", "snap-b"),
+					groupVS("vs-2", "group-2", "snap-d"),
+				).
+				Done(),
+			BackupVolumeInfoMap: map[string]volume.BackupVolumeInfo{
+				"pv-1": {BackupMethod: volume.CSISnapshot, CSISnapshotInfo: &volume.CSISnapshotInfo{VolumeGroupSnapshotHandle: "group-1", SnapshotHandle: "snap-b"}},
+				"pv-2": {BackupMethod: volume.CSISnapshot, CSISnapshotInfo: &volume.CSISnapshotInfo{VolumeGroupSnapshotHandle: "group-1", SnapshotHandle: "snap-a"}},
+				"pv-3": {BackupMethod: volume.CSISnapshot, CSISnapshotInfo: &volume.CSISnapshotInfo{VolumeGroupSnapshotHandle: "group-2", SnapshotHandle: "snap-d"}},
+			},
+		},
+		[]riav2.RestoreItemAction{pvcAction, vsAction},
+		nil,
+	)
+	assertEmptyResults(t, warnings, errs)
+
+	assert.Equal(t, map[string]string{
+		"vs-1": `["snap-a","snap-b"]`,
+		"vs-2": `["snap-d"]`,
+	}, seen)
+	assert.Equal(t, map[string]bool{"vs-1": false, "vs-2": false}, inBackupItem,
+		"the item from the backup must reach the restore actions unchanged")
+
+	fallbacks, skippedVS1 := 0, false
+	for _, entry := range hook.AllEntries() {
+		if strings.Contains(entry.Message, "recorded in the backup volume info") {
+			fallbacks++
+		}
+		if strings.Contains(entry.Message, "already been restored") && strings.Contains(entry.Message, "vs-1") {
+			skippedVS1 = true
+		}
+	}
+	assert.True(t, skippedVS1, "vs-1 should be reached a second time and skipped")
+	assert.Equal(t, 2, fallbacks, "the fallback should run once per VolumeSnapshot")
 }

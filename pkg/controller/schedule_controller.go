@@ -19,25 +19,29 @@ package controller
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	cron "github.com/netresearch/go-cron"
 	"github.com/sirupsen/logrus"
+	equality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	clocks "k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	bld "sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	"github.com/vmware-tanzu/velero/pkg/constant"
-	"github.com/vmware-tanzu/velero/pkg/metrics"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/constant"
+	"github.com/velero-io/velero/pkg/metrics"
+	"github.com/velero-io/velero/pkg/util/kube"
 )
 
 const (
@@ -148,13 +152,17 @@ func (c *scheduleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		scheduleNeedsPatch = true
 		errStringArr = append(errStringArr, fmt.Sprintf("phase to %s", schedule.Status.Phase))
 	}
+	if !reflect.DeepEqual(original.Status.ValidationErrors, schedule.Status.ValidationErrors) {
+		scheduleNeedsPatch = true
+		errStringArr = append(errStringArr, fmt.Sprintf("validation errors to %v", schedule.Status.ValidationErrors))
+	}
 	// update spec.SkipImmediately if it's changed
-	if original.Spec.SkipImmediately != schedule.Spec.SkipImmediately {
+	if !ptr.Equal(original.Spec.SkipImmediately, schedule.Spec.SkipImmediately) {
 		scheduleNeedsPatch = true
 		errStringArr = append(errStringArr, fmt.Sprintf("spec.skipImmediately to %v", schedule.Spec.SkipImmediately))
 	}
 	// update status if it's changed
-	if original.Status.LastSkipped != schedule.Status.LastSkipped {
+	if !equality.Semantic.DeepEqual(original.Status.LastSkipped, schedule.Status.LastSkipped) {
 		scheduleNeedsPatch = true
 		errStringArr = append(errStringArr, fmt.Sprintf("last skipped to %v", schedule.Status.LastSkipped))
 	}
@@ -170,7 +178,7 @@ func (c *scheduleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	// Check for the schedule being due to run.
-	// If there are backup created by this schedule still in New or InProgress state,
+	// If backups created by this schedule are still waiting to start or InProgress,
 	// skip current backup creation to avoid running overlap backups.
 	// As the schedule must be validated before checking whether it's due, we cannot put the checking log in Predicate
 	if c.ifDue(schedule, cronSchedule) && !c.checkIfBackupInNewOrProgress(schedule) {
@@ -185,10 +193,13 @@ func (c *scheduleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 func parseCronSchedule(itm *velerov1.Schedule, logger logrus.FieldLogger) (cron.Schedule, []string) {
 	var validationErrors []string
 	var schedule cron.Schedule
+	validationError := func(reason any) string {
+		return fmt.Sprintf("invalid spec.schedule %q: %v. Expected a non-empty 5-field cron expression (minute hour day-of-month month day-of-week), e.g. \"0 2 * * *\" or \"0 2 * * MON-FRI\", or a supported shortcut, e.g. \"@daily\" or \"@every 5m\"", itm.Spec.Schedule, reason)
+	}
 
 	// cron.Parse panics if schedule is empty
 	if len(itm.Spec.Schedule) == 0 {
-		validationErrors = append(validationErrors, "Schedule must be a non-empty valid Cron expression")
+		validationErrors = append(validationErrors, validationError("schedule is empty"))
 		return nil, validationErrors
 	}
 
@@ -203,13 +214,21 @@ func parseCronSchedule(itm *velerov1.Schedule, logger logrus.FieldLogger) (cron.
 					"schedule": itm.Spec.Schedule,
 					"recover":  r,
 				}).Debug("Panic parsing schedule")
-				validationErrors = append(validationErrors, fmt.Sprintf("invalid schedule: %v", r))
+				validationErrors = append(validationErrors, validationError(r))
 			}
 		}()
 
 		if res, err := cron.ParseStandard(itm.Spec.Schedule); err != nil {
 			log.WithError(errors.WithStack(err)).WithField("schedule", itm.Spec.Schedule).Debug("Error parsing schedule")
-			validationErrors = append(validationErrors, fmt.Sprintf("invalid schedule: %v", err))
+			var numErr *strconv.NumError
+			if errors.As(err, &numErr) {
+				if errors.Is(numErr.Err, strconv.ErrRange) {
+					err = fmt.Errorf("numeric value %q is too large for a cron field", numErr.Num)
+				} else {
+					err = fmt.Errorf("could not parse %q as a valid cron field value", numErr.Num)
+				}
+			}
+			validationErrors = append(validationErrors, validationError(err))
 		} else {
 			schedule = res
 		}
@@ -222,7 +241,7 @@ func parseCronSchedule(itm *velerov1.Schedule, logger logrus.FieldLogger) (cron.
 	return schedule, nil
 }
 
-// checkIfBackupInNewOrProgress check whether there are backups created by this schedule still in New or InProgress state
+// checkIfBackupInNewOrProgress checks whether backups from this schedule are waiting to start or InProgress.
 func (c *scheduleReconciler) checkIfBackupInNewOrProgress(schedule *velerov1.Schedule) bool {
 	log := c.logger.WithField("schedule", kube.NamespaceAndName(schedule))
 	backupList := &velerov1.BackupList{}
@@ -240,8 +259,9 @@ func (c *scheduleReconciler) checkIfBackupInNewOrProgress(schedule *velerov1.Sch
 	}
 
 	for _, backup := range backupList.Items {
-		if backup.Status.Phase == "" || backup.Status.Phase == velerov1.BackupPhaseNew || backup.Status.Phase == velerov1.BackupPhaseInProgress {
-			log.Debugf("%s/%s still has backups that are in InProgress or New...", schedule.Namespace, schedule.Name)
+		switch backup.Status.Phase {
+		case "", velerov1.BackupPhaseNew, velerov1.BackupPhaseQueued, velerov1.BackupPhaseReadyToStart, velerov1.BackupPhaseInProgress:
+			log.WithField("backup", kube.NamespaceAndName(&backup)).WithField("phase", backup.Status.Phase).Debug("Schedule still has a backup waiting to start or in progress")
 			return true
 		}
 	}

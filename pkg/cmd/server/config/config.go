@@ -5,18 +5,18 @@ import (
 	"strings"
 	"time"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 
-	"github.com/vmware-tanzu/velero/internal/credentials"
-	"github.com/vmware-tanzu/velero/pkg/cmd/util/flag"
-	"github.com/vmware-tanzu/velero/pkg/constant"
-	podvolumeconfigs "github.com/vmware-tanzu/velero/pkg/podvolume/configs"
-	"github.com/vmware-tanzu/velero/pkg/types"
-	"github.com/vmware-tanzu/velero/pkg/uploader"
-	"github.com/vmware-tanzu/velero/pkg/util/logging"
+	"github.com/velero-io/velero/internal/credentials"
+	"github.com/velero-io/velero/pkg/cmd/util/flag"
+	"github.com/velero-io/velero/pkg/constant"
+	podvolumeconfigs "github.com/velero-io/velero/pkg/podvolume/configs"
+	"github.com/velero-io/velero/pkg/types"
+	"github.com/velero-io/velero/pkg/uploader"
+	"github.com/velero-io/velero/pkg/util/logging"
 )
 
 const (
@@ -43,8 +43,9 @@ const (
 	// the default TTL for a backup
 	defaultBackupTTL = 30 * 24 * time.Hour
 
-	defaultCSISnapshotTimeout   = 10 * time.Minute
-	defaultItemOperationTimeout = 4 * time.Hour
+	defaultBackupCSISnapshotTimeout  = 10 * time.Minute
+	defaultRestoreCSISnapshotTimeout = 30 * time.Minute
+	defaultItemOperationTimeout      = 4 * time.Hour
 
 	resourceTimeout = defaultResourceTerminatingTimeout
 
@@ -80,6 +81,7 @@ var (
 		    restored with their corresponding CRD.
 		  - Namespaces go second because all namespaced resources depend on them.
 		  - Storage Classes are needed to create PVs and PVCs correctly.
+		  - VolumeAttributesClasses are needed to provision and modify volumes whose PVCs reference them.
 		  - VolumeSnapshotClasses  are needed to provision volumes using volumesnapshots
 		  - VolumeSnapshotContents are needed as they contain the handle to the volume snapshot in the
 		    storage provider
@@ -114,6 +116,7 @@ var (
 			"customresourcedefinitions",
 			"namespaces",
 			"storageclasses",
+			"volumeattributesclasses.storage.k8s.io",
 			"volumesnapshotclass.snapshot.storage.k8s.io",
 			"volumesnapshotcontents.snapshot.storage.k8s.io",
 			"volumesnapshots.snapshot.storage.k8s.io",
@@ -159,7 +162,8 @@ type Config struct {
 	DefaultBackupTTL                    time.Duration
 	DefaultVGSLabelKey                  string
 	StoreValidationFrequency            time.Duration
-	DefaultCSISnapshotTimeout           time.Duration
+	DefaultBackupCSISnapshotTimeout     time.Duration
+	DefaultRestoreCSISnapshotTimeout    time.Duration
 	DefaultItemOperationTimeout         time.Duration
 	ResourceTimeout                     time.Duration
 	RestoreResourcePriorities           types.Priorities
@@ -193,35 +197,36 @@ type Config struct {
 
 func GetDefaultConfig() *Config {
 	config := &Config{
-		PluginDir:                      "/plugins",
-		MetricsAddress:                 defaultMetricsAddress,
-		DefaultBackupLocation:          "default",
-		DefaultVolumeSnapshotLocations: flag.NewMap().WithKeyValueDelimiter(':'),
-		BackupSyncPeriod:               defaultBackupSyncPeriod,
-		DefaultBackupTTL:               defaultBackupTTL,
-		DefaultVGSLabelKey:             velerov1api.DefaultVGSLabelKey,
-		DefaultCSISnapshotTimeout:      defaultCSISnapshotTimeout,
-		DefaultItemOperationTimeout:    defaultItemOperationTimeout,
-		ResourceTimeout:                resourceTimeout,
-		StoreValidationFrequency:       defaultStoreValidationFrequency,
-		PodVolumeOperationTimeout:      defaultPodVolumeOperationTimeout,
-		RestoreResourcePriorities:      defaultRestorePriorities,
-		ClientQPS:                      defaultClientQPS,
-		ClientBurst:                    defaultClientBurst,
-		ClientPageSize:                 defaultClientPageSize,
-		ProfilerAddress:                defaultProfilerAddress,
-		ResourceTerminatingTimeout:     defaultResourceTerminatingTimeout,
-		LogLevel:                       logging.LogLevelFlag(logrus.InfoLevel),
-		LogFormat:                      logging.NewFormatFlag(),
-		DefaultVolumesToFsBackup:       podvolumeconfigs.DefaultVolumesToFsBackup,
-		UploaderType:                   uploader.KopiaType,
-		MaxConcurrentK8SConnections:    defaultMaxConcurrentK8SConnections,
-		DefaultSnapshotMoveData:        false,
-		DisableInformerCache:           defaultDisableInformerCache,
-		ScheduleSkipImmediately:        false,
-		CredentialsDirectory:           credentials.DefaultStoreDirectory(),
-		ItemBlockWorkerCount:           DefaultItemBlockWorkerCount,
-		ConcurrentBackups:              DefaultConcurrentBackups,
+		PluginDir:                        "/plugins",
+		MetricsAddress:                   defaultMetricsAddress,
+		DefaultBackupLocation:            "default",
+		DefaultVolumeSnapshotLocations:   flag.NewMap().WithKeyValueDelimiter(':'),
+		BackupSyncPeriod:                 defaultBackupSyncPeriod,
+		DefaultBackupTTL:                 defaultBackupTTL,
+		DefaultVGSLabelKey:               velerov1api.DefaultVGSLabelKey,
+		DefaultBackupCSISnapshotTimeout:  defaultBackupCSISnapshotTimeout,
+		DefaultRestoreCSISnapshotTimeout: defaultRestoreCSISnapshotTimeout,
+		DefaultItemOperationTimeout:      defaultItemOperationTimeout,
+		ResourceTimeout:                  resourceTimeout,
+		StoreValidationFrequency:         defaultStoreValidationFrequency,
+		PodVolumeOperationTimeout:        defaultPodVolumeOperationTimeout,
+		RestoreResourcePriorities:        defaultRestorePriorities,
+		ClientQPS:                        defaultClientQPS,
+		ClientBurst:                      defaultClientBurst,
+		ClientPageSize:                   defaultClientPageSize,
+		ProfilerAddress:                  defaultProfilerAddress,
+		ResourceTerminatingTimeout:       defaultResourceTerminatingTimeout,
+		LogLevel:                         logging.LogLevelFlag(logrus.InfoLevel),
+		LogFormat:                        logging.NewFormatFlag(),
+		DefaultVolumesToFsBackup:         podvolumeconfigs.DefaultVolumesToFsBackup,
+		UploaderType:                     uploader.KopiaType,
+		MaxConcurrentK8SConnections:      defaultMaxConcurrentK8SConnections,
+		DefaultSnapshotMoveData:          false,
+		DisableInformerCache:             defaultDisableInformerCache,
+		ScheduleSkipImmediately:          false,
+		CredentialsDirectory:             credentials.DefaultStoreDirectory(),
+		ItemBlockWorkerCount:             DefaultItemBlockWorkerCount,
+		ConcurrentBackups:                DefaultConcurrentBackups,
 	}
 
 	return config

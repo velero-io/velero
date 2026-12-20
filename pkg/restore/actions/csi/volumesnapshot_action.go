@@ -18,10 +18,12 @@ package csi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/cockroachdb/errors"
-	volumegroupsnapshotv1beta2 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1beta2"
+	volumegroupsnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
@@ -29,15 +31,19 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/retry"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/client"
-	"github.com/vmware-tanzu/velero/pkg/kuberesource"
-	plugincommon "github.com/vmware-tanzu/velero/pkg/plugin/framework/common"
-	"github.com/vmware-tanzu/velero/pkg/plugin/velero"
-	"github.com/vmware-tanzu/velero/pkg/util"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/client"
+	"github.com/velero-io/velero/pkg/kuberesource"
+	"github.com/velero-io/velero/pkg/label"
+	plugincommon "github.com/velero-io/velero/pkg/plugin/framework/common"
+	"github.com/velero-io/velero/pkg/plugin/velero"
+	"github.com/velero-io/velero/pkg/util"
+	"github.com/velero-io/velero/pkg/util/boolptr"
+	csiutil "github.com/velero-io/velero/pkg/util/csi"
 )
 
 // volumeSnapshotRestoreItemAction is a Velero restore item
@@ -77,9 +83,13 @@ func resetVolumeSnapshotAnnotation(vs *snapshotv1api.VolumeSnapshot) {
 // was created as part of a VolumeGroupSnapshot. This is needed for CSI drivers
 // like Ceph RBD that populate volumeGroupSnapshotHandle on pre-provisioned snapshots.
 // The CSI snapshot controller requires a VGSC with matching handle to exist.
+// vs is the VolumeSnapshot from the backup. item is the VolumeSnapshot being
+// restored, which carries the group member handles: for older backups the
+// restorer fills them in on the item only.
 func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 	ctx context.Context,
 	vs *snapshotv1api.VolumeSnapshot,
+	item *snapshotv1api.VolumeSnapshot,
 	restore *velerov1api.Restore,
 ) error {
 	vgsh, ok := vs.Annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation]
@@ -105,13 +115,12 @@ func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 	// Generate a deterministic name for the stub VGSC based on the group handle
 	vgscName := util.GenerateSha256FromRestoreUIDAndVsName(string(restore.UID), vgsh)
 
-	// Check if VGSC already exists
-	existingVGSC := &volumegroupsnapshotv1beta2.VolumeGroupSnapshotContent{}
-	err := p.crClient.Get(ctx, crclient.ObjectKey{Name: vgscName}, existingVGSC)
+	// Check if VGSC already exists. A stub created for another member of the
+	// group already lists every member, and its snapshot handles are immutable.
+	_, err := csiutil.GetVGSC(ctx, p.crClient, vgscName)
 	if err == nil {
-		// VGSC already exists, add this snapshot handle if not already present
 		p.log.Infof("Stub VGSC %s already exists for VolumeGroupSnapshotHandle %s", vgscName, vgsh)
-		return p.addSnapshotHandleToVGSC(ctx, existingVGSC, snapshotHandle)
+		return nil
 	}
 	if !apierrors.IsNotFound(err) {
 		return errors.Wrapf(err, "failed to check for existing VGSC %s", vgscName)
@@ -122,8 +131,7 @@ func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 
 	// Look up VolumeGroupSnapshotClass to get secret annotations
 	vgscAnnotations := map[string]string{}
-	vgscList := &volumegroupsnapshotv1beta2.VolumeGroupSnapshotClassList{}
-	if err := p.crClient.List(ctx, vgscList); err == nil {
+	if vgscList, err := csiutil.ListVGSClasses(ctx, p.crClient); err == nil {
 		for _, vgsClass := range vgscList.Items {
 			if vgsClass.Driver == driver {
 				// Found matching class, extract secret parameters
@@ -138,21 +146,21 @@ func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 		}
 	}
 
-	vgsc := &volumegroupsnapshotv1beta2.VolumeGroupSnapshotContent{
+	vgsc := &volumegroupsnapshotv1.VolumeGroupSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: vgscName,
 			Labels: map[string]string{
-				velerov1api.RestoreNameLabel: restore.Name,
+				velerov1api.RestoreNameLabel: label.GetValidName(restore.Name),
 			},
 			Annotations: vgscAnnotations,
 		},
-		Spec: volumegroupsnapshotv1beta2.VolumeGroupSnapshotContentSpec{
+		Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
 			DeletionPolicy: snapshotv1api.VolumeSnapshotContentRetain,
 			Driver:         driver,
-			Source: volumegroupsnapshotv1beta2.VolumeGroupSnapshotContentSource{
-				GroupSnapshotHandles: &volumegroupsnapshotv1beta2.GroupSnapshotHandles{
+			Source: volumegroupsnapshotv1.VolumeGroupSnapshotContentSource{
+				GroupSnapshotHandles: &volumegroupsnapshotv1.GroupSnapshotHandles{
 					VolumeGroupSnapshotHandle: vgsh,
-					VolumeSnapshotHandles:     []string{snapshotHandle},
+					VolumeSnapshotHandles:     p.groupMemberHandles(item, snapshotHandle),
 				},
 			},
 			VolumeGroupSnapshotRef: corev1api.ObjectReference{
@@ -162,74 +170,65 @@ func (p *volumeSnapshotRestoreItemAction) ensureStubVGSCExists(
 		},
 	}
 
-	if err := p.crClient.Create(ctx, vgsc); err != nil {
+	if _, err := csiutil.CreateVGSC(ctx, p.crClient, vgsc); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			// Another VS restore created the VGSC between our Get and Create.
-			// Re-fetch and add our snapshot handle.
-			p.log.Infof("Stub VGSC %s was created by another VS restore, adding our handle", vgscName)
-			raceVGSC := &volumegroupsnapshotv1beta2.VolumeGroupSnapshotContent{}
-			if getErr := p.crClient.Get(ctx, crclient.ObjectKey{Name: vgscName}, raceVGSC); getErr != nil {
-				return errors.Wrapf(getErr, "failed to get VGSC %s after race", vgscName)
-			}
-			return p.addSnapshotHandleToVGSC(ctx, raceVGSC, snapshotHandle)
+			p.log.Infof("Stub VGSC %s was created by another VS restore", vgscName)
+			return nil
 		}
 		return errors.Wrapf(err, "failed to create stub VGSC %s", vgscName)
 	}
 
-	// Re-fetch to get server-assigned metadata (resourceVersion) needed for patching
-	createdVGSC := &volumegroupsnapshotv1beta2.VolumeGroupSnapshotContent{}
-	if err := p.crClient.Get(ctx, crclient.ObjectKey{Name: vgscName}, createdVGSC); err != nil {
-		p.log.Warnf("Failed to fetch stub VGSC %s for status patch: %v", vgscName, err)
-		return nil
-	}
-
-	// Set volumeGroupSnapshotHandle in status using Patch to avoid conflicts with the CSI controller.
-	patchBase := createdVGSC.DeepCopy()
-	if createdVGSC.Status == nil {
-		createdVGSC.Status = &volumegroupsnapshotv1beta2.VolumeGroupSnapshotContentStatus{}
-	}
-	createdVGSC.Status.VolumeGroupSnapshotHandle = &vgsh
-	if err := p.crClient.Status().Patch(ctx, createdVGSC, crclient.MergeFrom(patchBase)); err != nil {
-		p.log.Warnf("Failed to patch stub VGSC %s status: %v", vgscName, err)
+	// Set volumeGroupSnapshotHandle in status. Re-fetch inside the retry to pick up
+	// the latest resourceVersion and avoid conflicts with the CSI controller.
+	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		createdVGSC, err := csiutil.GetVGSC(ctx, p.crClient, vgscName)
+		if err != nil {
+			return err
+		}
+		if createdVGSC.Status == nil {
+			createdVGSC.Status = &volumegroupsnapshotv1.VolumeGroupSnapshotContentStatus{}
+		}
+		createdVGSC.Status.VolumeGroupSnapshotHandle = &vgsh
+		_, err = csiutil.UpdateVGSCStatus(ctx, p.crClient, createdVGSC)
+		return err
+	}); err != nil {
+		p.log.Warnf("Failed to set stub VGSC %s status: %v", vgscName, err)
 	}
 
 	p.log.Infof("Successfully created stub VGSC %s", vgscName)
 	return nil
 }
 
-// addSnapshotHandleToVGSC adds a snapshot handle to an existing VGSC if not already present.
-// This is needed when multiple VolumeSnapshots from the same VolumeGroupSnapshot are restored.
-func (p *volumeSnapshotRestoreItemAction) addSnapshotHandleToVGSC(
-	ctx context.Context,
-	vgsc *volumegroupsnapshotv1beta2.VolumeGroupSnapshotContent,
-	snapshotHandle string,
-) error {
-	// Check if handle is already in the list
-	if vgsc.Spec.Source.GroupSnapshotHandles != nil {
-		for _, handle := range vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles {
-			if handle == snapshotHandle {
-				p.log.Infof("Snapshot handle %s already present in VGSC %s", snapshotHandle, vgsc.Name)
-				return nil
-			}
-		}
+// groupMemberHandles returns the snapshot handles of every member of the
+// VolumeSnapshot's group, as recorded at backup time. The CSI driver rejects a
+// stub VGSC whose handles do not match the group. For backups taken before the
+// handles were recorded, the restorer fills them in from the backup volume
+// info. Without either, only this VolumeSnapshot's own handle is known.
+//
+// The handles keep the order the CSI driver returned when it created the group.
+// For older backups the restorer rebuilds them in sorted order, because the
+// volume info has no order. The CSI spec does not say whether the order
+// matters. The hostpath driver sorts both lists before comparing, and
+// ceph-csi's RBD driver does not read them.
+func (p *volumeSnapshotRestoreItemAction) groupMemberHandles(vs *snapshotv1api.VolumeSnapshot, snapshotHandle string) []string {
+	recorded, ok := vs.Annotations[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation]
+	if !ok {
+		p.log.Warnf("VS %s/%s has no group member snapshot handles, so the stub VGSC lists only its own snapshot. "+
+			"The CSI driver may reject it, and the restored VolumeSnapshots of the group then never become ready",
+			vs.Namespace, vs.Name)
+		return []string{snapshotHandle}
 	}
 
-	// Add the snapshot handle to the list
-	patchBase := vgsc.DeepCopy()
-	if vgsc.Spec.Source.GroupSnapshotHandles == nil {
-		vgsc.Spec.Source.GroupSnapshotHandles = &volumegroupsnapshotv1beta2.GroupSnapshotHandles{}
+	var handles []string
+	if err := json.Unmarshal([]byte(recorded), &handles); err != nil {
+		p.log.WithError(err).Warnf("VS %s/%s has unreadable group member snapshot handles", vs.Namespace, vs.Name)
+		return []string{snapshotHandle}
 	}
-	vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles = append(
-		vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles,
-		snapshotHandle,
-	)
-
-	if err := p.crClient.Patch(ctx, vgsc, crclient.MergeFrom(patchBase)); err != nil {
-		return errors.Wrapf(err, "failed to add snapshot handle to VGSC %s", vgsc.Name)
+	if !slices.Contains(handles, snapshotHandle) {
+		handles = append(handles, snapshotHandle)
 	}
-
-	p.log.Infof("Added snapshot handle %s to existing VGSC %s", snapshotHandle, vgsc.Name)
-	return nil
+	return handles
 }
 
 func (p *volumeSnapshotRestoreItemAction) Execute(
@@ -249,6 +248,10 @@ func (p *volumeSnapshotRestoreItemAction) Execute(
 		return &velero.RestoreItemActionExecuteOutput{},
 			errors.Wrapf(err, "failed to convert input.Item from unstructured")
 	}
+	// Restored group members are restored as independent VolumeSnapshots. The
+	// source VGS is not restored and cannot release source-cluster finalizers.
+	controllerutil.RemoveFinalizer(&vs, csiutil.VolumeSnapshotInGroupFinalizer)
+	controllerutil.RemoveFinalizer(&vs, csiutil.VolumeSnapshotAsSourceFinalizer)
 
 	var vsFromBackup snapshotv1api.VolumeSnapshot
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(
@@ -259,7 +262,7 @@ func (p *volumeSnapshotRestoreItemAction) Execute(
 
 	// Create stub VGSC if this snapshot was created via VolumeGroupSnapshot
 	// This must happen before VSC is created, as the CSI controller requires VGSC to exist
-	if err := p.ensureStubVGSCExists(context.Background(), &vsFromBackup, input.Restore); err != nil {
+	if err := p.ensureStubVGSCExists(context.Background(), &vsFromBackup, &vs, input.Restore); err != nil {
 		p.log.Warnf("Failed to create stub VGSC for VS %s/%s: %v", vsFromBackup.Namespace, vsFromBackup.Name, err)
 		// Continue with restore, VGSC creation failure should not block restore
 	}
@@ -355,6 +358,9 @@ func NewVolumeSnapshotRestoreItemAction(
 			return nil, err
 		}
 
-		return &volumeSnapshotRestoreItemAction{logger, crClient}, nil
+		return &volumeSnapshotRestoreItemAction{
+			log:      logger,
+			crClient: crClient,
+		}, nil
 	}
 }

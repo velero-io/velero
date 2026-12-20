@@ -32,13 +32,13 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	velerov2alpha1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	"github.com/vmware-tanzu/velero/pkg/nodeagent"
-	velerotypes "github.com/vmware-tanzu/velero/pkg/types"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
-	"github.com/vmware-tanzu/velero/pkg/util/csi"
-	"github.com/vmware-tanzu/velero/pkg/util/datamover"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	"github.com/velero-io/velero/pkg/nodeagent"
+	velerotypes "github.com/velero-io/velero/pkg/types"
+	"github.com/velero-io/velero/pkg/util/boolptr"
+	"github.com/velero-io/velero/pkg/util/csi"
+	"github.com/velero-io/velero/pkg/util/datamover"
+	"github.com/velero-io/velero/pkg/util/kube"
 )
 
 // GenericRestoreExposeCSI define the CSI specific input param for Generic Restore Expose
@@ -252,6 +252,16 @@ func (e *genericRestoreExposer) Expose(ctx context.Context, ownerObject corev1ap
 		}
 	}()
 
+	// Get volumeID before creating the restore pod because the existingPV may be deleted when creating the PVC if the volume policy is different
+	var volumeID string
+	if param.CSI != nil && param.CSI.Snapshot != nil {
+		volumeID, err = e.getVolumeID(ctx, param.CSI.Snapshot, param.TargetPVName)
+		if err != nil {
+			// only log the error. Without the volume ID, exposer will fallback to full restore.
+			curLog.Errorf("failed to get volume ID from snapshot %s/%s, err: %v", param.CSI.Snapshot.VolumeSnapshotNamespace, param.CSI.Snapshot.VolumeSnapshot, err)
+		}
+	}
+
 	curLog.Info("Creating restore PVC")
 
 	var targetPV *corev1api.PersistentVolume
@@ -280,30 +290,26 @@ func (e *genericRestoreExposer) Expose(ctx context.Context, ownerObject corev1ap
 		}
 	}()
 
-	curLog.Info("Creating restore pod")
-	var volumeID string
-	if param.CSI != nil && param.CSI.Snapshot != nil {
-		vs := &snapshotv1api.VolumeSnapshot{}
-		if err := e.ctrlClient.Get(ctx, client.ObjectKey{
-			Namespace: param.CSI.Snapshot.VolumeSnapshotNamespace,
-			Name:      param.CSI.Snapshot.VolumeSnapshot,
-		}, vs); err != nil {
-			return errors.Wrapf(err, "error to get volume snapshot %s/%s", param.CSI.Snapshot.VolumeSnapshotNamespace, param.CSI.Snapshot.VolumeSnapshot)
+	var volumeTopology *corev1api.NodeSelector
+	if !e.validateSelectedNode(ctx, selectedNode, param.DataMover, curLog) {
+		curLog.WithField("pvc name", restorePVC.Name).Infof("Getting volume topology and ignore selected node %s", selectedNode)
+
+		selectedNode = ""
+
+		var restorePV *corev1api.PersistentVolume
+		restorePV, err = kube.WaitPVCBound(ctx, e.kubeClient.CoreV1(), e.kubeClient.CoreV1(), restorePVC.Name, restorePVC.Namespace, param.ExposeTimeout)
+		if err != nil {
+			return errors.Wrap(err, "error waiting for restore PVC bound")
 		}
 
-		vsc, err := csi.GetVSCForVS(ctx, vs, e.ctrlClient)
-		if err != nil {
-			return errors.Wrapf(err, "error to get volume snapshot content for volume snapshot %s/%s", vs.Namespace, vs.Name)
+		if tp, err := kube.GetVolumeTopology(ctx, e.kubeClient.CoreV1(), e.kubeClient.StorageV1(), restorePV.Name, restorePV.Spec.StorageClassName); err != nil {
+			return errors.Wrapf(err, "error getting volume topology for PV %s, storage class %s", restorePV.Name, restorePV.Spec.StorageClassName)
+		} else {
+			volumeTopology = tp
 		}
-
-		var cbtInfo csi.CBTInfo
-		cbtInfo, err = csi.GetCBTInfo(ctx, e.kubeClient, e.log, vs, vsc, param.TargetPVName)
-		if err != nil {
-			return errors.Wrap(err, "error to get CBT info")
-		}
-		curLog.Debugf("CBT info: %+v", cbtInfo)
-		volumeID = cbtInfo.VolumeID
 	}
+
+	curLog.Info("Creating restore pod")
 	var csiSnapshotMetadataServiceConfigs *velerotypes.CSISnapshotMetadataService
 	if param.CSI != nil {
 		csiSnapshotMetadataServiceConfigs = param.CSI.SnapshotMetadataServiceConfigs
@@ -325,6 +331,7 @@ func (e *genericRestoreExposer) Expose(ctx context.Context, ownerObject corev1ap
 		param.TargetNamespace,
 		volumeID,
 		csiSnapshotMetadataServiceConfigs,
+		volumeTopology,
 	)
 	if err != nil {
 		return errors.Wrapf(err, "error to create restore pod")
@@ -505,7 +512,7 @@ func (e *genericRestoreExposer) CleanUp(ctx context.Context, ownerObject corev1a
 	kube.DeleteConfigMapsWithLabel(ctx, e.kubeClient.CoreV1(), ownerObject.Namespace,
 		BackupPVCSecretLabel, string(ownerObject.UID), e.log)
 
-	if param.Snapshot != nil {
+	if param.Snapshot != nil && param.Snapshot.CleanUp {
 		kube.EnsureDeleteVolumeSnapshotIfAny(ctx, e.ctrlClient, param.Snapshot.VolumeSnapshotNamespace,
 			param.Snapshot.VolumeSnapshot, 0, e.log)
 	}
@@ -725,6 +732,7 @@ func (e *genericRestoreExposer) createRestorePod(
 	volumeSnapshotNamespace string,
 	volumeID string,
 	csiSnapshotMetadataServiceConfigs *velerotypes.CSISnapshotMetadataService,
+	volumeTopology *corev1api.NodeSelector,
 ) (*corev1api.Pod, error) {
 	restorePodName := ownerObject.Name
 	restorePVCName := ownerObject.Name
@@ -834,7 +842,7 @@ func (e *genericRestoreExposer) createRestorePod(
 			Operator: metav1.LabelSelectorOpIn,
 		})
 
-		toleration = append(toleration, []corev1api.Toleration{
+		toleration = kube.DeduplicateTolerations(append(toleration, []corev1api.Toleration{
 			{
 				Key:      "os",
 				Operator: "Equal",
@@ -847,7 +855,7 @@ func (e *genericRestoreExposer) createRestorePod(
 				Effect:   "NoExecute",
 				Value:    "windows",
 			},
-		}...)
+		}...))
 	} else {
 		userID := int64(0)
 		securityCtx = &corev1api.PodSecurityContext{
@@ -863,7 +871,7 @@ func (e *genericRestoreExposer) createRestorePod(
 		})
 	}
 
-	podAffinity := kube.ToSystemAffinity(affinity, nil)
+	podAffinity := kube.ToSystemAffinity(affinity, volumeTopology)
 
 	pod := &corev1api.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -923,6 +931,7 @@ func (e *genericRestoreExposer) createRestorePod(
 			Tolerations:                   toleration,
 			DNSPolicy:                     podInfo.dnsPolicy,
 			DNSConfig:                     podInfo.dnsConfig,
+			HostAliases:                   podInfo.hostAliases,
 			Affinity:                      podAffinity,
 			ImagePullSecrets:              podInfo.imagePullSecrets,
 		},
@@ -951,10 +960,11 @@ func (e *genericRestoreExposer) createRestorePVC(ctx context.Context, ownerObjec
 			},
 		},
 		Spec: corev1api.PersistentVolumeClaimSpec{
-			AccessModes:      targetPVC.Spec.AccessModes,
-			StorageClassName: targetPVC.Spec.StorageClassName,
-			VolumeMode:       targetPVC.Spec.VolumeMode,
-			Resources:        targetPVC.Spec.Resources,
+			AccessModes:               targetPVC.Spec.AccessModes,
+			StorageClassName:          targetPVC.Spec.StorageClassName,
+			VolumeMode:                targetPVC.Spec.VolumeMode,
+			Resources:                 targetPVC.Spec.Resources,
+			VolumeAttributesClassName: e.getRestorePVCVolumeAttributesClass(ctx, targetPVC, targetPV),
 		},
 	}
 
@@ -1004,7 +1014,7 @@ func (e *genericRestoreExposer) createRestorePVC(ctx context.Context, ownerObjec
 				Spec: *targetPV.Spec.DeepCopy(),
 			}
 			tmpPV.Spec.VolumeMode = restorePVC.Spec.VolumeMode
-			e.log.Infof("the volume mode is different, creating temporary PV %s with volume mode %s", tmpPV.Name, tmpPV.Spec.VolumeMode)
+			e.log.Infof("the volume mode is different, creating temporary PV %s with volume mode %v", tmpPV.Name, tmpPV.Spec.VolumeMode)
 			tmpPV, err = e.kubeClient.CoreV1().PersistentVolumes().Create(ctx, tmpPV, metav1.CreateOptions{})
 			if err != nil {
 				return nil, errors.Wrapf(err, "fail to create the temporary PV %s", volumeName)
@@ -1033,4 +1043,95 @@ func (e *genericRestoreExposer) createRestorePVC(ctx context.Context, ownerObjec
 	}
 
 	return restorePVC, nil
+}
+
+// getRestorePVCVolumeAttributesClass returns the VolumeAttributesClass for the restorePVC.
+// For an in-place restore the restorePVC binds to the existing volume, so it takes the VAC the volume already has
+// and never triggers a modification through the short-lived restorePVC.
+// For a new volume it takes the target PVC's VAC, so the volume is provisioned with the right attributes and
+// no modification follows when the PV is rebound to the target PVC. The VAC is omitted when it would make
+// provisioning fail, because the data restore should not fail over a performance setting.
+func (e *genericRestoreExposer) getRestorePVCVolumeAttributesClass(ctx context.Context, targetPVC *corev1api.PersistentVolumeClaim, targetPV *corev1api.PersistentVolume) *string {
+	if targetPV != nil {
+		if targetPV.Spec.VolumeAttributesClassName == nil || *targetPV.Spec.VolumeAttributesClassName == "" {
+			return nil
+		}
+		vac := *targetPV.Spec.VolumeAttributesClassName
+		return &vac
+	}
+
+	if targetPVC.Spec.VolumeAttributesClassName == nil || *targetPVC.Spec.VolumeAttributesClassName == "" {
+		return nil
+	}
+	vac := *targetPVC.Spec.VolumeAttributesClassName
+
+	log := e.log.WithFields(logrus.Fields{
+		"target PVC":            fmt.Sprintf("%s/%s", targetPVC.Namespace, targetPVC.Name),
+		"volumeAttributesClass": vac,
+	})
+
+	driver, err := kube.GetVolumeAttributesClassDriver(ctx, e.kubeClient, vac)
+	if err != nil {
+		log.WithError(err).Warn("Failed to get the VolumeAttributesClass of the target PVC, creating the restore PVC without it")
+		return nil
+	}
+
+	provisioner, err := kube.GetStorageClassProvisioner(ctx, e.kubeClient, targetPVC.Spec.StorageClassName)
+	if err != nil {
+		log.WithError(err).Info("Failed to get the provisioner of the target PVC's StorageClass, skipping the driver check of the VolumeAttributesClass")
+		return &vac
+	}
+
+	if provisioner != "" && provisioner != driver {
+		log.Warnf("The VolumeAttributesClass belongs to driver %s, but the StorageClass provisioner is %s, creating the restore PVC without it", driver, provisioner)
+		return nil
+	}
+
+	return &vac
+}
+
+func (e *genericRestoreExposer) validateSelectedNode(ctx context.Context, node string, dataMover string, log logrus.FieldLogger) bool {
+	if node == "" {
+		return true
+	}
+
+	os, err := kube.GetNodeOS(ctx, node, e.kubeClient.CoreV1())
+	if err != nil {
+		log.WithError(err).Warnf("Unable to get OS for selected node %s", node)
+		return false
+	}
+
+	if os != kube.NodeOSLinux && os != kube.NodeOSWindows {
+		log.Warnf("Unsupported OS for selected node %s", node)
+		return false
+	}
+
+	if dataMover == datamover.DataMoverTypeVeleroBlock && os != kube.NodeOSLinux {
+		log.Infof("Block data mover will not use selected node %s because its OS %s is not supported", node, os)
+		return false
+	}
+
+	return true
+}
+
+func (e *genericRestoreExposer) getVolumeID(ctx context.Context, snapshot *velerov2alpha1api.CSISnapshotSpec, targetPVName string) (string, error) {
+	vs := &snapshotv1api.VolumeSnapshot{}
+	if err := e.ctrlClient.Get(ctx, client.ObjectKey{
+		Namespace: snapshot.VolumeSnapshotNamespace,
+		Name:      snapshot.VolumeSnapshot,
+	}, vs); err != nil {
+		return "", errors.Wrapf(err, "error to get volume snapshot %s/%s", snapshot.VolumeSnapshotNamespace, snapshot.VolumeSnapshot)
+	}
+
+	vsc, err := csi.GetVSCForVS(ctx, vs, e.ctrlClient)
+	if err != nil {
+		return "", errors.Wrapf(err, "error to get volume snapshot content for volume snapshot %s/%s", vs.Namespace, vs.Name)
+	}
+
+	var cbtInfo csi.CBTInfo
+	cbtInfo, err = csi.GetCBTInfo(ctx, e.kubeClient, e.log, vs, vsc, targetPVName)
+	if err != nil {
+		return "", errors.Wrap(err, "error to get CBT info")
+	}
+	return cbtInfo.VolumeID, nil
 }

@@ -27,12 +27,12 @@ import (
 	"github.com/stretchr/testify/require"
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	factorymocks "github.com/vmware-tanzu/velero/pkg/client/mocks"
-	cmdtest "github.com/vmware-tanzu/velero/pkg/cmd/test"
-	"github.com/vmware-tanzu/velero/pkg/cmd/util/cacert"
-	velerotest "github.com/vmware-tanzu/velero/pkg/test"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
+	factorymocks "github.com/velero-io/velero/pkg/client/mocks"
+	cmdtest "github.com/velero-io/velero/pkg/cmd/test"
+	"github.com/velero-io/velero/pkg/cmd/util/downloadrequest"
+	velerotest "github.com/velero-io/velero/pkg/test"
 )
 
 func TestNewLogsCommand(t *testing.T) {
@@ -115,57 +115,6 @@ func TestNewLogsCommand(t *testing.T) {
 		require.Equal(t, fmt.Sprintf("restore %q does not exist", restoreName), err.Error())
 	})
 
-	t.Run("Restore with BSL cacert test", func(t *testing.T) {
-		restoreName := "rs-logs-with-cacert"
-		backupName := "bk-for-restore"
-		bslName := "test-bsl"
-
-		// create a factory
-		f := &factorymocks.Factory{}
-
-		kbClient := velerotest.NewFakeControllerRuntimeClient(t)
-
-		// Create BSL with cacert
-		bsl := builder.ForBackupStorageLocation(cmdtest.VeleroNameSpace, bslName).
-			Provider("aws").
-			Bucket("test-bucket").
-			CACert([]byte("test-cacert-content")).
-			Result()
-		err := kbClient.Create(t.Context(), bsl, &kbclient.CreateOptions{})
-		require.NoError(t, err)
-
-		// Create backup referencing the BSL
-		backup := builder.ForBackup(cmdtest.VeleroNameSpace, backupName).
-			StorageLocation(bslName).
-			Result()
-		err = kbClient.Create(t.Context(), backup, &kbclient.CreateOptions{})
-		require.NoError(t, err)
-
-		// Create restore referencing the backup
-		restore := builder.ForRestore(cmdtest.VeleroNameSpace, restoreName).
-			Phase(velerov1api.RestorePhaseCompleted).
-			Backup(backupName).
-			Result()
-		err = kbClient.Create(t.Context(), restore, &kbclient.CreateOptions{})
-		require.NoError(t, err)
-
-		f.On("Namespace").Return(cmdtest.VeleroNameSpace)
-		f.On("KubebuilderClient").Return(kbClient, nil)
-
-		c := NewLogsCommand(f)
-		assert.Equal(t, "Get restore logs", c.Short)
-
-		// We can verify that BSL cacert fetching logic is in place
-		// The actual command will call downloadrequest which requires a controller
-		// to be running, so we'll just verify the command structure
-		require.NotNil(t, c.Run)
-
-		// Verify the BSL cacert can be fetched
-		cacertValue, err := cacert.GetCACertFromRestore(t.Context(), kbClient, f.Namespace(), restore)
-		require.NoError(t, err)
-		require.Equal(t, "test-cacert-content", cacertValue)
-	})
-
 	t.Run("CLI execution test", func(t *testing.T) {
 		// create a factory
 		f := &factorymocks.Factory{}
@@ -180,4 +129,49 @@ func TestNewLogsCommand(t *testing.T) {
 			return
 		}
 	})
+}
+
+func TestLogsAvailabilityByPhase(t *testing.T) {
+	tests := []struct {
+		phase     velerov1api.RestorePhase
+		available bool
+	}{
+		{phase: velerov1api.RestorePhaseNew, available: false},
+		{phase: velerov1api.RestorePhaseInProgress, available: false},
+		{phase: velerov1api.RestorePhaseFailedValidation, available: false},
+		{phase: velerov1api.RestorePhaseWaitingForPluginOperations, available: true},
+		{phase: velerov1api.RestorePhaseWaitingForPluginOperationsPartiallyFailed, available: true},
+		{phase: velerov1api.RestorePhaseFinalizing, available: true},
+		{phase: velerov1api.RestorePhaseFinalizingPartiallyFailed, available: true},
+		{phase: velerov1api.RestorePhaseCompleted, available: true},
+		{phase: velerov1api.RestorePhasePartiallyFailed, available: true},
+		{phase: velerov1api.RestorePhaseFailed, available: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(string(tc.phase), func(t *testing.T) {
+			restoreName := "rs-logs-phase"
+
+			kbClient := velerotest.NewFakeControllerRuntimeClient(t)
+			restore := builder.ForRestore(cmdtest.VeleroNameSpace, restoreName).Phase(tc.phase).Result()
+			require.NoError(t, kbClient.Create(t.Context(), restore, &kbclient.CreateOptions{}))
+
+			f := &factorymocks.Factory{}
+			f.On("Namespace").Return(cmdtest.VeleroNameSpace)
+			f.On("KubebuilderClient").Return(kbClient, nil)
+
+			l := NewLogsOptions()
+			require.NoError(t, l.Complete([]string{restoreName}, f))
+			// Nothing processes the DownloadRequest here, so a phase that passes the
+			// check ends in the download URL timeout instead of the phase error.
+			l.Timeout = 100 * time.Millisecond
+
+			err := l.Run(NewLogsCommand(f), f)
+			if tc.available {
+				require.ErrorIs(t, err, downloadrequest.ErrDownloadRequestDownloadURLTimeout)
+			} else {
+				require.ErrorContains(t, err, fmt.Sprintf("logs for restore %q are not available until it's finished processing", restoreName))
+			}
+		})
+	}
 }

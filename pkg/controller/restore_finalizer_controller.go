@@ -17,13 +17,17 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
-	volumegroupsnapshotv1beta2 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1beta2"
+	volumegroupsnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
@@ -36,19 +40,22 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/internal/hook"
-	"github.com/vmware-tanzu/velero/internal/volume"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	serverconfig "github.com/vmware-tanzu/velero/pkg/cmd/server/config"
-	"github.com/vmware-tanzu/velero/pkg/constant"
-	"github.com/vmware-tanzu/velero/pkg/itemoperation"
-	"github.com/vmware-tanzu/velero/pkg/metrics"
-	"github.com/vmware-tanzu/velero/pkg/persistence"
-	"github.com/vmware-tanzu/velero/pkg/plugin/clientmgmt"
-	"github.com/vmware-tanzu/velero/pkg/plugin/velero"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
-	kubeutil "github.com/vmware-tanzu/velero/pkg/util/kube"
-	"github.com/vmware-tanzu/velero/pkg/util/results"
+	"github.com/velero-io/velero/internal/hook"
+	"github.com/velero-io/velero/internal/volume"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	serverconfig "github.com/velero-io/velero/pkg/cmd/server/config"
+	"github.com/velero-io/velero/pkg/constant"
+	"github.com/velero-io/velero/pkg/itemoperation"
+	"github.com/velero-io/velero/pkg/label"
+	"github.com/velero-io/velero/pkg/metrics"
+	"github.com/velero-io/velero/pkg/persistence"
+	"github.com/velero-io/velero/pkg/plugin/clientmgmt"
+	"github.com/velero-io/velero/pkg/plugin/velero"
+	"github.com/velero-io/velero/pkg/util/boolptr"
+	csiutil "github.com/velero-io/velero/pkg/util/csi"
+	kubeutil "github.com/velero-io/velero/pkg/util/kube"
+	"github.com/velero-io/velero/pkg/util/results"
 )
 
 type restoreFinalizerReconciler struct {
@@ -126,7 +133,7 @@ func (r *restoreFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
-	info, err := fetchBackupInfoInternal(r.Client, r.namespace, restore.Spec.BackupName)
+	info, err := fetchBackupInfoInternal(ctx, r.Client, r.namespace, restore.Spec.BackupName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			log.WithError(err).Error("not found backup, skip")
@@ -148,10 +155,16 @@ func (r *restoreFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, errors.Wrap(err, "error getting backup store")
 	}
 
-	volumeInfo, err := backupStore.GetBackupVolumeInfos(restore.Spec.BackupName)
+	backupVolumeInfos, err := backupStore.GetBackupVolumeInfos(restore.Spec.BackupName)
 	if err != nil {
 		log.WithError(err).Errorf("error getting volumeInfo for backup %s", restore.Spec.BackupName)
-		return ctrl.Result{}, errors.Wrap(err, "error getting volumeInfo")
+		return ctrl.Result{}, errors.Wrap(err, "error getting backup volumeInfos")
+	}
+
+	restoreVolumeInfos, err := backupStore.GetRestoreVolumeInfos(restore.Name)
+	if err != nil {
+		log.WithError(err).Errorf("error getting volumeInfos for restore %s", restore.Name)
+		return ctrl.Result{}, errors.Wrap(err, "error getting restore volumeInfos")
 	}
 
 	restoredResourceList, err := backupStore.GetRestoredResourceList(restore.Name)
@@ -169,13 +182,15 @@ func (r *restoreFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	finalizerCtx := &finalizerContext{
-		logger:           log,
-		restore:          restore,
-		crClient:         r.crClient,
-		volumeInfo:       volumeInfo,
-		restoredPVCList:  restoredPVCList,
-		multiHookTracker: r.multiHookTracker,
-		resourceTimeout:  r.resourceTimeout,
+		logger:             log,
+		backupStore:        backupStore,
+		restore:            restore,
+		crClient:           r.crClient,
+		backupVolumeInfos:  backupVolumeInfos,
+		restoreVolumeInfos: restoreVolumeInfos,
+		restoredPVCList:    restoredPVCList,
+		multiHookTracker:   r.multiHookTracker,
+		resourceTimeout:    r.resourceTimeout,
 		restoreItemOperationList: restoreItemOperationList{
 			items: restoreItemOperations,
 		},
@@ -288,7 +303,9 @@ type finalizerContext struct {
 	logger                   logrus.FieldLogger
 	restore                  *velerov1api.Restore
 	crClient                 client.Client
-	volumeInfo               []*volume.BackupVolumeInfo
+	backupStore              persistence.BackupStore
+	backupVolumeInfos        []*volume.BackupVolumeInfo
+	restoreVolumeInfos       []*volume.RestoreVolumeInfo
 	restoredPVCList          map[string]struct{}
 	restoreItemOperationList restoreItemOperationList
 	multiHookTracker         *hook.MultiHookTracker
@@ -307,6 +324,9 @@ func (ctx *finalizerContext) execute() (results.Result, results.Result) {
 		warnings.Merge(&vgscWarnings)
 	}
 
+	viErrs := ctx.updateVolumeInfos()
+	errs.Merge(&viErrs)
+
 	rehErrs := ctx.WaitRestoreExecHook()
 	errs.Merge(&rehErrs)
 
@@ -324,7 +344,7 @@ func (ctx *finalizerContext) patchDynamicPVWithVolumeInfo() (errs results.Result
 	maxConcurrency := 3
 	semaphore := make(chan struct{}, maxConcurrency)
 
-	for _, volumeItem := range ctx.volumeInfo {
+	for _, volumeItem := range ctx.backupVolumeInfos {
 		if (volumeItem.BackupMethod == volume.PodVolumeBackup || volumeItem.BackupMethod == volume.CSISnapshot) && volumeItem.PVInfo != nil {
 			// Determine restored PVC namespace
 			restoredNamespace := volumeItem.PVCNamespace
@@ -463,7 +483,7 @@ func (ctx *finalizerContext) patchDynamicPVWithVolumeInfo() (errs results.Result
 }
 
 func (ctx *finalizerContext) hasVolumeGroupSnapshotHandles() bool {
-	for _, vi := range ctx.volumeInfo {
+	for _, vi := range ctx.backupVolumeInfos {
 		if vi.CSISnapshotInfo != nil && vi.CSISnapshotInfo.VolumeGroupSnapshotHandle != "" {
 			return true
 		}
@@ -474,20 +494,25 @@ func (ctx *finalizerContext) hasVolumeGroupSnapshotHandles() bool {
 // cleanupStubVGSC deletes stub VolumeGroupSnapshotContent objects that were
 // created during restore to satisfy CSI controller validation. These stubs are
 // labeled with velero.io/restore-name for identification.
-// Before deleting each VGSC, it waits for all related VolumeSnapshotContents
-// to become ReadyToUse, since the CSI controller needs the VGSC during VSC reconciliation.
+// Before deleting each VGSC, it waits for the restored VolumeSnapshots of its
+// group to become ReadyToUse, since the CSI snapshot controller needs the VGSC
+// every time it updates the status of one of those VolumeSnapshots.
 func (ctx *finalizerContext) cleanupStubVGSC() (warnings results.Result) {
 	ctx.logger.Info("cleaning up stub VolumeGroupSnapshotContents")
 
-	vgscList := &volumegroupsnapshotv1beta2.VolumeGroupSnapshotContentList{}
-	err := ctx.crClient.List(
+	vgscList, err := csiutil.ListVGSC(
 		context.Background(),
-		vgscList,
-		client.MatchingLabels{velerov1api.RestoreNameLabel: ctx.restore.Name},
+		ctx.crClient,
+		label.NewLabelsForRestore(ctx.restore.Name),
 	)
 	if err != nil {
-		// If the CRD is not installed, listing will fail. This is expected
-		// on clusters without VolumeGroupSnapshot support, so treat as warning.
+		if errors.Is(err, csiutil.ErrVGSAPINotAvailable) {
+			// Cluster does not serve the VolumeGroupSnapshot API, so there is
+			// nothing to clean up.
+			ctx.logger.Info("VolumeGroupSnapshot API not available, skipping stub VGSC cleanup")
+			return warnings
+		}
+		// Any other listing failure is unexpected; treat as warning.
 		ctx.logger.WithError(err).Warn("failed to list stub VolumeGroupSnapshotContents, skipping cleanup")
 		warnings.Add("cluster", errors.Wrap(err, "failed to list stub VolumeGroupSnapshotContents"))
 		return warnings
@@ -502,48 +527,13 @@ func (ctx *finalizerContext) cleanupStubVGSC() (warnings results.Result) {
 		vgsc := &vgscList.Items[i]
 		log := ctx.logger.WithField("vgsc", vgsc.Name)
 
-		// Collect the snapshot handles associated with this VGSC
-		snapshotHandles := map[string]bool{}
-		if vgsc.Spec.Source.GroupSnapshotHandles != nil {
-			for _, h := range vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles {
-				snapshotHandles[h] = true
-			}
-		}
-
-		if len(snapshotHandles) > 0 {
-			// Wait for related VSCs to become ReadyToUse before deleting the VGSC
-			log.Infof("waiting for %d related VolumeSnapshotContents to become ReadyToUse", len(snapshotHandles))
-			err := wait.PollUntilContextTimeout(context.Background(), 10*time.Second, ctx.resourceTimeout, true, func(context.Context) (bool, error) {
-				vscList := &snapshotv1api.VolumeSnapshotContentList{}
-				if err := ctx.crClient.List(context.Background(), vscList, client.MatchingLabels{velerov1api.RestoreNameLabel: ctx.restore.Name}); err != nil {
-					log.WithError(err).Warn("failed to list VolumeSnapshotContents")
-					return false, nil
-				}
-
-				for j := range vscList.Items {
-					vsc := &vscList.Items[j]
-					if vsc.Spec.Source.SnapshotHandle == nil {
-						continue
-					}
-					if !snapshotHandles[*vsc.Spec.Source.SnapshotHandle] {
-						continue
-					}
-					// This VSC is related to our VGSC
-					if vsc.Status == nil || !boolptr.IsSetToTrue(vsc.Status.ReadyToUse) {
-						log.Debugf("VolumeSnapshotContent %s not yet ReadyToUse", vsc.Name)
-						return false, nil
-					}
-				}
-				return true, nil
-			})
-			if err != nil {
-				log.WithError(err).Warn("timed out waiting for related VolumeSnapshotContents to become ReadyToUse, proceeding with VGSC deletion")
-				warnings.Add("cluster", errors.Wrapf(err, "timed out waiting for VSCs related to VGSC %s", vgsc.Name))
-			}
+		if err := ctx.waitForStubGroup(vgsc, log); err != nil {
+			log.WithError(err).Warn("proceeding with stub VolumeGroupSnapshotContent deletion")
+			warnings.Add("cluster", err)
 		}
 
 		log.Info("deleting stub VolumeGroupSnapshotContent")
-		if err := ctx.crClient.Delete(context.Background(), vgsc); err != nil {
+		if err := csiutil.DeleteVGSC(context.Background(), ctx.crClient, vgsc.Name); err != nil {
 			if apierrors.IsNotFound(err) {
 				log.Info("stub VolumeGroupSnapshotContent already deleted")
 				continue
@@ -556,6 +546,68 @@ func (ctx *finalizerContext) cleanupStubVGSC() (warnings results.Result) {
 	}
 
 	return warnings
+}
+
+// waitForStubGroup waits until the restored VolumeSnapshots of the stub's group
+// are ReadyToUse. Their VolumeSnapshotContents can be ReadyToUse before the CSI
+// snapshot controller has copied that status to the VolumeSnapshots, and that
+// copy looks the stub up again, so deleting the stub earlier leaves them unbound.
+// A stub that misses a member's snapshot handle is rejected by the CSI driver,
+// so its VolumeSnapshots never become ready and waiting for them is pointless.
+func (ctx *finalizerContext) waitForStubGroup(vgsc *volumegroupsnapshotv1.VolumeGroupSnapshotContent, log logrus.FieldLogger) error {
+	handles := vgsc.Spec.Source.GroupSnapshotHandles
+	if handles == nil || handles.VolumeGroupSnapshotHandle == "" {
+		return nil
+	}
+	groupHandle := handles.VolumeGroupSnapshotHandle
+
+	log.Infof("waiting for the restored VolumeSnapshots of group %s to become ReadyToUse", groupHandle)
+	err := wait.PollUntilContextTimeout(context.Background(), 10*time.Second, ctx.resourceTimeout, true, func(pollCtx context.Context) (bool, error) {
+		members, err := ctx.restoredGroupVolumeSnapshots(pollCtx, groupHandle)
+		if err != nil {
+			log.WithError(err).Warn("failed to list VolumeSnapshots")
+			return false, nil
+		}
+		var missing []string
+		for _, vs := range members {
+			if h := vs.Annotations[velerov1api.VolumeSnapshotHandleAnnotation]; h != "" && !slices.Contains(handles.VolumeSnapshotHandles, h) {
+				missing = append(missing, h)
+			}
+		}
+		if len(missing) > 0 {
+			return false, errors.Errorf("stub VGSC %s does not list snapshot handles %v of its group, so the restored VolumeSnapshots "+
+				"of the group cannot become ready; the backup has no record of the group members", vgsc.Name, missing)
+		}
+
+		for _, vs := range members {
+			if vs.Status == nil || !boolptr.IsSetToTrue(vs.Status.ReadyToUse) {
+				log.Debugf("VolumeSnapshot %s/%s not yet ReadyToUse", vs.Namespace, vs.Name)
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.Wrapf(err, "timed out waiting for VolumeSnapshots related to VGSC %s", vgsc.Name)
+	}
+	return errors.Wrapf(err, "failed waiting for VolumeSnapshots related to VGSC %s", vgsc.Name)
+}
+
+// restoredGroupVolumeSnapshots returns the VolumeSnapshots this restore created
+// from the VolumeGroupSnapshot with the given handle.
+func (ctx *finalizerContext) restoredGroupVolumeSnapshots(pollCtx context.Context, groupHandle string) ([]snapshotv1api.VolumeSnapshot, error) {
+	vsList := &snapshotv1api.VolumeSnapshotList{}
+	if err := ctx.crClient.List(pollCtx, vsList, client.MatchingLabelsSelector{Selector: label.NewSelectorForRestore(ctx.restore.Name)}); err != nil {
+		return nil, err
+	}
+
+	var members []snapshotv1api.VolumeSnapshot
+	for _, vs := range vsList.Items {
+		if vs.Annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation] == groupHandle {
+			members = append(members, vs)
+		}
+	}
+	return members, nil
 }
 
 func needPatch(newPV *corev1api.PersistentVolume, pvInfo *volume.PVInfo) bool {
@@ -571,6 +623,44 @@ func needPatch(newPV *corev1api.PersistentVolume, pvInfo *volume.PVInfo) bool {
 	}
 
 	return false
+}
+
+func (ctx *finalizerContext) updateVolumeInfos() (errs results.Result) {
+	dataDownloads := &velerov2alpha1.DataDownloadList{}
+	if err := ctx.crClient.List(context.Background(), dataDownloads, client.InNamespace(ctx.restore.Namespace), client.MatchingLabelsSelector{Selector: label.NewSelectorForRestore(ctx.restore.Name)}); err != nil {
+		errs.Add("cluster", errors.Wrapf(err, "failed to list data downloads of restore %s", ctx.restore.Name))
+		return errs
+	}
+	for _, dataDownload := range dataDownloads.Items {
+		for index := range ctx.restoreVolumeInfos {
+			if ctx.restoreVolumeInfos[index].PVCName == dataDownload.Spec.TargetVolume.PVC &&
+				ctx.restoreVolumeInfos[index].PVCNamespace == dataDownload.Spec.TargetVolume.Namespace &&
+				ctx.restoreVolumeInfos[index].SnapshotDataMovementInfo != nil {
+				ctx.restoreVolumeInfos[index].SnapshotDataMovementInfo.Size = dataDownload.Status.Progress.TotalBytes
+				ctx.restoreVolumeInfos[index].SnapshotDataMovementInfo.IncrementalSize = dataDownload.Status.IncrementalBytes
+				ctx.restoreVolumeInfos[index].FallbackFull = dataDownload.Status.FallbackFull
+				ctx.restoreVolumeInfos[index].SnapshotDataMovementInfo.Phase = dataDownload.Status.Phase
+			}
+		}
+	}
+
+	buffer := new(bytes.Buffer)
+	gzw := gzip.NewWriter(buffer)
+	defer gzw.Close()
+	if err := json.NewEncoder(gzw).Encode(ctx.restoreVolumeInfos); err != nil {
+		errs.Add("cluster", errors.Wrapf(err, "error encoding restore volume infos to JSON for restore %s", ctx.restore.Name))
+		return errs
+	}
+	if err := gzw.Close(); err != nil {
+		errs.Add("cluster", errors.Wrapf(err, "error closing gzip writer for restore %s", ctx.restore.Name))
+		return errs
+	}
+	if err := ctx.backupStore.PutRestoreVolumeInfo(ctx.restore.Name, buffer); err != nil {
+		errs.Add("cluster", errors.Wrapf(err, "failed to put restore volume info for restore %s", ctx.restore.Name))
+		return errs
+	}
+
+	return errs
 }
 
 // WaitRestoreExecHook waits for restore exec hooks to finish then update the hook execution results

@@ -20,7 +20,7 @@ import (
 	appsv1api "k8s.io/api/apps/v1"
 	corev1api "k8s.io/api/core/v1"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 )
 
 // GetNodeSelectorFromVeleroServer get the node selector from the Velero server deployment
@@ -92,6 +92,21 @@ func GetServiceAccountFromVeleroServer(deployment *appsv1api.Deployment) string 
 // GetImagePullSecretsFromVeleroServer get the image pull secrets from the Velero server deployment
 func GetImagePullSecretsFromVeleroServer(deployment *appsv1api.Deployment) []corev1api.LocalObjectReference {
 	return deployment.Spec.Template.Spec.ImagePullSecrets
+}
+
+// GetHostAliasesFromVeleroServer get the host aliases from the Velero server deployment
+func GetHostAliasesFromVeleroServer(deployment *appsv1api.Deployment) []corev1api.HostAlias {
+	return deployment.Spec.Template.Spec.HostAliases
+}
+
+// GetDNSPolicyFromVeleroServer get the DNS policy from the Velero server deployment
+func GetDNSPolicyFromVeleroServer(deployment *appsv1api.Deployment) corev1api.DNSPolicy {
+	return deployment.Spec.Template.Spec.DNSPolicy
+}
+
+// GetDNSConfigFromVeleroServer get the DNS config from the Velero server deployment
+func GetDNSConfigFromVeleroServer(deployment *appsv1api.Deployment) *corev1api.PodDNSConfig {
+	return deployment.Spec.Template.Spec.DNSConfig
 }
 
 // getVeleroServerImage get the image of the Velero server deployment

@@ -119,6 +119,12 @@ const (
 	// defaultVGSLabelKey is the default label key used to group PVCs under a VolumeGroupSnapshot
 	DefaultVGSLabelKey = "velero.io/volume-group"
 
+	// VolumeGroupSnapshotBackupAnnotation marks a Backup that created a VGS.
+	VolumeGroupSnapshotBackupAnnotation = "velero.io/has-volume-group-snapshot"
+
+	// VolumeGroupSnapshotCleanupCompletedAnnotation marks completed VGS cleanup.
+	VolumeGroupSnapshotCleanupCompletedAnnotation = "velero.io/vgs-cleanup-completed"
+
 	// PVBLabel is the label key used to identify the pvb for pvb pod
 	PVBLabel = "velero.io/pod-volume-backup"
 
@@ -147,6 +153,7 @@ const (
 	DriverNameAnnotation                            = "velero.io/csi-driver-name"
 	VSCDeletionPolicyAnnotation                     = "velero.io/csi-vsc-deletion-policy"
 	VolumeGroupSnapshotHandleAnnotation             = "velero.io/csi-volumegroupsnapshot-handle"
+	VolumeGroupSnapshotMemberHandlesAnnotation      = "velero.io/csi-volumegroupsnapshot-member-handles"
 	VolumeSnapshotClassSelectorLabel                = "velero.io/csi-volumesnapshot-class"
 	VolumeSnapshotClassDriverBackupAnnotationPrefix = "velero.io/csi-volumesnapshot-class"
 	VolumeSnapshotClassDriverPVCAnnotation          = "velero.io/csi-volumesnapshot-class"
@@ -185,6 +192,21 @@ const (
 	// on the cluster. Using a carrier annotation avoids any dependency on the execution order
 	// of RestoreItemActions.
 	InplaceRestoreSelectedNodeAnnotation = "restore.velero.io/inplace-restore-selected-node"
+
+	// InplaceRestoreSourceSizeAnnotation is a Velero-internal carrier annotation set by the
+	// restore engine on a PVC item before RestoreItemActions run. It carries the size of the
+	// source volume recorded in the backup volume info, so the PVC CSI RestoreItemAction can
+	// run the in-place restore capacity pre-flight check without access to the volume info.
+	// The annotation is always stripped by the restore engine; it never lands on the cluster.
+	InplaceRestoreSourceSizeAnnotation = "restore.velero.io/inplace-restore-source-size"
+
+	// InplaceRestoreVolumeHandleAnnotation is a Velero-internal carrier annotation set by the
+	// restore engine on a PVC item before RestoreItemActions run. It carries the CSI volume
+	// handle of the PV the PVC was bound to at backup time, recorded in the backup volume info,
+	// so the PVC CSI RestoreItemAction can verify the existing PVC is still bound to the
+	// backed-up volume. The annotation is always stripped by the restore engine; it never lands
+	// on the cluster.
+	InplaceRestoreVolumeHandleAnnotation = "restore.velero.io/inplace-restore-volume-handle"
 	// SkippedNoCSIPVAnnotation - Velero checks this annotation on processed PVC to
 	// find out if the snapshot was skipped b/c the PV is not provisioned via CSI
 	SkippedNoCSIPVAnnotation = "backup.velero.io/skipped-no-csi-pv"

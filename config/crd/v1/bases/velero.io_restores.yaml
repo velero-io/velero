@@ -63,10 +63,22 @@ spec:
           spec:
             description: RestoreSpec defines the specification for a Velero restore.
             properties:
+              allowExistingVolumeMismatch:
+                description: |-
+                  AllowExistingVolumeMismatch specifies whether to bypass the in-place restore pre-flight check
+                  that verifies the existing PVC is bound to the original volume handle from the backup.
+                  When true, in-place restore is permitted even if the existing volume handle does not match.
+                nullable: true
+                type: boolean
               backupName:
                 description: |-
                   BackupName is the unique name of the Velero backup to restore
                   from.
+                type: string
+              csiSnapshotTimeout:
+                description: |-
+                  CSISnapshotTimeout specifies the time used to wait for CSI VolumeSnapshot ready to use during creation, before returning error as timeout.
+                  The default value is 30 minute.
                 type: string
               excludedNamespaces:
                 description: |-

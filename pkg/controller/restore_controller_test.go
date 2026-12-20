@@ -18,6 +18,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"testing"
 	"time"
@@ -35,20 +36,22 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/internal/resourcemodifiers"
-	"github.com/vmware-tanzu/velero/internal/volume"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	"github.com/vmware-tanzu/velero/pkg/metrics"
-	persistencemocks "github.com/vmware-tanzu/velero/pkg/persistence/mocks"
-	"github.com/vmware-tanzu/velero/pkg/plugin/clientmgmt"
-	"github.com/vmware-tanzu/velero/pkg/plugin/framework"
-	pluginmocks "github.com/vmware-tanzu/velero/pkg/plugin/mocks"
-	riav2 "github.com/vmware-tanzu/velero/pkg/plugin/velero/restoreitemaction/v2"
-	pkgrestore "github.com/vmware-tanzu/velero/pkg/restore"
-	velerotest "github.com/vmware-tanzu/velero/pkg/test"
-	"github.com/vmware-tanzu/velero/pkg/util/logging"
-	"github.com/vmware-tanzu/velero/pkg/util/results"
+	"github.com/velero-io/velero/internal/hook"
+	"github.com/velero-io/velero/internal/volume"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/itemoperationmap"
+	"github.com/velero-io/velero/pkg/metrics"
+	persistencemocks "github.com/velero-io/velero/pkg/persistence/mocks"
+	"github.com/velero-io/velero/pkg/plugin/clientmgmt"
+	"github.com/velero-io/velero/pkg/plugin/framework"
+	pluginmocks "github.com/velero-io/velero/pkg/plugin/mocks"
+	riav2 "github.com/velero-io/velero/pkg/plugin/velero/restoreitemaction/v2"
+	"github.com/velero-io/velero/pkg/resourcemodifiers"
+	pkgrestore "github.com/velero-io/velero/pkg/restore"
+	velerotest "github.com/velero-io/velero/pkg/test"
+	"github.com/velero-io/velero/pkg/util/logging"
+	"github.com/velero-io/velero/pkg/util/results"
 )
 
 func TestFetchBackupInfo(t *testing.T) {
@@ -112,6 +115,7 @@ func TestFetchBackupInfo(t *testing.T) {
 				NewFakeSingleObjectBackupStoreGetter(backupStore),
 				metrics.NewServerMetrics(),
 				formatFlag,
+				30*time.Minute,
 				60*time.Minute,
 				false,
 				fakeGlobalClient,
@@ -142,7 +146,7 @@ func TestFetchBackupInfo(t *testing.T) {
 				backupStore.On("GetBackupMetadata", test.backupName).Return(test.backupStoreBackup, nil).Maybe()
 			}
 
-			info, err := r.fetchBackupInfo(test.backupName)
+			info, err := r.fetchBackupInfo(t.Context(), test.backupName)
 
 			require.Equal(t, test.expectedErr, err != nil)
 			if test.expectedRes != nil {
@@ -194,6 +198,7 @@ func TestProcessQueueItemSkips(t *testing.T) {
 				nil, // backupStoreGetter
 				metrics.NewServerMetrics(),
 				formatFlag,
+				30*time.Minute,
 				60*time.Minute,
 				false,
 				fakeGlobalClient,
@@ -207,6 +212,96 @@ func TestProcessQueueItemSkips(t *testing.T) {
 			}})
 
 			assert.Equal(t, test.expectError, err != nil)
+		})
+	}
+}
+
+func TestRestoreReconcile_CSISnapshotTimeoutDefaulting(t *testing.T) {
+	formatFlag := logging.FormatText
+	defaultCSITimeout := 45 * time.Minute
+
+	tests := []struct {
+		name               string
+		initialCSITimeout  time.Duration
+		expectedCSITimeout time.Duration
+	}{
+		{
+			name:               "CSISnapshotTimeout is 0, should default",
+			initialCSITimeout:  0,
+			expectedCSITimeout: defaultCSITimeout,
+		},
+		{
+			name:               "CSISnapshotTimeout is set, should be preserved",
+			initialCSITimeout:  15 * time.Minute,
+			expectedCSITimeout: 15 * time.Minute,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := velerotest.NewFakeControllerRuntimeClient(t)
+			fakeGlobalClient := velerotest.NewFakeControllerRuntimeClient(t)
+			restorer := &fakeRestorer{kbClient: fakeClient}
+			backupStore := &persistencemocks.BackupStore{}
+			pluginManager := &pluginmocks.Manager{}
+
+			restore := builder.ForRestore("velero", "restore-1").
+				Phase(velerov1api.RestorePhaseNew).
+				Backup("backup-1").
+				CSISnapshotTimeout(tc.initialCSITimeout).
+				ItemOperationTimeout(60 * time.Minute).
+				Result()
+
+			require.NoError(t, fakeClient.Create(t.Context(), restore))
+
+			r := NewRestoreReconciler(
+				t.Context(),
+				velerov1api.DefaultNamespace,
+				restorer,
+				fakeClient,
+				velerotest.NewLogger(),
+				logrus.InfoLevel,
+				func(logrus.FieldLogger) clientmgmt.Manager { return pluginManager },
+				NewFakeSingleObjectBackupStoreGetter(backupStore),
+				metrics.NewServerMetrics(),
+				formatFlag,
+				defaultCSITimeout,
+				60*time.Minute,
+				false,
+				fakeGlobalClient,
+				10*time.Minute,
+				"",
+			)
+
+			location := builder.ForBackupStorageLocation("velero", "default").Provider("myCloud").Bucket("bucket").Phase(velerov1api.BackupStorageLocationPhaseAvailable).Result()
+			require.NoError(t, fakeClient.Create(t.Context(), location))
+
+			backup := defaultBackup().ObjectMeta(builder.WithName("backup-1")).StorageLocation("default").Phase(velerov1api.BackupPhaseCompleted).Result()
+			require.NoError(t, fakeClient.Create(t.Context(), backup))
+
+			backupStore.On("GetBackupContents", "backup-1").Return(io.NopCloser(bytes.NewReader([]byte("hello world"))), nil)
+			backupStore.On("GetCSIVolumeSnapshots", "backup-1").Return([]*snapshotv1api.VolumeSnapshot{}, nil)
+			backupStore.On("GetBackupVolumeInfos", "backup-1").Return([]*volume.BackupVolumeInfo{}, nil)
+			backupStore.On("GetBackupVolumeSnapshots", "backup-1").Return([]*volume.Snapshot{}, nil)
+			backupStore.On("PutRestoreLog", "backup-1", "restore-1", mock.Anything).Return(nil)
+			backupStore.On("PutRestoreResults", "backup-1", "restore-1", mock.Anything).Return(nil)
+			backupStore.On("PutRestoredResourceList", "restore-1", mock.Anything).Return(nil)
+			backupStore.On("PutRestoreItemOperations", mock.Anything, mock.Anything).Return(nil)
+			backupStore.On("PutRestoreVolumeInfo", "restore-1", mock.Anything).Return(nil)
+
+			pluginManager.On("GetRestoreItemActionsV2").Return(nil, nil)
+			pluginManager.On("CleanupClients").Return()
+
+			restorer.On("RestoreWithResolvers", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(results.Result{}, results.Result{})
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{
+				Namespace: "velero",
+				Name:      "restore-1",
+			}})
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.expectedCSITimeout, restorer.calledWithArg.Spec.CSISnapshotTimeout.Duration)
 		})
 	}
 }
@@ -395,13 +490,24 @@ func TestRestoreReconcile(t *testing.T) {
 			expectedRestorerCall:  NewRestore("foo", "bar", "backup-1", "ns-1", "", velerov1api.RestorePhaseInProgress).Result(),
 		},
 		{
+			name:     "restore with Restic pod volume backup fails validation",
+			location: defaultStorageLocation,
+			restore:  NewRestore(velerov1api.DefaultNamespace, "bar", "backup-1", "ns-1", "", velerov1api.RestorePhaseNew).Result(),
+			backup:   defaultBackup().StorageLocation("default").Phase(velerov1api.BackupPhaseCompleted).Result(),
+			podVolumeBackups: []*velerov1api.PodVolumeBackup{
+				builder.ForPodVolumeBackup(velerov1api.DefaultNamespace, "pvb-restic").UploaderType("restic").ObjectMeta(builder.WithLabels(velerov1api.BackupNameLabel, "backup-1")).Result(),
+			},
+			expectedPhase:            string(velerov1api.RestorePhaseFailedValidation),
+			expectedValidationErrors: []string{`Cannot restore backup "backup-1": pod volume backup "pvb-restic": invalid uploader type 'restic', valid types: 'kopia', 'velero-block'`},
+		},
+		{
 			name:     "valid restore gets executed and only includes pod volume backups from restore namespace",
 			location: defaultStorageLocation,
 			restore:  NewRestore("foo", "bar2", "backup-1", "ns-1", "", velerov1api.RestorePhaseNew).Result(),
 			backup:   defaultBackup().StorageLocation("default").Phase(velerov1api.BackupPhaseCompleted).Result(),
 			podVolumeBackups: []*velerov1api.PodVolumeBackup{
-				builder.ForPodVolumeBackup("foo", "pvb-1").ObjectMeta(builder.WithLabels(velerov1api.BackupNameLabel, "backup-1")).Result(),
-				builder.ForPodVolumeBackup("other-ns", "pvb-2").ObjectMeta(builder.WithLabels(velerov1api.BackupNameLabel, "backup-1")).Result(),
+				builder.ForPodVolumeBackup("foo", "pvb-1").UploaderType("kopia").ObjectMeta(builder.WithLabels(velerov1api.BackupNameLabel, "backup-1")).Result(),
+				builder.ForPodVolumeBackup("other-ns", "pvb-2").UploaderType("kopia").ObjectMeta(builder.WithLabels(velerov1api.BackupNameLabel, "backup-1")).Result(),
 			},
 			expectedPVBCount:      1,
 			expectedErr:           false,
@@ -610,6 +716,7 @@ func TestRestoreReconcile(t *testing.T) {
 				NewFakeSingleObjectBackupStoreGetter(backupStore),
 				metrics.NewServerMetrics(),
 				formatFlag,
+				30*time.Minute,
 				60*time.Minute,
 				false,
 				fakeGlobalClient,
@@ -799,6 +906,7 @@ func TestValidateAndCompleteWhenScheduleNameSpecified(t *testing.T) {
 		NewFakeSingleObjectBackupStoreGetter(backupStore),
 		metrics.NewServerMetrics(),
 		formatFlag,
+		30*time.Minute,
 		60*time.Minute,
 		false,
 		fakeGlobalClient,
@@ -896,6 +1004,7 @@ func TestValidateAndCompleteWithResourcePolicySpecified(t *testing.T) {
 		NewFakeSingleObjectBackupStoreGetter(backupStore),
 		metrics.NewServerMetrics(),
 		formatFlag,
+		30*time.Minute,
 		60*time.Minute,
 		false,
 		fakeGlobalClient,
@@ -1026,6 +1135,7 @@ func TestValidateAndCompleteWithResourceModifierSpecified(t *testing.T) {
 		NewFakeSingleObjectBackupStoreGetter(backupStore),
 		metrics.NewServerMetrics(),
 		formatFlag,
+		30*time.Minute,
 		60*time.Minute,
 		false,
 		fakeGlobalClient,
@@ -1174,6 +1284,7 @@ func TestValidateAndCompleteWithDefaultResourceModifier(t *testing.T) {
 			NewFakeSingleObjectBackupStoreGetter(backupStore),
 			metrics.NewServerMetrics(),
 			formatFlag,
+			30*time.Minute,
 			60*time.Minute,
 			false,
 			fakeGlobalClient,
@@ -1417,7 +1528,7 @@ func TestMostRecentCompletedBackup(t *testing.T) {
 }
 
 func NewRestore(ns, name, backup, includeNS, includeResource string, phase velerov1api.RestorePhase) *builder.RestoreBuilder {
-	restore := builder.ForRestore(ns, name).Phase(phase).Backup(backup).ItemOperationTimeout(60 * time.Minute)
+	restore := builder.ForRestore(ns, name).Phase(phase).Backup(backup).ItemOperationTimeout(60 * time.Minute).CSISnapshotTimeout(30 * time.Minute)
 
 	if includeNS != "" {
 		restore = restore.IncludedNamespaces(includeNS)
@@ -1462,4 +1573,156 @@ func (r *fakeRestorer) RestoreWithResolvers(req *pkgrestore.Request,
 	r.calledWithPVBs = req.PodVolumeBackups
 
 	return res.Get(0).(results.Result), res.Get(1).(results.Result)
+}
+
+type reconcileFunc func(context.Context, ctrl.Request) (ctrl.Result, error)
+
+type restoreCtxKey struct{}
+
+// restoreContextTrackingClient records the context passed to the Backup and
+// BackupStorageLocation Get calls and to the PodVolumeBackup List calls.
+type restoreContextTrackingClient struct {
+	client.Client
+	backupGetCtxs []context.Context
+	bslGetCtxs    []context.Context
+	pvbListCtxs   []context.Context
+}
+
+func (c *restoreContextTrackingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch obj.(type) {
+	case *velerov1api.Backup:
+		c.backupGetCtxs = append(c.backupGetCtxs, ctx)
+	case *velerov1api.BackupStorageLocation:
+		c.bslGetCtxs = append(c.bslGetCtxs, ctx)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *restoreContextTrackingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*velerov1api.PodVolumeBackupList); ok {
+		c.pvbListCtxs = append(c.pvbListCtxs, ctx)
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// TestRestoreControllers_BackupInfoContextPropagation verifies that the restore controllers
+// use the reconcile context to look up the backup, its storage location and its PodVolumeBackups.
+func TestRestoreControllers_BackupInfoContextPropagation(t *testing.T) {
+	const ns = velerov1api.DefaultNamespace
+	errStop := errors.New("stop reconcile")
+
+	newRestore := func(phase velerov1api.RestorePhase) *velerov1api.Restore {
+		return builder.ForRestore(ns, "restore-1").Backup("backup-1").Phase(phase).Result()
+	}
+	newRestoreReconciler := func(t *testing.T, cli client.Client, store *persistencemocks.BackupStore, pm *pluginmocks.Manager) reconcileFunc {
+		t.Helper()
+		return NewRestoreReconciler(t.Context(), ns, &fakeRestorer{kbClient: cli}, cli, velerotest.NewLogger(), logrus.InfoLevel,
+			func(logrus.FieldLogger) clientmgmt.Manager { return pm }, NewFakeSingleObjectBackupStoreGetter(store),
+			metrics.NewServerMetrics(), logging.FormatText, 30*time.Minute, 60*time.Minute, false, cli, 10*time.Minute, "").Reconcile
+	}
+
+	tests := []struct {
+		name          string
+		restore       *velerov1api.Restore
+		deleteRestore bool
+		newReconcile  func(*testing.T, client.Client, *persistencemocks.BackupStore, *pluginmocks.Manager) reconcileFunc
+		// mockStore makes the backup store stop the reconcile right after the calls under test.
+		mockStore     func(*persistencemocks.BackupStore)
+		expectErr     bool
+		expectPVBList bool
+	}{
+		{
+			name:         "restore",
+			restore:      newRestore(velerov1api.RestorePhaseNew),
+			newReconcile: newRestoreReconciler,
+			mockStore: func(s *persistencemocks.BackupStore) {
+				s.On("GetBackupContents", "backup-1").Return(io.NopCloser(bytes.NewReader([]byte("hello world"))), nil)
+				s.On("GetBackupVolumeSnapshots", "backup-1").Return(nil, errStop)
+			},
+			expectPVBList: true,
+		},
+		{
+			name: "restore deletion",
+			restore: func() *velerov1api.Restore {
+				restore := newRestore(velerov1api.RestorePhaseCompleted)
+				restore.Finalizers = []string{ExternalResourcesFinalizer}
+				return restore
+			}(),
+			deleteRestore: true,
+			newReconcile:  newRestoreReconciler,
+			mockStore: func(s *persistencemocks.BackupStore) {
+				s.On("DeleteRestore", "restore-1").Return(errStop)
+			},
+			expectErr: true,
+		},
+		{
+			name:    "restore operations",
+			restore: newRestore(velerov1api.RestorePhaseWaitingForPluginOperations),
+			newReconcile: func(_ *testing.T, cli client.Client, store *persistencemocks.BackupStore, pm *pluginmocks.Manager) reconcileFunc {
+				return NewRestoreOperationsReconciler(velerotest.NewLogger(), ns, cli, time.Minute,
+					func(logrus.FieldLogger) clientmgmt.Manager { return pm }, NewFakeSingleObjectBackupStoreGetter(store),
+					metrics.NewServerMetrics(), itemoperationmap.NewRestoreItemOperationsMap()).Reconcile
+			},
+			mockStore: func(s *persistencemocks.BackupStore) {
+				s.On("GetRestoreItemOperations", "restore-1").Return(nil, errStop)
+			},
+			expectErr: true,
+		},
+		{
+			name:    "restore finalizer",
+			restore: newRestore(velerov1api.RestorePhaseFinalizing),
+			newReconcile: func(_ *testing.T, cli client.Client, store *persistencemocks.BackupStore, pm *pluginmocks.Manager) reconcileFunc {
+				return NewRestoreFinalizerReconciler(velerotest.NewLogger(), ns, cli,
+					func(logrus.FieldLogger) clientmgmt.Manager { return pm }, NewFakeSingleObjectBackupStoreGetter(store),
+					metrics.NewServerMetrics(), cli, hook.NewMultiHookTracker(), 10*time.Minute).Reconcile
+			},
+			mockStore: func(s *persistencemocks.BackupStore) {
+				s.On("GetBackupVolumeInfos", "backup-1").Return(nil, errStop)
+			},
+			expectErr: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cli := &restoreContextTrackingClient{
+				Client: velerotest.NewFakeControllerRuntimeClient(t,
+					test.restore,
+					builder.ForBackup(ns, "backup-1").StorageLocation("default").Phase(velerov1api.BackupPhaseCompleted).Result(),
+					builder.ForBackupStorageLocation(ns, "default").Provider("myCloud").Bucket("bucket").
+						Phase(velerov1api.BackupStorageLocationPhaseAvailable).Result(),
+				),
+			}
+			if test.deleteRestore {
+				require.NoError(t, cli.Delete(t.Context(), test.restore))
+			}
+
+			store := &persistencemocks.BackupStore{}
+			test.mockStore(store)
+			pluginManager := &pluginmocks.Manager{}
+			pluginManager.On("GetRestoreItemActionsV2").Return(nil, nil)
+			pluginManager.On("CleanupClients")
+
+			ctx := context.WithValue(t.Context(), restoreCtxKey{}, "sentinel")
+			_, err := test.newReconcile(t, cli, store, pluginManager)(ctx, ctrl.Request{
+				NamespacedName: types.NamespacedName{Namespace: ns, Name: "restore-1"},
+			})
+			assert.Equal(t, test.expectErr, err != nil, "got error %v", err)
+			store.AssertExpectations(t)
+
+			calls := map[string][]context.Context{
+				"Backup Get": cli.backupGetCtxs,
+				"BSL Get":    cli.bslGetCtxs,
+			}
+			if test.expectPVBList {
+				calls["PodVolumeBackup List"] = cli.pvbListCtxs
+			}
+			for call, ctxs := range calls {
+				require.NotEmpty(t, ctxs, "expected at least one %s call", call)
+				for _, got := range ctxs {
+					assert.Equal(t, "sentinel", got.Value(restoreCtxKey{}), "%s should use the reconcile context", call)
+				}
+			}
+		})
+	}
 }

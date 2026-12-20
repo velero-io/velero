@@ -38,14 +38,14 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/constant"
-	velerolabel "github.com/vmware-tanzu/velero/pkg/label"
-	velerotypes "github.com/vmware-tanzu/velero/pkg/types"
-	"github.com/vmware-tanzu/velero/pkg/util"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
-	"github.com/vmware-tanzu/velero/pkg/util/logging"
-	veleroutil "github.com/vmware-tanzu/velero/pkg/util/velero"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/constant"
+	velerolabel "github.com/velero-io/velero/pkg/label"
+	velerotypes "github.com/velero-io/velero/pkg/types"
+	"github.com/velero-io/velero/pkg/util"
+	"github.com/velero-io/velero/pkg/util/kube"
+	"github.com/velero-io/velero/pkg/util/logging"
+	veleroutil "github.com/velero-io/velero/pkg/util/velero"
 )
 
 const (
@@ -72,12 +72,12 @@ func GenerateJobName(repo string) string {
 }
 
 // DeleteOldJobs deletes old maintenance jobs and keeps the latest N jobs
-func DeleteOldJobs(cli client.Client, repo velerov1api.BackupRepository, keep int, logger logrus.FieldLogger) error {
+func DeleteOldJobs(ctx context.Context, cli client.Client, repo velerov1api.BackupRepository, keep int, logger logrus.FieldLogger) error {
 	logger.Infof("Start to delete old maintenance jobs. %d jobs will be kept.", keep)
 	// Get the maintenance job list by label
 	jobList := &batchv1api.JobList{}
 	err := cli.List(
-		context.TODO(),
+		ctx,
 		jobList,
 		&client.ListOptions{
 			Namespace: repo.Namespace,
@@ -98,7 +98,7 @@ func DeleteOldJobs(cli client.Client, repo velerov1api.BackupRepository, keep in
 			return jobList.Items[i].CreationTimestamp.Before(&jobList.Items[j].CreationTimestamp)
 		})
 		for i := 0; i < len(jobList.Items)-keep; i++ {
-			err = cli.Delete(context.TODO(), &jobList.Items[i], client.PropagationPolicy(metav1.DeletePropagationBackground))
+			err = cli.Delete(ctx, &jobList.Items[i], client.PropagationPolicy(metav1.DeletePropagationBackground))
 			if err != nil {
 				return err
 			}
@@ -153,10 +153,10 @@ func waitForJobComplete(ctx context.Context, client client.Client, ns string, jo
 	return ret, err
 }
 
-func getResultFromJob(cli client.Client, job *batchv1api.Job) (string, error) {
+func getResultFromJob(ctx context.Context, cli client.Client, job *batchv1api.Job) (string, error) {
 	// Get the maintenance job related pod by label selector
 	podList := &corev1api.PodList{}
-	err := cli.List(context.TODO(), podList, client.InNamespace(job.Namespace), client.MatchingLabels(map[string]string{"job-name": job.Name}))
+	err := cli.List(ctx, podList, client.InNamespace(job.Namespace), client.MatchingLabels(map[string]string{"job-name": job.Name}))
 	if err != nil {
 		return "", err
 	}
@@ -257,6 +257,9 @@ func getJobConfig(
 				repoMaintenanceJobConfig,
 				repoJobConfigKey)
 		}
+
+		// Tolerations are only read from global config, not per-repository
+		result.Tolerations = nil
 	}
 
 	if _, ok := cm.Data[GlobalKeyForRepoMaintenanceJobCM]; ok {
@@ -301,6 +304,11 @@ func getJobConfig(
 		// Pod's annotations are only read from global config, not per-repository
 		if len(globalResult.PodAnnotations) > 0 {
 			result.PodAnnotations = globalResult.PodAnnotations
+		}
+
+		// Tolerations are only read from global config, not per-repository
+		if len(globalResult.Tolerations) > 0 {
+			result.Tolerations = globalResult.Tolerations
 		}
 	}
 
@@ -349,7 +357,7 @@ func WaitJobComplete(cli client.Client, ctx context.Context, jobName, ns string,
 
 	result := ""
 	if maintenanceJob.Status.Failed > 0 {
-		if r, err := getResultFromJob(cli, maintenanceJob); err != nil {
+		if r, err := getResultFromJob(ctx, cli, maintenanceJob); err != nil {
 			log.WithError(err).Warn("Failed to get maintenance job result")
 			result = "Repo maintenance failed but result is not retrievable"
 		} else {
@@ -365,7 +373,7 @@ func WaitJobComplete(cli client.Client, ctx context.Context, jobName, ns string,
 func WaitAllJobsComplete(ctx context.Context, cli client.Client, repo *velerov1api.BackupRepository, limit int, log logrus.FieldLogger) ([]velerov1api.BackupRepositoryMaintenanceStatus, error) {
 	jobList := &batchv1api.JobList{}
 	err := cli.List(
-		context.TODO(),
+		ctx,
 		jobList,
 		&client.ListOptions{
 			Namespace: repo.Namespace,
@@ -412,7 +420,7 @@ func WaitAllJobsComplete(ctx context.Context, cli client.Client, repo *velerov1a
 
 		message := ""
 		if job.Status.Failed > 0 {
-			if msg, err := getResultFromJob(cli, job); err != nil {
+			if msg, err := getResultFromJob(ctx, cli, job); err != nil {
 				log.WithError(err).Warnf("Failed to get result of maintenance job %s", job.Name)
 				message = fmt.Sprintf("Repo maintenance failed but result is not retrievable, err: %v", err)
 			} else {
@@ -481,33 +489,45 @@ func StartNewJob(
 	return maintenanceJob.Name, nil
 }
 
-// buildTolerationsForMaintenanceJob builds the tolerations for maintenance jobs.
-// It includes the required Windows toleration for backward compatibility and filters
-// tolerations from the Velero deployment to only include those with keys that are
-// in the ThirdPartyTolerations allowlist, following the same pattern as labels and annotations.
-func buildTolerationsForMaintenanceJob(deployment *appsv1api.Deployment) []corev1api.Toleration {
-	// Start with the Windows toleration for backward compatibility
+// buildTolerationsForMaintenanceJob builds the tolerations for maintenance jobs:
+// the explicitly configured tolerations (sourced from the maintenance job ConfigMap),
+// plus the required Windows toleration for backward compatibility, plus any toleration
+// on the Velero deployment whose key is in util.ThirdPartyTolerations. The combined
+// list is deduplicated by kube.DeduplicateTolerations.
+//
+// configuredTolerations is appended first so it wins: DeduplicateTolerations
+// keeps only the first occurrence of each exact (Key, Operator, Value, Effect) combination,
+// so an allowlisted deployment toleration or default Windows toleration identical to one
+// already set in the ConfigMap is dropped as a duplicate rather than overriding it.
+func buildTolerationsForMaintenanceJob(deployment *appsv1api.Deployment, configuredTolerations []corev1api.Toleration) []corev1api.Toleration {
 	windowsToleration := corev1api.Toleration{
 		Key:      "os",
 		Operator: "Equal",
 		Effect:   "NoSchedule",
 		Value:    "windows",
 	}
-	result := []corev1api.Toleration{windowsToleration}
 
-	// Filter tolerations from the Velero deployment to only include allowed ones
-	// Only tolerations that exist on the deployment AND have keys in the allowlist are inherited
-	deploymentTolerations := veleroutil.GetTolerationsFromVeleroServer(deployment)
-	for _, k := range util.ThirdPartyTolerations {
-		for _, toleration := range deploymentTolerations {
-			if toleration.Key == k {
-				result = append(result, toleration)
-				break // Only add the first matching toleration for each allowed key
-			}
+	var deploymentTolerations []corev1api.Toleration
+	if deployment != nil {
+		deploymentTolerations = veleroutil.GetTolerationsFromVeleroServer(deployment)
+	}
+
+	merged := make([]corev1api.Toleration, 0, len(configuredTolerations)+1+len(deploymentTolerations))
+	merged = append(merged, configuredTolerations...)
+	merged = append(merged, windowsToleration)
+
+	allowedTolerations := make(map[string]struct{}, len(util.ThirdPartyTolerations))
+	for _, allowed := range util.ThirdPartyTolerations {
+		allowedTolerations[allowed] = struct{}{}
+	}
+
+	for _, t := range deploymentTolerations {
+		if _, ok := allowedTolerations[t.Key]; ok {
+			merged = append(merged, t)
 		}
 	}
 
-	return result
+	return kube.DeduplicateTolerations(merged)
 }
 
 func getPriorityClassName(ctx context.Context, cli client.Client, config *velerotypes.JobConfigs, logger logrus.FieldLogger) string {
@@ -569,6 +589,12 @@ func buildJob(
 	podSecurityContext := veleroutil.GetPodSecurityContextsFromVeleroServer(deployment)
 
 	imagePullSecrets := veleroutil.GetImagePullSecretsFromVeleroServer(deployment)
+
+	// Get the host aliases and DNS settings from the Velero server deployment, so that the
+	// maintenance job resolves the backup storage location the same way as the server
+	hostAliases := veleroutil.GetHostAliasesFromVeleroServer(deployment)
+	dnsPolicy := veleroutil.GetDNSPolicyFromVeleroServer(deployment)
+	dnsConfig := veleroutil.GetDNSConfigFromVeleroServer(deployment)
 
 	// Get image
 	image := veleroutil.GetVeleroServerImage(deployment)
@@ -658,6 +684,11 @@ func buildJob(
 	args = append(args, fmt.Sprintf("--log-level=%s", logLevel.String()))
 	args = append(args, fmt.Sprintf("--log-format=%s", logFormat.String()))
 
+	var configuredTolerations []corev1api.Toleration
+	if config != nil && len(config.Tolerations) > 0 {
+		configuredTolerations = config.Tolerations
+	}
+
 	// build the maintenance job
 	job := &batchv1api.Job{
 		ObjectMeta: metav1.ObjectMeta{
@@ -698,8 +729,11 @@ func buildJob(
 					SecurityContext:    podSecurityContext,
 					Volumes:            volumes,
 					ServiceAccountName: serviceAccount,
-					Tolerations:        buildTolerationsForMaintenanceJob(deployment),
+					Tolerations:        buildTolerationsForMaintenanceJob(deployment, configuredTolerations),
 					ImagePullSecrets:   imagePullSecrets,
+					HostAliases:        hostAliases,
+					DNSPolicy:          dnsPolicy,
+					DNSConfig:          dnsConfig,
 				},
 			},
 		},

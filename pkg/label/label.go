@@ -26,7 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 )
 
 // GetValidName converts an input string to valid Kubernetes label string in accordance to rfc1035 DNS Label spec
@@ -75,8 +75,14 @@ func NewListOptionsForBackup(name string) metav1.ListOptions {
 	}
 }
 
+// NewLabelsForRestore returns the labels used to identify a restore by name.
+// The value is sanitized so it remains a valid Kubernetes label value.
+func NewLabelsForRestore(name string) map[string]string {
+	return map[string]string{velerov1api.RestoreNameLabel: GetValidName(name)}
+}
+
 // NewSelectorForRestore returns a Selector based on the restore name.
 // This is useful for interacting with Listers that need a Selector.
 func NewSelectorForRestore(name string) labels.Selector {
-	return labels.SelectorFromSet(map[string]string{velerov1api.RestoreNameLabel: GetValidName(name)})
+	return labels.SelectorFromSet(NewLabelsForRestore(name))
 }

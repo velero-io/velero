@@ -27,6 +27,7 @@ import (
 
 	"context"
 
+	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 
@@ -37,28 +38,30 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1api "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	"github.com/vmware-tanzu/velero/internal/volume"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	pkgbackup "github.com/vmware-tanzu/velero/pkg/backup"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	"github.com/vmware-tanzu/velero/pkg/metrics"
-	persistencemocks "github.com/vmware-tanzu/velero/pkg/persistence/mocks"
-	"github.com/vmware-tanzu/velero/pkg/plugin/clientmgmt"
-	pluginmocks "github.com/vmware-tanzu/velero/pkg/plugin/mocks"
-	"github.com/vmware-tanzu/velero/pkg/plugin/velero"
-	"github.com/vmware-tanzu/velero/pkg/plugin/velero/mocks"
-	"github.com/vmware-tanzu/velero/pkg/repository"
-	repomanager "github.com/vmware-tanzu/velero/pkg/repository/manager"
-	repomocks "github.com/vmware-tanzu/velero/pkg/repository/mocks"
-	repotypes "github.com/vmware-tanzu/velero/pkg/repository/types"
-	velerotest "github.com/vmware-tanzu/velero/pkg/test"
+	"github.com/velero-io/velero/internal/volume"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	pkgbackup "github.com/velero-io/velero/pkg/backup"
+	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/metrics"
+	persistencemocks "github.com/velero-io/velero/pkg/persistence/mocks"
+	"github.com/velero-io/velero/pkg/plugin/clientmgmt"
+	pluginmocks "github.com/velero-io/velero/pkg/plugin/mocks"
+	"github.com/velero-io/velero/pkg/plugin/velero"
+	"github.com/velero-io/velero/pkg/plugin/velero/mocks"
+	"github.com/velero-io/velero/pkg/repository"
+	repomanager "github.com/velero-io/velero/pkg/repository/manager"
+	repomocks "github.com/velero-io/velero/pkg/repository/mocks"
+	repotypes "github.com/velero-io/velero/pkg/repository/types"
+	velerotest "github.com/velero-io/velero/pkg/test"
 )
 
 type backupDeletionControllerTestData struct {
@@ -91,6 +94,7 @@ func setupBackupDeletionControllerTest(t *testing.T, req *velerov1api.DeleteBack
 		backupStore:       backupStore,
 		controller: NewBackupDeletionReconciler(
 			velerotest.NewLogger(),
+			fakeClient,
 			fakeClient,
 			NewBackupTracker(),
 			nil, // repository manager
@@ -137,7 +141,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		td.fakeClient.Get(ctx, td.req.NamespacedName, res)
 		assert.Equal(t, "Processed", string(res.Status.Phase))
 		assert.Len(t, res.Status.Errors, 1)
-		assert.True(t, strings.HasPrefix(res.Status.Errors[0], "error getting the backup store"))
+		assert.True(t, strings.HasPrefix(res.Status.Errors[0], "backup deletion failed: error getting the backup store"))
 	})
 
 	t.Run("missing spec.backupName", func(t *testing.T) {
@@ -153,7 +157,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Processed", string(res.Status.Phase))
 		assert.Len(t, res.Status.Errors, 1)
-		assert.Equal(t, "spec.backupName is required", res.Status.Errors[0])
+		assert.Equal(t, "backup deletion failed: spec.backupName is required", res.Status.Errors[0])
 	})
 
 	t.Run("existing deletion requests for the backup are deleted", func(t *testing.T) {
@@ -221,7 +225,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Processed", string(res.Status.Phase))
 		assert.Len(t, res.Status.Errors, 1)
-		assert.Equal(t, "backup is still in progress", res.Status.Errors[0])
+		assert.Equal(t, "backup deletion failed: backup is still in progress", res.Status.Errors[0])
 	})
 
 	t.Run("unable to find backup", func(t *testing.T) {
@@ -235,7 +239,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Processed", string(res.Status.Phase))
 		assert.Len(t, res.Status.Errors, 1)
-		assert.Equal(t, "backup not found", res.Status.Errors[0])
+		assert.Equal(t, "backup deletion failed: backup not found", res.Status.Errors[0])
 	})
 	t.Run("unable to find backup storage location", func(t *testing.T) {
 		backup := builder.ForBackup(velerov1api.DefaultNamespace, "foo").StorageLocation("default").Result()
@@ -250,7 +254,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Processed", string(res.Status.Phase))
 		assert.Len(t, res.Status.Errors, 1)
-		assert.Equal(t, "backup storage location default not found", res.Status.Errors[0])
+		assert.Equal(t, "backup deletion failed: backup storage location default not found", res.Status.Errors[0])
 	})
 
 	t.Run("backup storage location is in read-only mode", func(t *testing.T) {
@@ -267,7 +271,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Processed", string(res.Status.Phase))
 		assert.Len(t, res.Status.Errors, 1)
-		assert.Equal(t, "cannot delete backup because backup storage location default is currently in read-only mode", res.Status.Errors[0])
+		assert.Equal(t, "backup deletion failed: cannot delete backup because backup storage location default is currently in read-only mode", res.Status.Errors[0])
 	})
 
 	t.Run("backup storage location is in unavailable state", func(t *testing.T) {
@@ -284,7 +288,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Processed", string(res.Status.Phase))
 		assert.Len(t, res.Status.Errors, 1)
-		assert.Equal(t, "cannot delete backup because backup storage location default is currently in Unavailable state", res.Status.Errors[0])
+		assert.Equal(t, "backup deletion failed: cannot delete backup because backup storage location default is currently in Unavailable state", res.Status.Errors[0])
 	})
 
 	t.Run("full delete, no errors", func(t *testing.T) {
@@ -292,7 +296,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 
 		// Clear out resource labels to make sure the controller adds them and does not
 		// panic when encountering a nil Labels map
-		// (https://github.com/vmware-tanzu/velero/issues/1546)
+		// (https://github.com/velero-io/velero/issues/1546)
 		input.Labels = nil
 
 		backup := builder.ForBackup(velerov1api.DefaultNamespace, "foo").Result()
@@ -595,7 +599,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		input := defaultTestDbr()
 		// Clear out resource labels to make sure the controller adds them and does not
 		// panic when encountering a nil Labels map
-		// (https://github.com/vmware-tanzu/velero/issues/1546)
+		// (https://github.com/velero-io/velero/issues/1546)
 		input.Labels = nil
 
 		location := &velerov1api.BackupStorageLocation{
@@ -680,7 +684,7 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		input := defaultTestDbr()
 		// Clear out resource labels to make sure the controller adds them and does not
 		// panic when encountering a nil Labels map
-		// (https://github.com/vmware-tanzu/velero/issues/1546)
+		// (https://github.com/velero-io/velero/issues/1546)
 		input.Labels = nil
 
 		location := &velerov1api.BackupStorageLocation{
@@ -877,7 +881,132 @@ func TestBackupDeletionControllerReconcile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Processed", string(res.Status.Phase))
 		assert.Len(t, res.Status.Errors, 1)
-		assert.Equal(t, "backup not found", res.Status.Errors[0])
+		assert.Equal(t, "backup deletion failed: backup not found", res.Status.Errors[0])
+	})
+
+	t.Run("CSI VolumeSnapshots owned by the backup are cleaned up in workload namespaces when the backup has no tarball", func(t *testing.T) {
+		// A backup that was InProgress when the Velero server restarted is
+		// marked Failed and never uploads a tarball, but the CSI
+		// VolumeSnapshots it created in the workload namespace remain.
+		backup := builder.ForBackup(velerov1api.DefaultNamespace, "foo").
+			StorageLocation("default").Phase(velerov1api.BackupPhaseFailed).Result()
+		backup.UID = "uid"
+
+		location := &velerov1api.BackupStorageLocation{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: backup.Namespace,
+				Name:      backup.Spec.StorageLocation,
+			},
+			Spec: velerov1api.BackupStorageLocationSpec{
+				Provider: "objStoreProvider",
+				StorageType: velerov1api.StorageType{
+					ObjectStorage: &velerov1api.ObjectStorageLocation{
+						Bucket: "bucket",
+					},
+				},
+			},
+			Status: velerov1api.BackupStorageLocationStatus{
+				Phase: velerov1api.BackupStorageLocationPhaseAvailable,
+			},
+		}
+
+		newVS := func(namespace, name string, labels map[string]string) (*snapshotv1api.VolumeSnapshot, *snapshotv1api.VolumeSnapshotContent) {
+			vs := builder.ForVolumeSnapshot(namespace, name).ObjectMeta(builder.WithLabelsMap(labels)).
+				SourcePVC("some-pvc").Status().BoundVolumeSnapshotContentName(name + "-content").Result()
+			vsc := builder.ForVolumeSnapshotContent(name+"-content").
+				DeletionPolicy(snapshotv1api.VolumeSnapshotContentRetain).
+				VolumeSnapshotRef(namespace, name, "").Result()
+			return vs, vsc
+		}
+		// Owned by this backup.
+		ownedVS, ownedVSC := newVS("user-ns", "vs-owned", map[string]string{
+			velerov1api.BackupNameLabel: "foo",
+			velerov1api.BackupUIDLabel:  "uid",
+		})
+		// Owned by a same-named backup of another Velero installation.
+		otherVS, otherVSC := newVS("user-ns", "vs-other", map[string]string{
+			velerov1api.BackupNameLabel: "foo",
+			velerov1api.BackupUIDLabel:  "other-uid",
+		})
+		// No backup UID label in a workload namespace: ownership can't be proven.
+		legacyVS, legacyVSC := newVS("user-ns", "vs-legacy", map[string]string{
+			velerov1api.BackupNameLabel: "foo",
+		})
+		// No backup UID label in the backup's own namespace: cleaned as before.
+		legacyVeleroNsVS, legacyVeleroNsVSC := newVS(velerov1api.DefaultNamespace, "vs-legacy-velero-ns", map[string]string{
+			velerov1api.BackupNameLabel: "foo",
+		})
+
+		td := setupBackupDeletionControllerTest(t, defaultTestDbr(), backup, location,
+			ownedVS, ownedVSC, otherVS, otherVSC, legacyVS, legacyVSC, legacyVeleroNsVS, legacyVeleroNsVSC)
+		// The controller manager's client only sees the Velero namespace.
+		td.controller.Client = newNamespaceScopedClient(td.fakeClient.(client.WithWatch), velerov1api.DefaultNamespace)
+
+		pluginManager := &pluginmocks.Manager{}
+		pluginManager.On("GetDeleteItemActions").Return([]velero.DeleteItemAction{new(mocks.DeleteItemAction)}, nil)
+		pluginManager.On("CleanupClients")
+		td.controller.newPluginManager = func(logrus.FieldLogger) clientmgmt.Manager { return pluginManager }
+
+		td.backupStore.On("GetBackupVolumeSnapshots", backup.Name).Return(nil, nil)
+		td.backupStore.On("GetBackupContents", backup.Name).Return(nil, fmt.Errorf("key not found"))
+		td.backupStore.On("DeleteBackup", backup.Name).Return(nil)
+
+		_, err := td.controller.Reconcile(t.Context(), td.req)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			vs      *snapshotv1api.VolumeSnapshot
+			deleted bool
+		}{
+			{vs: ownedVS, deleted: true},
+			{vs: otherVS, deleted: false},
+			{vs: legacyVS, deleted: false},
+			{vs: legacyVeleroNsVS, deleted: true},
+		} {
+			err = td.fakeClient.Get(t.Context(), types.NamespacedName{Namespace: tc.vs.Namespace, Name: tc.vs.Name}, &snapshotv1api.VolumeSnapshot{})
+			expectedPolicy := snapshotv1api.VolumeSnapshotContentRetain
+			if tc.deleted {
+				assert.True(t, apierrors.IsNotFound(err), "Expected VolumeSnapshot %s/%s to be deleted, but actual error: %v", tc.vs.Namespace, tc.vs.Name, err)
+				expectedPolicy = snapshotv1api.VolumeSnapshotContentDelete
+			} else {
+				require.NoError(t, err, "Expected VolumeSnapshot %s/%s to be kept", tc.vs.Namespace, tc.vs.Name)
+			}
+
+			res := &snapshotv1api.VolumeSnapshotContent{}
+			require.NoError(t, td.fakeClient.Get(t.Context(), types.NamespacedName{Name: tc.vs.Name + "-content"}, res))
+			assert.Equal(t, expectedPolicy, res.Spec.DeletionPolicy, "VolumeSnapshotContent of %s/%s", tc.vs.Namespace, tc.vs.Name)
+		}
+	})
+}
+
+// newNamespaceScopedClient mimics the controller manager's cached client, whose
+// cache only covers the given namespace: namespaced objects in other namespaces
+// are neither listed nor readable, cluster-scoped objects are.
+func newNamespaceScopedClient(c client.WithWatch, namespace string) client.Client {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Namespace != "" && key.Namespace != namespace {
+				return fmt.Errorf("unable to get: %s because of unknown namespace for the cache", key)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			items, err := meta.ExtractList(list)
+			if err != nil {
+				return err
+			}
+			visible := []runtime.Object{}
+			for _, item := range items {
+				if obj, ok := item.(client.Object); ok && obj.GetNamespace() != "" && obj.GetNamespace() != namespace {
+					continue
+				}
+				visible = append(visible, item)
+			}
+			return meta.SetList(list, visible)
+		},
 	})
 }
 
@@ -1181,9 +1310,11 @@ func TestDeleteMovedSnapshots(t *testing.T) {
 			}
 
 			veleroBackup := &velerov1api.Backup{}
+			fakeClient := velerotest.NewFakeControllerRuntimeClient(t, objs...)
 			controller := NewBackupDeletionReconciler(
 				velerotest.NewLogger(),
-				velerotest.NewFakeControllerRuntimeClient(t, objs...),
+				fakeClient,
+				fakeClient,
 				NewBackupTracker(),
 				test.repoMgr,
 				metrics.NewServerMetrics(),
@@ -1213,4 +1344,115 @@ func TestDeleteMovedSnapshots(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIsTarballNotFoundError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil error", nil, false},
+		{"generic not found", errors.New("not found"), true},
+		{"generic does not exist", errors.New("does not exist"), true},
+		{"aws s3 nosuchkey", errors.New("nosuchkey"), true},
+		{"azure blobnotfound", errors.New("blobnotfound"), true},
+		{"gcs objectnotexist", errors.New("objectnotexist"), true},
+		{"gcs object doesn't exist", errors.New("storage: object doesn't exist"), true},
+		{
+			"gcs object doesn't exist in wrapped error",
+			errors.New("error downloading backup tarball, CSI snapshot cleanup was skipped: rpc error: code = Unknown desc = storage: object doesn't exist"),
+			true,
+		},
+		{"transient network error", errors.New("connection refused"), false},
+		{"auth failure", errors.New("access denied"), false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isTarballNotFoundError(tc.err))
+		})
+	}
+}
+
+func TestDeletionRejectsUnsupportedUploaderBeforeMutation(t *testing.T) {
+	for _, uploaderType := range []string{"unsupported", "restic", ""} {
+		t.Run(fmt.Sprintf("uploader=%q", uploaderType), func(t *testing.T) {
+			dbr := defaultTestDbr()
+			backup := builder.ForBackup(dbr.Namespace, dbr.Spec.BackupName).
+				StorageLocation("location-1").Phase(velerov1api.BackupPhaseCompleted).Result()
+			pvb := builder.ForPodVolumeBackup(dbr.Namespace, "pvb").
+				UploaderType(uploaderType).
+				ObjectMeta(builder.WithLabels(velerov1api.BackupNameLabel, backup.Name)).Result()
+			td := setupBackupDeletionControllerTest(t, dbr, backup, defaultLocation(dbr.Namespace), pvb)
+
+			_, err := td.controller.Reconcile(t.Context(), td.req)
+			require.NoError(t, err)
+			require.NoError(t, td.fakeClient.Get(t.Context(), client.ObjectKeyFromObject(dbr), dbr))
+			require.Equal(t, velerov1api.DeleteBackupRequestPhaseProcessed, dbr.Status.Phase)
+			require.Len(t, dbr.Status.Errors, 1)
+			require.Contains(t, dbr.Status.Errors[0], "invalid uploader type")
+			require.NoError(t, td.fakeClient.Get(t.Context(), client.ObjectKeyFromObject(backup), backup))
+			require.Equal(t, velerov1api.BackupPhaseCompleted, backup.Status.Phase)
+			require.NoError(t, td.fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pvb), pvb))
+			require.Empty(t, td.backupStore.Calls)
+		})
+	}
+}
+
+// bslContextTrackingClient records the context used to get a BackupStorageLocation.
+type bslContextTrackingClient struct {
+	client.Client
+	gotBSLGetCtx context.Context
+}
+
+func (c *bslContextTrackingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*velerov1api.BackupStorageLocation); ok {
+		c.gotBSLGetCtx = ctx
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestBackupDeletionControllerReconcile_BSLLookupUsesRequestContext(t *testing.T) {
+	backup := builder.ForBackup(velerov1api.DefaultNamespace, "foo").StorageLocation("default").Result()
+	location := builder.ForBackupStorageLocation("velero", "default").Phase(velerov1api.BackupStorageLocationPhaseAvailable).AccessMode(velerov1api.BackupStorageLocationAccessModeReadOnly).Result()
+	dbr := defaultTestDbr()
+
+	trackingClient := &bslContextTrackingClient{
+		Client: velerotest.NewFakeControllerRuntimeClient(t, location, backup, dbr),
+	}
+	pluginManager := &pluginmocks.Manager{}
+	pluginManager.On("CleanupClients").Return(nil)
+
+	r := NewBackupDeletionReconciler(
+		velerotest.NewLogger(),
+		trackingClient,
+		trackingClient,
+		NewBackupTracker(),
+		nil, // repository manager
+		metrics.NewServerMetrics(),
+		nil, // discovery helper
+		func(logrus.FieldLogger) clientmgmt.Manager { return pluginManager },
+		NewFakeSingleObjectBackupStoreGetter(&persistencemocks.BackupStore{}),
+		velerotest.NewFakeCredentialsFileStore("", nil),
+		nil,
+	)
+
+	type ctxKeyType string
+	key := ctxKeyType("test-context-key")
+	sentinel := "sentinel-bsl-lookup"
+	ctx := context.WithValue(t.Context(), key, sentinel)
+
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: dbr.Namespace, Name: dbr.Name}})
+	require.NoError(t, err)
+
+	require.NotNil(t, trackingClient.gotBSLGetCtx, "the BackupStorageLocation was never fetched")
+	assert.Equal(t, sentinel, trackingClient.gotBSLGetCtx.Value(key))
+
+	// The read-only location still stops the deletion.
+	res := &velerov1api.DeleteBackupRequest{}
+	require.NoError(t, trackingClient.Client.Get(t.Context(), types.NamespacedName{Namespace: dbr.Namespace, Name: dbr.Name}, res))
+	assert.Equal(t, velerov1api.DeleteBackupRequestPhaseProcessed, res.Status.Phase)
+	require.Len(t, res.Status.Errors, 1)
+	assert.Contains(t, res.Status.Errors[0], "read-only mode")
 }
