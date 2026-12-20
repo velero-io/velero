@@ -8,7 +8,7 @@ Source references point at `1342339994850613eb7f967eaa20e1149f6ddb6e`.
 
 ## Abstract
 
-Define how a Restore is cancelled under the unified cancellation model: where each Restore controller checks for the signal, what each phase still completes after acceptance, how PodVolumeRestores, DataDownloads and plugin operations are cancelled, what is persisted so an operator can tell restored items from never-attempted ones, and what restart and deletion do to a cancelled Restore.
+Define how a Restore is cancelled under the unified cancellation model: where each Restore controller checks for the signal, what each phase still completes after acceptance, how PodVolumeRestores, DataDownloads and plugin operations are cancelled, how an operator can distinguish recorded outcomes from work that cannot be confirmed, and what restart and deletion do to a cancelled Restore.
 
 ## Background
 
@@ -28,9 +28,9 @@ Phase writes use a merge patch without an optimistic lock.
 
 ## Goals
 
-- Reach `Cancelled` from every non-terminal Restore phase while keeping the Restore object, its logs and the results and resource list for everything that was processed.
+- Reach `Cancelled` from every non-terminal Restore phase while keeping the Restore object, its logs and all available item results.
 - Stop admitting restore work at defined checkpoints and cancel PodVolumeRestores, DataDownloads and plugin operations through their existing paths, reporting what could not be confirmed.
-- Keep a cancelled Restore safe to reason about: restored, skipped, failed and never-attempted items are distinguishable, destination storage is never removed by cancellation, and restart and deletion preserve the cancelled outcome.
+- Report which items Velero never attempted and where the outcome is unknown. Cancellation preserves destination storage. Restarts and deletion preserve the cancelled outcome.
 
 ## Non Goals
 
@@ -80,8 +80,8 @@ The shared implementation should provide this helper so that Backup and Restore 
 
 | Work | Cancellation path |
 |---|---|
-| Items not yet processed, including additional items returned by actions | Not started; counted as never attempted |
-| A create or patch of one item already sent to the API server | Finishes; its real outcome is recorded in the resource list |
+| Items not yet processed, including additional items returned by actions | Do not start them. Count them only when the controller knows which items it did not attempt. |
+| A create or patch of one item already sent to the API server | Let the call finish and record its outcome if available. See section 6 if the controller crashes. |
 | PodVolumeRestore | Set `spec.cancel` on every PodVolumeRestore labelled with this Restore's UID, as the startup recovery already does, cancel the engine's pod volume context and stop waiting for the group; the PodVolumeRestore controller moves them to `Canceling` and `Canceled` |
 | DataDownload created by the CSI `PVCRestoreItemAction` | Call `Cancel(operationID)`, which sets `spec.cancel` on the DataDownload; its controller cancels the transfer and removes the restore pod and PVC it created |
 | Other `RestoreItemAction` v2 operations with an operation ID | Call `Cancel(operationID)`; the plugin may treat it as a no-op |
@@ -108,9 +108,22 @@ The hook wait is the finalizer step that cancellation cuts.
 ### 5. What the operator sees
 
 `status.phase` is `Cancelled`; `status.cancellation.reason` says whether the wrap-up settled everything or left unconfirmed work; `status.progress` stays at the point where admission stopped.
-Conditions, with names to be aligned with the Backup design, cover admission (`AdmissionClosed`, with the number of never-attempted items in its message), pod volume restores (`PodVolumeRestoresSettled`), plugin operations (`PluginOperationsSettled`), hooks (`HooksSettled`), the finalizer steps (`VolumesFinalized`) and the artifacts (`DiagnosticsPersisted`), each `True`, `False` or `Unknown` with a reason and a bounded message.
-Object storage receives the same files as a completed Restore, for the processed part: the results file with warnings and errors, `restore-<name>-resource-list.json.gz` with every processed item as `created`, `updated`, `skipped` or `failed`, the item operation list, the volume information and the log.
-`velero restore describe --details` shows them unchanged, and the resource list is the reconciliation tool: an item marked `created` was created by this Restore and carries the `velero.io/restore-name` and `velero.io/backup-name` labels, an item marked `updated` existed before the Restore and must not be removed on the strength of the label, and an item absent from the list was never attempted.
+Conditions, with names to be aligned with the Backup design, cover admission (`AdmissionClosed`, with a count of never-attempted items only when known), pod volume restores (`PodVolumeRestoresSettled`), plugin operations (`PluginOperationsSettled`), hooks (`HooksSettled`), the finalizer steps (`VolumesFinalized`) and the artifacts (`DiagnosticsPersisted`), each `True`, `False` or `Unknown` with a reason and a bounded message.
+During wrap-up Velero saves the available results, resource list, item operation list, volume information and log to object storage.
+The resource list (`restore-<name>-resource-list.json.gz`) keeps the existing `created`, `updated`, `skipped` and `failed` outcomes.
+An item marked `created` was created by this Restore and carries the `velero.io/restore-name` and `velero.io/backup-name` labels.
+An item marked `updated` already existed. A restore label alone is no reason to remove it.
+
+For a selected item, absence from the list means "never attempted" only if the list accounts for every attempt up to the point where work stopped.
+A successful upload alone does not establish that the list is complete.
+If the controller cannot confirm completeness, the `DiagnosticsPersisted` message must say so.
+`velero restore describe --details` shows this warning alongside the available results.
+The outcome for a missing item is then unknown. The resource list format stays the same.
+
+For example, a Restore selects ConfigMaps `app/a` and `app/b` in that order.
+The controller finishes `app/a`, accepts cancellation before starting `app/b` and saves the complete list with only `app/a`.
+The operator can conclude that Velero never attempted `app/b`.
+
 A request accepted before the run started leaves no artifacts, which `describe` and `download` report as never created rather than as a failed upload; a failed upload after a run is a `False` `DiagnosticsPersisted` condition.
 The `restore create --wait` loop, `restore logs`, the download request controller's artifact check and the restore outcome metrics gain the new phase; a `restore_cancelled_total` counter sits next to the existing success, partial failure and failure counters.
 
@@ -119,6 +132,12 @@ The `restore create --wait` loop, `restore logs`, the download request controlle
 On startup the server marks `InProgress` Restores as `Failed` and cancels their DataDownloads and PodVolumeRestores.
 With cancellation, a Restore with `spec.cancel` set or already `Cancelling` is excluded from that marking and handed to the wrap-up instead: accept if not yet accepted, cancel the children exactly as the recovery code does today, call `Cancel` for the operations in the persisted operation list if one was written, run the finalizer steps where the restored PVCs are known from the volume information, and record `Cancelled`.
 Work the dead process did not persist is recorded as unconfirmed: hooks have no tracker after a restart, and operations that were never written cannot be cancelled.
+
+For example, suppose the API server creates `app/b` but the controller crashes before saving the result.
+If the only surviving entry is for `app/a`, the recovering controller cannot tell from the list whether Velero attempted `app/b`.
+Keep the recorded result for `app/a`, report the gap as unconfirmed and omit the count of never-attempted items if it is unknown.
+Do not retry or remove `app/b` based on the missing entry.
+
 A `Cancelling` Restore never resumes normal processing after a restart, even if `spec.cancel` was cleared.
 The same applies to the operations and finalizer controllers, which must not continue their normal progression on a Restore that records acceptance.
 
@@ -140,6 +159,7 @@ Hooks follow section 3; the `Finalizing` checkpoint is included because the RFC 
 | Case | Required result |
 |---|---|
 | Request before validation | No validation or backup fetch; `Cancelled` with no artifacts and no `Cancelling` work |
+| Request between two selected items, complete resource list | Preserve the first result and report the second item as never attempted |
 | Request during an item group | The current item finishes; no further item or additional item starts; the resource list holds the processed part |
 | Request while pod volume restores run | Their `spec.cancel` is set and the engine stops waiting; their final phases are their own, and the condition reports what was unconfirmed |
 | Request while a DataDownload runs | `Cancel(operationID)` is called once; the DataDownload cancels and cleans up its own pod and PVC; the destination PVC remains |
@@ -151,6 +171,7 @@ Hooks follow section 3; the `Finalizing` checkpoint is included because the RFC 
 | Normal completion commits first | The request is too late; the terminal phase and timestamps stay |
 | Stale phase writer after acceptance | It conflicts, re-reads, and defers to the wrap-up; `Cancelling` is never overwritten |
 | Restart before acceptance | The Restore is not marked `Failed`; the wrap-up runs from persisted state |
+| Crash after an API write but before its result is persisted | Preserve known results, report incomplete diagnostics and leave the missing outcome unknown. Do not retry the write or delete the object based on the missing entry. |
 | Restart during `Cancelling` | The wrap-up continues; recorded conditions are kept, missing state is unconfirmed |
 | Deletion before acceptance | Deletion proceeds; the cancellation request is rejected |
 | Deletion after acceptance | Deletion waits for `Cancelled` |
