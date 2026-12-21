@@ -2442,3 +2442,112 @@ func TestGenericRestoreCleanUp(t *testing.T) {
 		})
 	}
 }
+
+func TestGetRestorePVCVolumeAttributesClass(t *testing.T) {
+	scName := "fake-sc"
+	emptySCName := ""
+	missingSCName := "missing-sc"
+	gold := "gold"
+	silver := "silver"
+
+	storageClass := &storagev1api.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: scName},
+		Provisioner: "fake-driver",
+	}
+	vacGold := &storagev1api.VolumeAttributesClass{
+		ObjectMeta: metav1.ObjectMeta{Name: gold},
+		DriverName: "fake-driver",
+	}
+	vacOtherDriver := &storagev1api.VolumeAttributesClass{
+		ObjectMeta: metav1.ObjectMeta{Name: gold},
+		DriverName: "other-driver",
+	}
+
+	targetPVC := func(sc *string, vac *string) *corev1api.PersistentVolumeClaim {
+		return &corev1api.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "fake-ns", Name: "fake-target-pvc"},
+			Spec: corev1api.PersistentVolumeClaimSpec{
+				StorageClassName:          sc,
+				VolumeAttributesClassName: vac,
+			},
+		}
+	}
+	targetPV := func(vac *string) *corev1api.PersistentVolume {
+		return &corev1api.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "fake-target-pv"},
+			Spec:       corev1api.PersistentVolumeSpec{VolumeAttributesClassName: vac},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		kubeObjects []runtime.Object
+		targetPVC   *corev1api.PersistentVolumeClaim
+		targetPV    *corev1api.PersistentVolume
+		expected    *string
+	}{
+		{
+			name:      "new volume, target PVC without VAC",
+			targetPVC: targetPVC(&scName, nil),
+		},
+		{
+			name:        "new volume, VAC exists and matches the provisioner",
+			kubeObjects: []runtime.Object{storageClass, vacGold},
+			targetPVC:   targetPVC(&scName, &gold),
+			expected:    &gold,
+		},
+		{
+			name:        "new volume, VAC does not exist",
+			kubeObjects: []runtime.Object{storageClass},
+			targetPVC:   targetPVC(&scName, &gold),
+		},
+		{
+			name:        "new volume, VAC belongs to another driver",
+			kubeObjects: []runtime.Object{storageClass, vacOtherDriver},
+			targetPVC:   targetPVC(&scName, &gold),
+		},
+		{
+			name:        "new volume, StorageClass cannot be resolved, VAC is kept",
+			kubeObjects: []runtime.Object{vacOtherDriver},
+			targetPVC:   targetPVC(&missingSCName, &gold),
+			expected:    &gold,
+		},
+		{
+			name:        "new volume, no StorageClass, VAC is kept",
+			kubeObjects: []runtime.Object{vacOtherDriver},
+			targetPVC:   targetPVC(&emptySCName, &gold),
+			expected:    &gold,
+		},
+		{
+			name:      "existing volume, PV VAC is used even if the target PVC wants another one",
+			targetPVC: targetPVC(&scName, &gold),
+			targetPV:  targetPV(&silver),
+			expected:  &silver,
+		},
+		{
+			name:      "existing volume, PV without VAC",
+			targetPVC: targetPVC(&scName, &gold),
+			targetPV:  targetPV(nil),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			e := genericRestoreExposer{
+				kubeClient: fake.NewSimpleClientset(test.kubeObjects...),
+				log:        velerotest.NewLogger(),
+			}
+			assert.Equal(t, test.expected, e.getRestorePVCVolumeAttributesClass(t.Context(), test.targetPVC, test.targetPV))
+		})
+	}
+
+	t.Run("restore PVC is created with the VAC", func(t *testing.T) {
+		kubeClient := fake.NewSimpleClientset(storageClass, vacGold)
+		e := genericRestoreExposer{kubeClient: kubeClient, log: velerotest.NewLogger()}
+		owner := corev1api.ObjectReference{Namespace: velerov1.DefaultNamespace, Name: "fake-restore", UID: "fake-uid"}
+
+		restorePVC, err := e.createRestorePVC(t.Context(), owner, targetPVC(&scName, &gold), nil, "", "", time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, &gold, restorePVC.Spec.VolumeAttributesClassName)
+	})
+}
