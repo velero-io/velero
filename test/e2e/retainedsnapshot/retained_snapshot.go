@@ -991,6 +991,16 @@ func (c *retainedSnapshotCase) unblockRelease(handle string) {
 // expectReleaseMissed asserts the release of the snapshot missed: the snapshot
 // stays; the end of the chain proves it stays past later releases.
 func (c *chainCase) expectReleaseMissed(handle string) {
+	// The node-agent issues the release after the DataUpload completes, so a
+	// completed backup does not mean the release was tried yet. Wait for its
+	// attempt before the caller removes the blocker, or a late attempt would
+	// delete the snapshot.
+	Eventually(func() string {
+		logs, _, err := KubectlExec(c.Ctx, "logs", "-n", c.VeleroCfg.VeleroNamespace, "daemonset/node-agent", "--tail=-1")
+		Expect(err).NotTo(HaveOccurred())
+		return logs
+	}, 2*time.Minute, 5*time.Second).Should(ContainSubstring(fmt.Sprintf("of snapshot %s already exists, an earlier deletion request is in flight", handle)),
+		"the node-agent log shows no release attempt for snapshot %s", handle)
 	c.expectStorageSnapshot(handle, true)
 }
 

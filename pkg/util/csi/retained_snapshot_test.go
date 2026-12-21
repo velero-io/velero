@@ -274,7 +274,7 @@ func TestDeleteRetainedSnapshotIssuesWithoutWaiting(t *testing.T) {
 			record := retainedTestRecord()
 			c := statusClient(t, conflicts)
 
-			require.NoError(t, DeleteRetainedSnapshot(t.Context(), c, record, retainedTestBackupUID, velerotest.NewLogger()))
+			require.NoError(t, DeleteRetainedSnapshot(t.Context(), c, c, record, retainedTestBackupUID, velerotest.NewLogger()))
 			left, err := getTempVSC(t, c, record)
 			require.NoError(t, err, "the content is left to the sidecar")
 			assert.NotNil(t, left.DeletionTimestamp)
@@ -296,10 +296,10 @@ func TestDeleteRetainedSnapshotInFlight(t *testing.T) {
 
 	t.Run("being deleted", func(t *testing.T) {
 		c := statusClient(t, 0)
-		require.NoError(t, DeleteRetainedSnapshot(t.Context(), c, record, retainedTestBackupUID, velerotest.NewLogger()))
+		require.NoError(t, DeleteRetainedSnapshot(t.Context(), c, c, record, retainedTestBackupUID, velerotest.NewLogger()))
 		before, err := getTempVSC(t, c, record)
 		require.NoError(t, err)
-		require.NoError(t, DeleteRetainedSnapshot(t.Context(), c, record, retainedTestBackupUID, velerotest.NewLogger()))
+		require.NoError(t, DeleteRetainedSnapshot(t.Context(), c, c, record, retainedTestBackupUID, velerotest.NewLogger()))
 		after, err := getTempVSC(t, c, record)
 		require.NoError(t, err)
 		assert.Equal(t, before.ResourceVersion, after.ResourceVersion, "left alone")
@@ -308,12 +308,29 @@ func TestDeleteRetainedSnapshotInFlight(t *testing.T) {
 	t.Run("created but not deleted", func(t *testing.T) {
 		leftover := BuildTempVSCForRetainedSnapshot(record, retainedTestBackupUID)
 		c := statusClient(t, 0, leftover)
-		require.NoError(t, DeleteRetainedSnapshot(t.Context(), c, record, retainedTestBackupUID, velerotest.NewLogger()))
+		require.NoError(t, DeleteRetainedSnapshot(t.Context(), c, c, record, retainedTestBackupUID, velerotest.NewLogger()))
 		left, err := getTempVSC(t, c, record)
 		require.NoError(t, err)
 		assert.NotNil(t, left.DeletionTimestamp)
 		require.NotNil(t, left.Status.SnapshotHandle)
 		assert.Equal(t, retainedTestHandle, *left.Status.SnapshotHandle)
+	})
+
+	// The client of a controller manager reads from a cache. A content the
+	// cache has not seen yet must not be taken for a finished deletion: the
+	// reader finds it, and the deletion is issued.
+	t.Run("created but not yet in the client's cache", func(t *testing.T) {
+		leftover := BuildTempVSCForRetainedSnapshot(record, retainedTestBackupUID)
+		c := statusClient(t, 0, leftover)
+		stale := interceptor.NewClient(c.(crclient.WithWatch), interceptor.Funcs{
+			Get: func(_ context.Context, _ crclient.WithWatch, key crclient.ObjectKey, _ crclient.Object, _ ...crclient.GetOption) error {
+				return apierrors.NewNotFound(snapshotv1api.Resource("volumesnapshotcontents"), key.Name)
+			},
+		})
+		require.NoError(t, DeleteRetainedSnapshot(t.Context(), stale, c, record, retainedTestBackupUID, velerotest.NewLogger()))
+		left, err := getTempVSC(t, c, record)
+		require.NoError(t, err)
+		assert.NotNil(t, left.DeletionTimestamp)
 	})
 }
 
@@ -335,7 +352,7 @@ func TestDeleteRetainedSnapshotNotIssued(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			base := velerotest.NewFakeControllerRuntimeClientBuilder(t).WithStatusSubresource(&snapshotv1api.VolumeSnapshotContent{}).Build()
 			c := interceptor.NewClient(base.(crclient.WithWatch), funcs)
-			require.ErrorContains(t, DeleteRetainedSnapshot(t.Context(), c, record, retainedTestBackupUID, velerotest.NewLogger()), "refused")
+			require.ErrorContains(t, DeleteRetainedSnapshot(t.Context(), c, c, record, retainedTestBackupUID, velerotest.NewLogger()), "refused")
 		})
 	}
 }
@@ -345,7 +362,7 @@ func TestDeleteRetainedSnapshotNotIssued(t *testing.T) {
 func TestDeleteRetainedSnapshotInvalidRecord(t *testing.T) {
 	c := velerotest.NewFakeControllerRuntimeClient(t)
 	for _, record := range []*velerov2alpha1api.RetainedCSIStorageSnapshot{nil, {Driver: "d"}, {CSISnapshotHandle: "h"}} {
-		require.Error(t, DeleteRetainedSnapshot(t.Context(), c, record, retainedTestBackupUID, velerotest.NewLogger()))
+		require.Error(t, DeleteRetainedSnapshot(t.Context(), c, c, record, retainedTestBackupUID, velerotest.NewLogger()))
 	}
 	list := &snapshotv1api.VolumeSnapshotContentList{}
 	require.NoError(t, c.List(t.Context(), list))

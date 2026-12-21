@@ -178,9 +178,14 @@ func BuildTempVSCForRetainedSnapshot(record *velerov2alpha1api.RetainedCSIStorag
 // still in flight; the deletion is treated as issued. One an earlier request
 // created but did not get to delete is seeded and deleted here. An error means
 // the deletion could not be issued.
+//
+// reader reads the content after an AlreadyExists or a status conflict. It
+// must not be a cache: a cache that has not seen the content yet answers
+// NotFound, which would be taken for a finished deletion.
 func DeleteRetainedSnapshot(
 	ctx context.Context,
 	crClient crclient.Client,
+	reader crclient.Reader,
 	record *velerov2alpha1api.RetainedCSIStorageSnapshot,
 	backupUID types.UID,
 	log logrus.FieldLogger,
@@ -196,7 +201,7 @@ func DeleteRetainedSnapshot(
 			return errors.Wrapf(err, "error creating static VolumeSnapshotContent %s", vsc.Name)
 		}
 		existing := &snapshotv1api.VolumeSnapshotContent{}
-		if err := crClient.Get(ctx, key, existing); err != nil {
+		if err := reader.Get(ctx, key, existing); err != nil {
 			if apierrors.IsNotFound(err) {
 				log.Infof("Static VolumeSnapshotContent %s of snapshot %s is gone, an earlier deletion request finished", vsc.Name, record.CSISnapshotHandle)
 				return nil
@@ -225,7 +230,7 @@ func DeleteRetainedSnapshot(
 			vsc.Status.SnapshotHandle = &record.CSISnapshotHandle
 			err := crClient.Status().Update(ctx, vsc)
 			if apierrors.IsConflict(err) {
-				if getErr := crClient.Get(ctx, key, vsc); getErr != nil {
+				if getErr := reader.Get(ctx, key, vsc); getErr != nil {
 					return getErr
 				}
 			}

@@ -218,7 +218,8 @@ jobs:
               \"BSL && Deletion && Snapshot\", \
               \"Backups && Deletion && FSBackup\", \
               \"RetainedSnapshot && (Lifecycle || Release || AutoDetect)\", \
-              \"RetainedSnapshot && (Chain || Holder)\"\
+              \"RetainedSnapshot && (Chain || Holder)\", \
+              \"RetainedSnapshot && Degraded\"\
             ]}" >> $GITHUB_OUTPUT
 
   # Run E2E test against all Kubernetes versions on kind

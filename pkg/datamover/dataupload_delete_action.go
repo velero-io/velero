@@ -126,7 +126,7 @@ func (d *DataUploadDeleteAction) deleteRetainedSnapshot(bak *velerov1.Backup, du
 		return nil
 	}
 
-	return csi.DeleteRetainedSnapshot(ctx, d.client, record, bak.UID, log)
+	return csi.DeleteRetainedSnapshot(ctx, d.client, d.client, record, bak.UID, log)
 }
 
 // generate the configmap which is to be created and used as a way to communicate the snapshot info to the backup deletion controller

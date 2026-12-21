@@ -152,6 +152,7 @@ When retention applies, Velero owns the retained snapshot's lifecycle:
 
 - When the data movement completes, Velero records the snapshot on the `DataUpload` (`status.retainedCSIStorageSnapshot`) in the same update that marks it `Completed`, then keeps the snapshot in the storage. The record travels with the backup, so backup sync carries it to another cluster.
 - After the backup completes, Velero requests the deletion of the snapshot the backup's changed blocks were computed against, so one snapshot per volume stays in the storage between backups.
+- A backup with `spec.backupType: Full` does not use a parent, so it releases nothing: it retains its own snapshot, and the snapshot of the previous backup stays until that backup is deleted.
 - When a backup is deleted, Velero requests the deletion of the snapshot its record names. A snapshot that is already gone is deleted successfully.
 - A failed, canceled or interrupted data movement never retains; its snapshot is deleted with the rest of the data movement's resources.
 - Before enabling `requireBaseSnapshotForDelta`, the cluster's `DataUpload` CRD must carry the `retainedCSIStorageSnapshot` status field. On clusters that ship the CRD separately, upgrade the CRD first: while it predates the field, the record cannot be written, and the backups complete without retention, so every later backup of the volume reads in full.

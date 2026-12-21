@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
@@ -150,7 +151,13 @@ func (r *DataUploadReconciler) releaseBase(ctx context.Context, du *velerov2alph
 		DeletionSecretRef:   record.DeletionSecretRef,
 		ManagedByLabelValue: record.ManagedByLabelValue,
 	}
-	if err := exposer.ReleaseRetainedSnapshot(ctx, r.client, parent, types.UID(du.Labels[velerov1api.BackupUIDLabel]), log); err != nil {
+	// The manager's client reads from a cache, which may not have seen a
+	// content another request just created.
+	var reader client.Reader = r.client
+	if r.mgr != nil {
+		reader = r.mgr.GetAPIReader()
+	}
+	if err := exposer.ReleaseRetainedSnapshot(ctx, r.client, reader, parent, types.UID(du.Labels[velerov1api.BackupUIDLabel]), log); err != nil {
 		log.WithError(err).Warnf("Failed to issue the deletion of the parent's snapshot %s of driver %s; the deletion of the backup that recorded it deletes it", parentHandle, record.Driver)
 		return
 	}

@@ -2656,3 +2656,45 @@ func TestCreateBackupVSCDeletionPolicy(t *testing.T) {
 		})
 	}
 }
+
+// A VolumeGroupSnapshot member is released only with its group, so its handle
+// must not reach the repository snapshot tag a later backup releases by. Its
+// changed-block info stays.
+func TestWithoutGroupMemberHandle(t *testing.T) {
+	info := csi.CBTInfo{ChangeID: "change-1", VolumeID: "vol-1", SnapshotID: "snap-1", SnapshotHandle: "handle-1"}
+	group := "group-1"
+
+	tests := []struct {
+		name           string
+		volumeSnapshot *snapshotv1api.VolumeSnapshot
+		expectedHandle string
+	}{
+		{
+			name:           "individual snapshot keeps its handle",
+			volumeSnapshot: &snapshotv1api.VolumeSnapshot{Status: &snapshotv1api.VolumeSnapshotStatus{}},
+			expectedHandle: "handle-1",
+		},
+		{
+			name:           "snapshot without status keeps its handle",
+			volumeSnapshot: &snapshotv1api.VolumeSnapshot{},
+			expectedHandle: "handle-1",
+		},
+		{
+			name: "group member loses its handle",
+			volumeSnapshot: &snapshotv1api.VolumeSnapshot{Status: &snapshotv1api.VolumeSnapshotStatus{
+				VolumeGroupSnapshotName: &group,
+			}},
+			expectedHandle: "",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := withoutGroupMemberHandle(info, test.volumeSnapshot)
+			assert.Equal(t, test.expectedHandle, got.SnapshotHandle)
+			assert.Equal(t, "change-1", got.ChangeID)
+			assert.Equal(t, "vol-1", got.VolumeID)
+			assert.Equal(t, "snap-1", got.SnapshotID)
+		})
+	}
+}
