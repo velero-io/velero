@@ -168,7 +168,9 @@ func (e *podVolumeExposer) Expose(ctx context.Context, ownerObject corev1api.Obj
 		if cacheVolumeSize > 0 {
 			curLog.Infof("Creating cache PVC with size %v", cacheVolumeSize)
 
-			if pvc, err := createCachePVC(ctx, e.kubeClient.CoreV1(), ownerObject, param.CacheVolume.StorageClass, cacheVolumeSize, pod.Spec.NodeName); err != nil {
+			cacheVAC := getIntermediatePVCVolumeAttributesClass(ctx, e.kubeClient, param.CacheVolume.VolumeAttributesClass, &param.CacheVolume.StorageClass,
+				"cache PVC", logrus.WarnLevel, curLog)
+			if pvc, err := createCachePVC(ctx, e.kubeClient.CoreV1(), ownerObject, param.CacheVolume.StorageClass, cacheVAC, cacheVolumeSize, pod.Spec.NodeName); err != nil {
 				return errors.Wrap(err, "error to create cache pvc")
 			} else {
 				cachePVC = pvc

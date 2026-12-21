@@ -983,9 +983,10 @@ func (r *PodVolumeRestoreReconciler) setupExposeParam(pvr *velerov1api.PodVolume
 			log.WithError(err).Warnf("Failed to get client side cache limit for repo type %s from configs %v", velerov1api.BackupRepositoryTypeKopia, r.backupRepoConfigs)
 		} else {
 			cacheVolume = &exposer.CacheConfigs{
-				Limit:             limit,
-				StorageClass:      r.cacheVolumeConfigs.StorageClass,
-				ResidentThreshold: r.cacheVolumeConfigs.ResidentThresholdInMB << 20,
+				Limit:                 limit,
+				StorageClass:          r.cacheVolumeConfigs.StorageClass,
+				VolumeAttributesClass: r.cacheVolumeConfigs.VolumeAttributesClass,
+				ResidentThreshold:     r.cacheVolumeConfigs.ResidentThresholdInMB << 20,
 			}
 		}
 	}

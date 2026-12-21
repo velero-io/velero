@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	clocks "k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1024,6 +1025,7 @@ func (r *DataUploadReconciler) setupExposeParam(du *velerov2alpha1api.DataUpload
 			SourceNamespace:                du.Spec.SourceNamespace,
 			SourcePVCName:                  pvc.Name,
 			SourcePVName:                   pv.Name,
+			SourceVolumeAttributesClass:    ptr.Deref(pv.Spec.VolumeAttributesClassName, ""),
 			StorageClass:                   du.Spec.CSISnapshot.StorageClass,
 			HostingPodLabels:               hostingPodLabels,
 			HostingPodAnnotations:          hostingPodAnnotation,

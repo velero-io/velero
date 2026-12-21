@@ -61,6 +61,10 @@ type CSISnapshotExposeParam struct {
 	// SourcePVName is the name of PV for SourcePVC
 	SourcePVName string
 
+	// SourceVolumeAttributesClass is the VolumeAttributesClass of the source PV, used for the backupPVC
+	// unless the backupPVC config sets one
+	SourceVolumeAttributesClass string
+
 	// AccessMode defines the mode to access the snapshot
 	AccessMode string
 
@@ -245,9 +249,18 @@ func (e *csiSnapshotExposer) Expose(ctx context.Context, ownerObject corev1api.O
 	backupPVCReadWriteOncePod := false
 	backupPVCAnnotations := map[string]string{}
 	intoleratableNodes := []string{}
+	backupPVCVolumeAttributesClass := csiExposeParam.SourceVolumeAttributesClass
+	// An inherited VAC is expected not to fit when the backupPVC uses another driver's StorageClass,
+	// so dropping it is only logged at info level.
+	vacDropLevel := logrus.InfoLevel
 	if value, exists := csiExposeParam.BackupPVCConfig[csiExposeParam.StorageClass]; exists {
 		if value.StorageClass != "" {
 			backupPVCStorageClass = value.StorageClass
+		}
+
+		if value.VolumeAttributesClass != "" {
+			backupPVCVolumeAttributesClass = value.VolumeAttributesClass
+			vacDropLevel = logrus.WarnLevel
 		}
 
 		backupPVCReadOnly = value.ReadOnly
@@ -280,7 +293,10 @@ func (e *csiSnapshotExposer) Expose(ctx context.Context, ownerObject corev1api.O
 		}
 	}
 
-	backupPVC, err := e.createBackupPVC(ctx, ownerObject, backupVS.Name, backupPVCStorageClass, csiExposeParam.AccessMode, volumeSize, backupPVCReadOnly, backupPVCReadWriteOncePod, backupPVCAnnotations, csiExposeParam.DataMover)
+	backupPVCVAC := getIntermediatePVCVolumeAttributesClass(ctx, e.kubeClient, backupPVCVolumeAttributesClass, &backupPVCStorageClass,
+		"backup PVC", vacDropLevel, curLog)
+
+	backupPVC, err := e.createBackupPVC(ctx, ownerObject, backupVS.Name, backupPVCStorageClass, backupPVCVAC, csiExposeParam.AccessMode, volumeSize, backupPVCReadOnly, backupPVCReadWriteOncePod, backupPVCAnnotations, csiExposeParam.DataMover)
 	if err != nil {
 		return errors.Wrap(err, "error to create backup pvc")
 	}
@@ -593,7 +609,7 @@ func (e *csiSnapshotExposer) createBackupVSC(ctx context.Context, ownerObject co
 	return e.csiSnapshotClient.VolumeSnapshotContents().Create(ctx, vsc, metav1.CreateOptions{})
 }
 
-func (e *csiSnapshotExposer) createBackupPVC(ctx context.Context, ownerObject corev1api.ObjectReference, backupVS, storageClass, accessMode string, resource resource.Quantity, readOnly bool, readWriteOncePod bool, annotations map[string]string, dataMover string) (*corev1api.PersistentVolumeClaim, error) {
+func (e *csiSnapshotExposer) createBackupPVC(ctx context.Context, ownerObject corev1api.ObjectReference, backupVS, storageClass string, volumeAttributesClass *string, accessMode string, resource resource.Quantity, readOnly bool, readWriteOncePod bool, annotations map[string]string, dataMover string) (*corev1api.PersistentVolumeClaim, error) {
 	backupPVCName := ownerObject.Name
 
 	volumeMode, err := getVolumeModeByAccessMode(accessMode, dataMover)
@@ -634,10 +650,11 @@ func (e *csiSnapshotExposer) createBackupPVC(ctx context.Context, ownerObject co
 			AccessModes: []corev1api.PersistentVolumeAccessMode{
 				pvcAccessMode,
 			},
-			StorageClassName: &storageClass,
-			VolumeMode:       &volumeMode,
-			DataSource:       dataSource,
-			DataSourceRef:    nil,
+			StorageClassName:          &storageClass,
+			VolumeAttributesClassName: volumeAttributesClass,
+			VolumeMode:                &volumeMode,
+			DataSource:                dataSource,
+			DataSourceRef:             nil,
 
 			Resources: corev1api.VolumeResourceRequirements{
 				Requests: corev1api.ResourceList{
