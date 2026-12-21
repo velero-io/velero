@@ -429,6 +429,10 @@ func describeDataMovementInSF(details bool, info *volume.BackupVolumeInfo, snaps
 			dataMovement["backupType"] = backupType
 		}
 
+		if info.SnapshotDataMovementInfo.RetainedCSISnapshotHandle != "" {
+			dataMovement["retainedSnapshotHandle"] = info.SnapshotDataMovementInfo.RetainedCSISnapshotHandle
+		}
+
 		dataMover := "velero"
 		if info.SnapshotDataMovementInfo.DataMover != "" {
 			dataMover = info.SnapshotDataMovementInfo.DataMover

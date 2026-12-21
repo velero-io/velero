@@ -68,10 +68,11 @@ type BackupMicroService struct {
 	duHandler  cachetool.ResourceEventHandlerRegistration
 	nodeName   string
 
-	changeID   string
-	volumeID   string
-	snapshotID string
-	cbtService cbtservice.Service
+	changeID       string
+	volumeID       string
+	snapshotID     string
+	snapshotHandle string
+	cbtService     cbtservice.Service
 }
 
 type dataPathResult struct {
@@ -81,7 +82,7 @@ type dataPathResult struct {
 
 func NewBackupMicroService(ctx context.Context, client client.Client, kubeClient kubernetes.Interface, dataUploadName string, namespace string, nodeName string,
 	sourceTargetPath datapath.AccessPoint, dataPathMgr *datapath.Manager, repoEnsurer *repository.Ensurer, cred *credentials.CredentialGetter,
-	duInformer cache.Informer, changeID string, volumeID string, snapshotID string, cbtService cbtservice.Service, log logrus.FieldLogger) *BackupMicroService {
+	duInformer cache.Informer, changeID string, volumeID string, snapshotID string, snapshotHandle string, cbtService cbtservice.Service, log logrus.FieldLogger) *BackupMicroService {
 	return &BackupMicroService{
 		ctx:              ctx,
 		client:           client,
@@ -99,6 +100,7 @@ func NewBackupMicroService(ctx context.Context, client client.Client, kubeClient
 		changeID:         changeID,
 		volumeID:         volumeID,
 		snapshotID:       snapshotID,
+		snapshotHandle:   snapshotHandle,
 		cbtService:       cbtService,
 	}
 }
@@ -229,6 +231,7 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 		VolumeID:       r.volumeID,
 		ChangeID:       r.changeID,
 		SnapshotID:     r.snapshotID,
+		SnapshotHandle: r.snapshotHandle,
 		CBTService:     r.cbtService,
 	}); err != nil {
 		return "", errors.Wrap(err, "error starting data path backup")

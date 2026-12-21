@@ -2729,6 +2729,128 @@ volumePolicies:
 	assert.Equal(t, resourcepolicies.Skip, action.Type)
 }
 
+// TestPrepareBackupRequest_UnknownSnapshotActionParameters verifies that an
+// unknown parameter name on a snapshot action, in the backup's policies or in
+// the global volume policies, does not fail validation, so a stray key cannot
+// fail a scheduled backup, while a bad requireBaseSnapshotForDelta value still
+// does; the request carries the unknown names for the backup log's warning.
+func TestPrepareBackupRequest_UnknownSnapshotActionParameters(t *testing.T) {
+	formatFlag := logging.FormatText
+	logger := logging.DefaultLogger(logrus.DebugLevel, formatFlag)
+
+	policyCM := func(name, parameters string) *corev1api.ConfigMap {
+		return &corev1api.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: velerov1api.DefaultNamespace},
+			Data: map[string]string{"policies.yaml": `version: v1
+volumePolicies:
+  - conditions:
+      storageClass:
+        - rbd
+    action:
+      type: snapshot
+      parameters:
+` + parameters},
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		backupParams    string
+		globalParams    string
+		wantUnknown     []string
+		wantPolicyError bool
+	}{
+		{
+			name:         "unknown names in the backup's and the global policies",
+			backupParams: "        requireBaseSnapshotsForDelta: true\n",
+			globalParams: "        csiSnapshotTimeout: 10m\n",
+			wantUnknown:  []string{"csiSnapshotTimeout", "requireBaseSnapshotsForDelta"},
+		},
+		{
+			name:            "a bad requireBaseSnapshotForDelta value still fails validation",
+			backupParams:    "        requireBaseSnapshotForDelta: \"yes\"\n",
+			globalParams:    "        dataMover: velero-block\n",
+			wantPolicyError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := velerotest.NewFakeControllerRuntimeClient(t,
+				policyCM("backup-policy", tc.backupParams), policyCM("global-policy", tc.globalParams),
+				builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "loc-1").Result())
+			apiServer := velerotest.NewAPIServer(t)
+			discoveryHelper, err := discovery.NewHelper(apiServer.DiscoveryClient, logger)
+			require.NoError(t, err)
+
+			c := &backupReconciler{
+				logger:                        logger,
+				discoveryHelper:               discoveryHelper,
+				kbClient:                      fakeClient,
+				clock:                         &clock.RealClock{},
+				formatFlag:                    formatFlag,
+				defaultBackupLocation:         "loc-1",
+				globalVolumePoliciesConfigMap: "global-policy",
+			}
+
+			backup := defaultBackup().StorageLocation("loc-1").Result()
+			backup.Spec.ResourcePolicy = &corev1api.TypedLocalObjectReference{Kind: "configmap", Name: "backup-policy"}
+			res := c.prepareBackupRequest(ctx, backup, logger)
+			defer res.WorkerPool.Stop()
+
+			policyErrors := slices.ContainsFunc(res.Status.ValidationErrors, func(e string) bool {
+				return strings.Contains(e, "resource policies")
+			})
+			assert.Equal(t, tc.wantPolicyError, policyErrors, "validation errors: %v", res.Status.ValidationErrors)
+			if !tc.wantPolicyError {
+				assert.Equal(t, tc.wantUnknown, res.ResPolicies.UnknownSnapshotActionParameters())
+			}
+		})
+	}
+}
+
+// TestWarnUnknownSnapshotActionParameters verifies the backup log's warning
+// for unknown snapshot action parameter names: one warning listing them and
+// the allowed names, counted by the backup log's counter as runBackup sets it
+// up, and none without unknown names.
+func TestWarnUnknownSnapshotActionParameters(t *testing.T) {
+	policyWith := func(parameters string) *resourcepolicies.Policies {
+		cm := &corev1api.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "policy", Namespace: velerov1api.DefaultNamespace},
+			Data:       map[string]string{"policies.yaml": "version: v1\nvolumePolicies:\n- conditions:\n    storageClass: [rbd]\n  action:\n    type: snapshot\n    parameters:\n" + parameters},
+		}
+		policies, err := resourcepolicies.GetGlobalResourcePolicies(velerotest.NewFakeControllerRuntimeClient(t, cm), velerov1api.DefaultNamespace, "policy", velerotest.NewLogger())
+		require.NoError(t, err)
+		return policies
+	}
+
+	for _, tc := range []struct {
+		name         string
+		policies     *resourcepolicies.Policies
+		wantWarnings int
+	}{
+		{name: "no policies", wantWarnings: 0},
+		{name: "only known names", policies: policyWith("      dataMover: velero-block\n"), wantWarnings: 0},
+		{name: "two unknown names, one warning", policies: policyWith("      requireBaseSnapshotsForDelta: true\n      csiSnapshotTimeout: 10m\n"), wantWarnings: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logCounter := logging.NewLogHook()
+			backupLog, err := logging.NewTempFileLogger(logrus.InfoLevel, logging.FormatText, logCounter, logrus.Fields{})
+			require.NoError(t, err)
+			defer backupLog.Dispose(logrus.New())
+
+			warnUnknownSnapshotActionParameters(backupLog, tc.policies)
+
+			assert.Equal(t, tc.wantWarnings, logCounter.GetCount(logrus.WarnLevel))
+			if tc.wantWarnings > 0 {
+				warnings := logCounter.GetEntries(logrus.WarnLevel).Velero
+				require.Len(t, warnings, 1, "the warning is listed in the backup's results")
+				assert.Contains(t, warnings[0], "csiSnapshotTimeout, requireBaseSnapshotsForDelta")
+				assert.Contains(t, warnings[0], "the allowed parameters are dataMover, requireBaseSnapshotForDelta, snapshotClass")
+				assert.Contains(t, warnings[0], "fail validation from Velero 1.20")
+			}
+		})
+	}
+}
+
 // TestPrepareBackupRequest_GlobalVolumePolicies_LoadError verifies that when the configured
 // global backup volume policies ConfigMap cannot be loaded, a validation error is recorded and
 // the contributing-ConfigMap annotation is not set on the backup.

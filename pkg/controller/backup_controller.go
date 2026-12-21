@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -272,6 +273,10 @@ func getLastSuccessBySchedule(backups []velerov1api.Backup) map[string]time.Time
 
 	return lastSuccessBySchedule
 }
+
+// The DataUpload of a velero-block backup asks the CSI driver's
+// SnapshotMetadataService whether it needs the base snapshot retained.
+// +kubebuilder:rbac:groups=cbt.storage.k8s.io,resources=snapshotmetadataservices,verbs=get
 
 func (b *backupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := b.logger.WithFields(logrus.Fields{
@@ -895,6 +900,8 @@ func (b *backupReconciler) runBackup(backup *pkgbackup.Request) error {
 	}
 	defer backupLog.Dispose(b.logger.WithField(constant.ControllerBackup, kubeutil.NamespaceAndName(backup)))
 
+	warnUnknownSnapshotActionParameters(backupLog, backup.ResPolicies)
+
 	backupLog.Info("Setting up backup temp file")
 	backupFile, err := os.CreateTemp("", "")
 	if err != nil {
@@ -1211,4 +1218,18 @@ func modifyResourceIncludeExclude(include, exclude, addedExclude []string) (modi
 	}
 
 	return modifiedInclude, modifiedExclude
+}
+
+// warnUnknownSnapshotActionParameters logs one warning in the backup log for the
+// parameter names of the snapshot actions of the backup's volume policies,
+// global ones included, that are not in the closed list. Validation accepts
+// them in this release; it runs before the backup log exists, so the warning is
+// logged here, where the backup's log counter counts it in status.warnings.
+func warnUnknownSnapshotActionParameters(log logrus.FieldLogger, policies *resourcepolicies.Policies) {
+	unknown := policies.UnknownSnapshotActionParameters()
+	if len(unknown) == 0 {
+		return
+	}
+	log.Warnf("The volume policies set unknown parameters %s on the %q action, which are ignored; the allowed parameters are %s. Unknown parameter names of the %q action fail validation from Velero 1.20.",
+		strings.Join(unknown, ", "), resourcepolicies.Snapshot, strings.Join(resourcepolicies.SnapshotActionParameterNames(), ", "), resourcepolicies.Snapshot)
 }

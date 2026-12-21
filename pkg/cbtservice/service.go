@@ -36,6 +36,11 @@ type SourceInfo struct {
 
 	// VolumeID is the identifier uniquely identifier a volume in the storage to which the CBT is associated
 	VolumeID string
+
+	// SnapshotHandle is the CSI snapshot handle of the current snapshot. The
+	// block uploader records it on the repository snapshot, because the
+	// change ID is not always a snapshot handle.
+	SnapshotHandle string
 }
 
 // Service defines the methods for CBT service which could be implemented by Kubernetes SnapshotMetadataService or other customized services

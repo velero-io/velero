@@ -58,6 +58,7 @@ type BackupStartParam struct {
 	VolumeID       string
 	ChangeID       string
 	SnapshotID     string
+	SnapshotHandle string
 	CBTService     cbtservice.Service
 }
 
@@ -68,6 +69,14 @@ type RestoreStartParam struct {
 	VolumeSnapshotName      string
 	VolumeID                string
 	CBTService              cbtservice.Service
+}
+
+// parentSnapshotHandleReporter is implemented by an uploader provider that
+// records the CSI snapshot handle of the parent backup, which only the block
+// uploader does. It is checked by type assertion, so the Provider interface
+// shared by all uploaders stays unchanged.
+type parentSnapshotHandleReporter interface {
+	ParentSnapshotHandle() string
 }
 
 type generalDataPath struct {
@@ -206,9 +215,10 @@ func (dp *generalDataPath) StartBackup(source AccessPoint, uploaderConfig map[st
 			backupParam.ParentSnapshot,
 			provider.CBTParam{
 				Source: cbtservice.SourceInfo{
-					Snapshot: backupParam.SnapshotID,
-					VolumeID: backupParam.VolumeID,
-					ChangeID: backupParam.ChangeID,
+					Snapshot:       backupParam.SnapshotID,
+					VolumeID:       backupParam.VolumeID,
+					ChangeID:       backupParam.ChangeID,
+					SnapshotHandle: backupParam.SnapshotHandle,
 				},
 				Service: backupParam.CBTService,
 			},
@@ -226,14 +236,21 @@ func (dp *generalDataPath) StartBackup(source AccessPoint, uploaderConfig map[st
 			}
 			dp.callbacks.OnFailed(context.Background(), dp.namespace, dp.jobName, dataPathErr)
 		} else {
+			// Only the block uploader records the handle of the parent's
+			// snapshot; other uploaders leave it empty.
+			parentSnapshotHandle := ""
+			if reporter, ok := dp.uploaderProv.(parentSnapshotHandleReporter); ok {
+				parentSnapshotHandle = reporter.ParentSnapshotHandle()
+			}
 			dp.callbacks.OnCompleted(context.Background(), dp.namespace, dp.jobName, Result{Backup: BackupResult{
-				SnapshotID:       snapshotID,
-				EmptySnapshot:    emptySnapshot,
-				Source:           source,
-				TotalBytes:       totalBytes,
-				IncrementalBytes: ptr.To(incrementalBytes),
-				SourceSize:       sourceSize,
-				FallbackFull:     fallback,
+				SnapshotID:           snapshotID,
+				EmptySnapshot:        emptySnapshot,
+				Source:               source,
+				TotalBytes:           totalBytes,
+				IncrementalBytes:     ptr.To(incrementalBytes),
+				SourceSize:           sourceSize,
+				FallbackFull:         fallback,
+				ParentSnapshotHandle: parentSnapshotHandle,
 			}})
 		}
 	}()

@@ -132,5 +132,15 @@ func (a *Action) validate() error {
 		}
 	}
 
+	if _, ok := a.Parameters[RequireBaseSnapshotForDeltaParameter]; ok {
+		if a.Type != Snapshot {
+			return fmt.Errorf("parameter %q is only supported for the %q action, but the action type is %q",
+				RequireBaseSnapshotForDeltaParameter, Snapshot, a.Type)
+		}
+		if _, err := a.GetRequireBaseSnapshotForDelta(); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }

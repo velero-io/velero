@@ -199,6 +199,10 @@ type BackupSnapshotDataMovementInfo struct {
 
 	// The DataUpload's Status.Phase value
 	Phase velerov2alpha1.DataUploadPhase `json:"phase"`
+
+	// RetainedCSISnapshotHandle is the handle of the storage snapshot Velero retained as
+	// the base of the next incremental backup; empty when none was retained.
+	RetainedCSISnapshotHandle string `json:"retainedCSISnapshotHandle,omitempty"`
 }
 
 // RestoreSnapshotDataMovementInfo is used for displaying the restore snapshot data mover status.
@@ -805,6 +809,11 @@ func (v *BackupVolumesInformation) generateVolumeInfoFromDataUpload() {
 
 			if dataUpload.Status.IncrementalBytes != nil {
 				volumeInfo.SnapshotDataMovementInfo.IncrementalSize = dataUpload.Status.IncrementalBytes
+			}
+
+			volumeInfo.FallbackFull = dataUpload.Status.FallbackFull
+			if record := dataUpload.Status.RetainedCSIStorageSnapshot; record != nil {
+				volumeInfo.SnapshotDataMovementInfo.RetainedCSISnapshotHandle = record.CSISnapshotHandle
 			}
 
 			tmpVolumeInfos = append(tmpVolumeInfos, volumeInfo)

@@ -19,6 +19,7 @@ package resourcepolicies
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -58,7 +59,69 @@ const (
 	// SnapshotClassParameter is the key of the action parameter that selects the
 	// VolumeSnapshotClass to use for CSI snapshots when the action type is snapshot.
 	SnapshotClassParameter = "snapshotClass"
+
+	// RequireBaseSnapshotForDeltaParameter is the key of the snapshot action parameter that opts
+	// the matched volumes into base snapshot retention for the block data mover:
+	// Velero keeps the volume snapshot in the storage after the backup completes and
+	// deletes it when the backup is deleted. It is only read for volumes backed up
+	// by the block data mover; it is ignored, with a warning, for any other data
+	// mover. It defaults to false, which is the behavior of a snapshot that is
+	// deleted when the backup completes.
+	RequireBaseSnapshotForDeltaParameter = "requireBaseSnapshotForDelta"
 )
+
+// validSnapshotActionParameters is the closed list of parameter names of the
+// snapshot action. A typo such as "requireBaseSnapshotsForDelta" would otherwise
+// read as false and silently turn every incremental back into a full backup.
+// An unknown name does not fail validation in this release, so existing
+// policies with extra keys keep working after a patch upgrade: the backup logs
+// one warning listing the allowed names, counted in its warnings (see
+// UnknownSnapshotActionParameters). It becomes a validation error in 1.20.
+// The custom action keeps accepting arbitrary parameters, which it passes to
+// plugins.
+var validSnapshotActionParameters = map[string]struct{}{
+	DataMoverParameter:                   {},
+	SnapshotClassParameter:               {},
+	RequireBaseSnapshotForDeltaParameter: {},
+}
+
+// SnapshotActionParameterNames returns the closed list of parameter names of
+// the snapshot action, sorted.
+func SnapshotActionParameterNames() []string {
+	names := make([]string, 0, len(validSnapshotActionParameters))
+	for name := range validSnapshotActionParameters {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// UnknownSnapshotActionParameters returns, sorted and without duplicates, the
+// parameter names of the snapshot actions of the volume policies that are not
+// in the closed list. Validation accepts them in this release; the caller
+// warns about them in the backup log.
+func (p *Policies) UnknownSnapshotActionParameters() []string {
+	if p == nil {
+		return nil
+	}
+	unknown := map[string]struct{}{}
+	for _, policy := range p.volumePolicies {
+		if policy.action.Type != Snapshot {
+			continue
+		}
+		for name := range policy.action.Parameters {
+			if _, ok := validSnapshotActionParameters[name]; !ok {
+				unknown[name] = struct{}{}
+			}
+		}
+	}
+	names := make([]string, 0, len(unknown))
+	for name := range unknown {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
 
 // validDataMovers is the set of data mover values accepted in the snapshot
 // action's dataMover parameter.
@@ -135,6 +198,40 @@ func (a *Action) GetSnapshotClass() (string, error) {
 		return "", fmt.Errorf("parameter %q must be a string, got %T", SnapshotClassParameter, raw)
 	}
 	return snapshotClass, nil
+}
+
+// GetRequireBaseSnapshotForDelta returns whether the snapshot action's requireBaseSnapshotForDelta parameter
+// opts the matched volumes into base snapshot retention. The parameter is only
+// meaningful for the snapshot action, so it returns an error when the action is nil
+// or its type is not snapshot. The value is validated strictly: a YAML boolean or
+// exactly "true"/"false"; anything else fails with the received and the allowed
+// values, so a typo cannot silently read as false. When the parameter is absent it
+// returns false, today's behavior.
+func (a *Action) GetRequireBaseSnapshotForDelta() (bool, error) {
+	if a == nil || a.Type != Snapshot {
+		return false, fmt.Errorf("the %q parameter is only supported for the %q action", RequireBaseSnapshotForDeltaParameter, Snapshot)
+	}
+	if len(a.Parameters) == 0 {
+		return false, nil
+	}
+	raw, ok := a.Parameters[RequireBaseSnapshotForDeltaParameter]
+	if !ok {
+		return false, nil
+	}
+
+	switch v := raw.(type) {
+	case bool:
+		return v, nil
+	case string:
+		switch v {
+		case "true":
+			return true, nil
+		case "false":
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("invalid %q value %v, it must be a boolean or exactly %q or %q",
+		RequireBaseSnapshotForDeltaParameter, raw, "true", "false")
 }
 
 // PolicyLabelSelector mirrors metav1.LabelSelector with yaml tags for ConfigMap decode.

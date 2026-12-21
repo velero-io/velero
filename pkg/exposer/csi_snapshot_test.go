@@ -2236,12 +2236,19 @@ func TestGetCBTInfo(t *testing.T) {
 					},
 				},
 			},
-			vsc:          &snapshotv1api.VolumeSnapshotContent{},
+			vsc: &snapshotv1api.VolumeSnapshotContent{
+				Status: &snapshotv1api.VolumeSnapshotContentStatus{
+					SnapshotHandle: &handle,
+				},
+			},
 			sourcePVName: "pv-ignored",
+			// The change ID is the CNS change ID, not a snapshot handle; the
+			// handle is still returned on its own.
 			want: csi.CBTInfo{
-				ChangeID:   "change-id-1",
-				VolumeID:   "volume-id-1",
-				SnapshotID: "vs-anno",
+				ChangeID:       "change-id-1",
+				VolumeID:       "volume-id-1",
+				SnapshotID:     "vs-anno",
+				SnapshotHandle: "snapshot-handle-1",
 			},
 		},
 		{
@@ -2266,9 +2273,10 @@ func TestGetCBTInfo(t *testing.T) {
 			},
 			sourcePVName: "pv-1",
 			want: csi.CBTInfo{
-				ChangeID:   "snapshot-handle-1",
-				VolumeID:   "csi-volume-handle-1",
-				SnapshotID: "vs-fallback",
+				ChangeID:       "snapshot-handle-1",
+				VolumeID:       "csi-volume-handle-1",
+				SnapshotID:     "vs-fallback",
+				SnapshotHandle: "snapshot-handle-1",
 			},
 		},
 		{
@@ -2563,6 +2571,32 @@ func TestBackupPodCBTServiceSAFlagMatchesDatamoverBackupFlags(t *testing.T) {
 	got, err := cmd.Flags().GetString("cbt-sa-name")
 	require.NoError(t, err)
 	assert.Equal(t, saName, got)
+}
+
+// TestBackupPodSnapshotHandleFlagMatchesDatamoverBackupFlags checks that the
+// data mover backup command accepts the snapshot handle the exposer passes,
+// which the block uploader records as the cbt-snapshot-handle tag.
+func TestBackupPodSnapshotHandleFlagMatchesDatamoverBackupFlags(t *testing.T) {
+	const handle = "0001-0009-rook-ceph-0000000000000001-snap"
+
+	// The exact line in createBackupPod (pkg/exposer/csi_snapshot.go) that builds this arg:
+	//   args = append(args, fmt.Sprintf("--snapshot-handle=%s", cbtInfo.SnapshotHandle))
+	arg := fmt.Sprintf("--snapshot-handle=%s", handle)
+
+	cmd := datamovercli.NewBackupCommand(nil)
+	err := cmd.ParseFlags([]string{
+		"--volume-path=/dev/vol",
+		"--volume-mode=Block",
+		"--data-upload=du-test",
+		"--resource-timeout=1m",
+		"--change-id=cns-change-id-1",
+		arg,
+	})
+	require.NoError(t, err, "datamover backup command must accept the flag the exposer emits")
+
+	got, err := cmd.Flags().GetString("snapshot-handle")
+	require.NoError(t, err)
+	assert.Equal(t, handle, got)
 }
 
 func TestCreateBackupVSCDeletionPolicy(t *testing.T) {

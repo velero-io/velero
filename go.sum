@@ -318,8 +318,8 @@ github.com/kubernetes-csi/csi-test/v5 v5.6.0 h1:fQgB/CRoqTEAtlHwfD0Y785LjQJ/OxNG
 github.com/kubernetes-csi/csi-test/v5 v5.6.0/go.mod h1:IXPOop3n6Mlco/6/3nGrE+MTOx3uXiIQVDJh3KBt/DI=
 github.com/kubernetes-csi/external-snapshot-metadata v1.2.0 h1:BJ2Jc7Xixq6brm1MqtgtIMWEcK7Spz+76pW8VN7uJSo=
 github.com/kubernetes-csi/external-snapshot-metadata v1.2.0/go.mod h1:kSBLRz+NcI9rcn7GdaqYuxM5R9jGNK5Rq4GFUpWZh1c=
-github.com/kubernetes-csi/external-snapshot-metadata/client v1.0.0 h1:yRSDNeTNeZq7lSuDKXMv29ejtIRDgmJHCq36EjLQxLU=
-github.com/kubernetes-csi/external-snapshot-metadata/client v1.0.0/go.mod h1:Nufr1PWalLkuIyjS4Zr+ugyYEbK7MzbEUtZQUPeAJF0=
+github.com/kubernetes-csi/external-snapshot-metadata/client v1.2.0 h1:GPVqhRDF/NiwiQQRbWj/cLCxZvs/cyo8TFCtD4D+K9o=
+github.com/kubernetes-csi/external-snapshot-metadata/client v1.2.0/go.mod h1:kMNC1YIxyHOHPGSd9+oDJi/qmw8XtxPYWRRZPyvTRSw=
 github.com/kubernetes-csi/external-snapshotter/client/v8 v8.7.0 h1:HVaSUeRRHPu49aSiL8eXOjS9Re9G6pM0NzdTGI7mM14=
 github.com/kubernetes-csi/external-snapshotter/client/v8 v8.7.0/go.mod h1:DexNTSbOZELjTVUO7li3hP8cX3Di7lXy9+dwI6TW2TU=
 github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0SNc=

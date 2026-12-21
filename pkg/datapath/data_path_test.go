@@ -239,3 +239,63 @@ func TestAsyncRestore(t *testing.T) {
 
 	close(finish)
 }
+
+// handleReportingProvider is an uploader provider that also reports the
+// handle of the parent's snapshot, as the block uploader does.
+type handleReportingProvider struct {
+	*providerMock.Provider
+	handle string
+}
+
+func (p *handleReportingProvider) ParentSnapshotHandle() string {
+	return p.handle
+}
+
+// The result carries the handle of the parent's snapshot only for a provider
+// that reports one; the Provider interface itself does not return it.
+func TestAsyncBackupParentSnapshotHandle(t *testing.T) {
+	tests := []struct {
+		name     string
+		wrap     func(*providerMock.Provider) provider.Provider
+		expected string
+	}{
+		{
+			name: "provider reports the handle",
+			wrap: func(m *providerMock.Provider) provider.Provider {
+				return &handleReportingProvider{Provider: m, handle: "parent-handle"}
+			},
+			expected: "parent-handle",
+		},
+		{
+			name:     "provider does not report a handle",
+			wrap:     func(m *providerMock.Provider) provider.Provider { return m },
+			expected: "",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			finish := make(chan struct{}, 1)
+			var asyncResult Result
+
+			dp := newGeneralDataPath("job-1", "test", nil, "velero", Callbacks{}, velerotest.NewLogger()).(*generalDataPath)
+			mockProvider := providerMock.NewProvider(t)
+			mockProvider.On("RunBackup", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("fake-snapshot", false, int64(0), int64(0), int64(0), false, nil)
+			mockProvider.On("Close", mock.Anything).Return(nil)
+			dp.uploaderProv = test.wrap(mockProvider)
+			dp.initialized = true
+			dp.callbacks = Callbacks{
+				OnCompleted: func(_ context.Context, _ string, _ string, result Result) {
+					asyncResult = result
+					finish <- struct{}{}
+				},
+			}
+
+			require.NoError(t, dp.StartBackup(AccessPoint{ByPath: "fake-path"}, map[string]string{}, &BackupStartParam{}))
+			<-finish
+			dp.wgDataPath.Wait()
+
+			assert.Equal(t, test.expected, asyncResult.Backup.ParentSnapshotHandle)
+		})
+	}
+}
