@@ -108,12 +108,35 @@ spec:
                     description: CleanUp indicates request to clean up the volume
                       snapshot after the backup/restore is completed.
                     type: boolean
+                  deletionSecretRef:
+                    description: DeletionSecretRef is the secret the CSI driver needs
+                      to delete the snapshot
+                    properties:
+                      name:
+                        description: name is unique within a namespace to reference
+                          a secret resource.
+                        type: string
+                      namespace:
+                        description: namespace defines the space within which the
+                          secret name must be unique.
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
                   driver:
                     description: Driver is the driver used by the VolumeSnapshotContent
+                    type: string
+                  managedByLabelValue:
+                    description: |-
+                      ManagedByLabelValue is the value of the snapshot.storage.kubernetes.io/managed-by
+                      label of the VolumeSnapshotContent, when set
                     type: string
                   snapshotClass:
                     description: SnapshotClass is the name of the snapshot class that
                       the volume snapshot is created with
+                    type: string
+                  snapshotHandle:
+                    description: SnapshotHandle is the CSI handle of the snapshot
+                      to be backed up
                     type: string
                   storageClass:
                     description: StorageClass is the name of the storage class of

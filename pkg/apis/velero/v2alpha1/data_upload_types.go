@@ -17,6 +17,7 @@ limitations under the License.
 package v2alpha1
 
 import (
+	corev1api "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/velero-io/velero/pkg/apis/velero/shared"
@@ -97,6 +98,19 @@ type CSISnapshotSpec struct {
 	// Driver is the driver used by the VolumeSnapshotContent
 	// +optional
 	Driver string `json:"driver,omitempty"`
+
+	// SnapshotHandle is the CSI handle of the snapshot to be backed up
+	// +optional
+	SnapshotHandle string `json:"snapshotHandle,omitempty"`
+
+	// DeletionSecretRef is the secret the CSI driver needs to delete the snapshot
+	// +optional
+	DeletionSecretRef *corev1api.SecretReference `json:"deletionSecretRef,omitempty"`
+
+	// ManagedByLabelValue is the value of the snapshot.storage.kubernetes.io/managed-by
+	// label of the VolumeSnapshotContent, when set
+	// +optional
+	ManagedByLabelValue string `json:"managedByLabelValue,omitempty"`
 
 	// CleanUp indicates request to clean up the volume snapshot after the backup/restore is completed.
 	// +optional

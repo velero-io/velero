@@ -616,6 +616,11 @@ func newDataUpload(
 		dataUpload.Spec.CSISnapshot.SnapshotClass = *vs.Spec.VolumeSnapshotClassName
 	}
 
+	// The handle of a VolumeGroupSnapshot member is left out, the snapshot is deleted with its group.
+	if vs.Status == nil || vs.Status.VolumeGroupSnapshotName == nil {
+		setCSISnapshotHandle(dataUpload.Spec.CSISnapshot, vsc)
+	}
+
 	if backup.Spec.UploaderConfig != nil {
 		dataUpload.Spec.DataMoverConfig = make(map[string]string)
 
@@ -629,6 +634,24 @@ func newDataUpload(
 	}
 
 	return dataUpload
+}
+
+// setCSISnapshotHandle records the snapshot handle of the VolumeSnapshotContent
+// and what the CSI driver needs to delete the snapshot.
+func setCSISnapshotHandle(csiSnapshot *velerov2alpha1.CSISnapshotSpec, vsc *snapshotv1api.VolumeSnapshotContent) {
+	if vsc.Status == nil || vsc.Status.SnapshotHandle == nil {
+		return
+	}
+
+	csiSnapshot.SnapshotHandle = *vsc.Status.SnapshotHandle
+	csiSnapshot.ManagedByLabelValue = vsc.Labels[kubeutil.VolumeSnapshotContentManagedByLabel]
+
+	if name := vsc.Annotations[kubeutil.VolumeSnapshotContentDeletionSecretNameAnnotation]; name != "" {
+		csiSnapshot.DeletionSecretRef = &corev1api.SecretReference{
+			Name:      name,
+			Namespace: vsc.Annotations[kubeutil.VolumeSnapshotContentDeletionSecretNamespaceAnnotation],
+		}
+	}
 }
 
 func createDataUpload(

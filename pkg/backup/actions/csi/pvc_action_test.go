@@ -56,6 +56,7 @@ import (
 	uploaderUtil "github.com/velero-io/velero/pkg/uploader/util"
 	"github.com/velero-io/velero/pkg/util/boolptr"
 	csi "github.com/velero-io/velero/pkg/util/csi"
+	kubeutil "github.com/velero-io/velero/pkg/util/kube"
 )
 
 const testDriver = "csi.example.com"
@@ -170,6 +171,7 @@ func TestExecute(t *testing.T) {
 						VolumeSnapshot: "",
 						StorageClass:   "testSC",
 						SnapshotClass:  "testVSClass",
+						SnapshotHandle: "testHandle",
 					},
 					SourcePVC:        "testPVC",
 					SourceNamespace:  "velero",
@@ -284,6 +286,7 @@ func TestExecute(t *testing.T) {
 						VolumeSnapshot: "",
 						StorageClass:   "testSC",
 						SnapshotClass:  "testVSClass",
+						SnapshotHandle: "testHandle",
 					},
 					SourcePVC:        "testPVC",
 					SourceNamespace:  "velero",
@@ -2511,6 +2514,85 @@ func TestNewDataUpload(t *testing.T) {
 			assert.Equal(t, fsType, du.Spec.SourceFSType)
 			assert.Equal(t, tc.expectedParentSnap, du.Spec.ParentSnapshot)
 			assert.Equal(t, tc.expectedDataMoverCfg, du.Spec.DataMoverConfig)
+		})
+	}
+}
+
+func TestNewDataUploadCSISnapshotHandle(t *testing.T) {
+	deletionSecretAnnotations := map[string]string{
+		kubeutil.VolumeSnapshotContentDeletionSecretNameAnnotation:      "snap-secret",
+		kubeutil.VolumeSnapshotContentDeletionSecretNamespaceAnnotation: "storage-ns",
+	}
+
+	tests := []struct {
+		name              string
+		vsStatus          *snapshotv1api.VolumeSnapshotStatus
+		vscAnnotations    map[string]string
+		vscLabels         map[string]string
+		vscStatus         *snapshotv1api.VolumeSnapshotContentStatus
+		expectedHandle    string
+		expectedSecretRef *corev1api.SecretReference
+		expectedManagedBy string
+	}{
+		{
+			name:              "handle, deletion secret and managed-by are recorded",
+			vscAnnotations:    deletionSecretAnnotations,
+			vscLabels:         map[string]string{kubeutil.VolumeSnapshotContentManagedByLabel: "node-1"},
+			vscStatus:         &snapshotv1api.VolumeSnapshotContentStatus{SnapshotHandle: ptr.To("handle-1")},
+			expectedHandle:    "handle-1",
+			expectedSecretRef: &corev1api.SecretReference{Name: "snap-secret", Namespace: "storage-ns"},
+			expectedManagedBy: "node-1",
+		},
+		{
+			name:           "handle only when the content has no deletion secret and no managed-by label",
+			vscStatus:      &snapshotv1api.VolumeSnapshotContentStatus{SnapshotHandle: ptr.To("handle-1")},
+			expectedHandle: "handle-1",
+		},
+		{
+			name:           "nothing is recorded when the content has no handle",
+			vscAnnotations: deletionSecretAnnotations,
+			vscStatus:      &snapshotv1api.VolumeSnapshotContentStatus{},
+		},
+		{
+			name:           "nothing is recorded when the content has no status",
+			vscAnnotations: deletionSecretAnnotations,
+		},
+		{
+			name:           "nothing is recorded for a VolumeGroupSnapshot member",
+			vsStatus:       &snapshotv1api.VolumeSnapshotStatus{VolumeGroupSnapshotName: ptr.To("vgs-1")},
+			vscAnnotations: deletionSecretAnnotations,
+			vscLabels:      map[string]string{kubeutil.VolumeSnapshotContentManagedByLabel: "node-1"},
+			vscStatus:      &snapshotv1api.VolumeSnapshotContentStatus{SnapshotHandle: ptr.To("handle-1")},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backup := &velerov1api.Backup{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-backup", Namespace: "velero"},
+			}
+			vs := &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-vs"},
+				Status:     tc.vsStatus,
+			}
+			pvc := &corev1api.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pvc", Namespace: "test-ns"},
+				Spec: corev1api.PersistentVolumeClaimSpec{
+					StorageClassName: ptr.To("test-storage-class"),
+				},
+			}
+			vsc := &snapshotv1api.VolumeSnapshotContent{
+				ObjectMeta: metav1.ObjectMeta{Annotations: tc.vscAnnotations, Labels: tc.vscLabels},
+				Spec:       snapshotv1api.VolumeSnapshotContentSpec{Driver: "test-driver"},
+				Status:     tc.vscStatus,
+			}
+
+			du := newDataUpload(backup, vs, pvc, "test-op-id", vsc, "ext4", "")
+
+			assert.Equal(t, "test-driver", du.Spec.CSISnapshot.Driver)
+			assert.Equal(t, tc.expectedHandle, du.Spec.CSISnapshot.SnapshotHandle)
+			assert.Equal(t, tc.expectedSecretRef, du.Spec.CSISnapshot.DeletionSecretRef)
+			assert.Equal(t, tc.expectedManagedBy, du.Spec.CSISnapshot.ManagedByLabelValue)
 		})
 	}
 }
