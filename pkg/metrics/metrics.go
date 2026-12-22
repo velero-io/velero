@@ -108,18 +108,26 @@ const (
 	BackupLastStatusFailure int64 = 0
 )
 
+// newBuildInfoGauge returns a velero_build_info gauge pre-populated with the
+// build-time version, git SHA and git tree state, its value always set to 1.
+func newBuildInfoGauge() *prometheus.GaugeVec {
+	g := prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: metricNamespace,
+			Name:      buildInfo,
+			Help:      "Build information of Velero, value is always 1",
+		},
+		[]string{"version", "git_sha", "git_tree_state"},
+	)
+	g.WithLabelValues(buildinfo.Version, buildinfo.GitSHA, buildinfo.GitTreeState).Set(1)
+	return g
+}
+
 // NewServerMetrics returns new ServerMetrics
 func NewServerMetrics() *ServerMetrics {
-	m := &ServerMetrics{
+	return &ServerMetrics{
 		metrics: map[string]prometheus.Collector{
-			buildInfo: prometheus.NewGaugeVec(
-				prometheus.GaugeOpts{
-					Namespace: metricNamespace,
-					Name:      buildInfo,
-					Help:      "Build information of the Velero server, value is always 1",
-				},
-				[]string{"version", "git_sha", "git_tree_state"},
-			),
+			buildInfo: newBuildInfoGauge(),
 			backupTarballSizeBytesGauge: prometheus.NewGaugeVec(
 				prometheus.GaugeOpts{
 					Namespace: metricNamespace,
@@ -406,15 +414,12 @@ func NewServerMetrics() *ServerMetrics {
 			),
 		},
 	}
-	if g, ok := m.metrics[buildInfo].(*prometheus.GaugeVec); ok {
-		g.WithLabelValues(buildinfo.Version, buildinfo.GitSHA, buildinfo.GitTreeState).Set(1)
-	}
-	return m
 }
 
 func NewNodeMetrics() *ServerMetrics {
 	return &ServerMetrics{
 		metrics: map[string]prometheus.Collector{
+			buildInfo: newBuildInfoGauge(),
 			podVolumeBackupEnqueueTotal: prometheus.NewCounterVec(
 				prometheus.CounterOpts{
 					Namespace: podVolumeMetricsNamespace,

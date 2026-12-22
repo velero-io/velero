@@ -634,26 +634,40 @@ func getMaintenanceHistogramCount(t *testing.T, vec *prometheus.HistogramVec, re
 // TestBuildInfoMetric verifies that the build_info metric exposes the build
 // metadata with a value of 1.
 func TestBuildInfoMetric(t *testing.T) {
-	m := NewServerMetrics()
+	// buildinfo.Version, GitSHA and GitTreeState are only set via ldflags at
+	// build time, so set them to distinct values to make the label assertions
+	// below meaningful.
+	origVersion, origGitSHA, origGitTreeState := buildinfo.Version, buildinfo.GitSHA, buildinfo.GitTreeState
+	buildinfo.Version = "v9.9.9-test"
+	buildinfo.GitSHA = "test-git-sha"
+	buildinfo.GitTreeState = "test-tree-state"
+	t.Cleanup(func() {
+		buildinfo.Version, buildinfo.GitSHA, buildinfo.GitTreeState = origVersion, origGitSHA, origGitTreeState
+	})
 
-	vec, ok := m.metrics[buildInfo].(*prometheus.GaugeVec)
-	require.True(t, ok)
+	for name, m := range map[string]*ServerMetrics{
+		"server":     NewServerMetrics(),
+		"node-agent": NewNodeMetrics(),
+	} {
+		vec, ok := m.metrics[buildInfo].(*prometheus.GaugeVec)
+		require.True(t, ok, "%s metrics: build_info is not a GaugeVec", name)
 
-	ch := make(chan prometheus.Metric, 1)
-	vec.Collect(ch)
-	close(ch)
+		ch := make(chan prometheus.Metric, 1)
+		vec.Collect(ch)
+		close(ch)
 
-	metric := <-ch
-	dtoMetric := &dto.Metric{}
-	require.NoError(t, metric.Write(dtoMetric))
+		metric := <-ch
+		dtoMetric := &dto.Metric{}
+		require.NoError(t, metric.Write(dtoMetric))
 
-	assert.Equal(t, float64(1), dtoMetric.GetGauge().GetValue())
+		assert.Equal(t, float64(1), dtoMetric.GetGauge().GetValue())
 
-	labels := map[string]string{}
-	for _, l := range dtoMetric.Label {
-		labels[l.GetName()] = l.GetValue()
+		labels := map[string]string{}
+		for _, l := range dtoMetric.Label {
+			labels[l.GetName()] = l.GetValue()
+		}
+		assert.Equal(t, "v9.9.9-test", labels["version"])
+		assert.Equal(t, "test-git-sha", labels["git_sha"])
+		assert.Equal(t, "test-tree-state", labels["git_tree_state"])
 	}
-	assert.Equal(t, buildinfo.Version, labels["version"])
-	assert.Equal(t, buildinfo.GitSHA, labels["git_sha"])
-	assert.Equal(t, buildinfo.GitTreeState, labels["git_tree_state"])
 }
