@@ -110,7 +110,8 @@ It reads two sources when the data movement completes, in this order:
 1. **The driver's declaration.**
    The exposer reads the `SnapshotMetadataService` named after the volume's CSI driver.
    When `spec.requireBaseSnapshotForDelta` is set, `true` or `false`, Velero honors it.
-   A manual setting with a different value is ignored, with a warning in the node-agent log that names both values.
+   A manual `true` under a driver's `false` is ignored, with a warning in the node-agent log that names both values.
+   A manual `false` is the default, so it reads as no setting and needs no warning.
 2. **The node-agent configuration.**
    When the field is not set, the `requireBaseSnapshotForDelta` setting below decides, and without it nothing is retained.
 
@@ -253,7 +254,8 @@ Two windows remain at completion, both acceptable:
 - A crash after the `Retain` patch and before the cleanup leaves the snapshot retained, which is correct, and the exposer's objects behind.
   The backup pod and the backup PVC carry an ownerReference to the DataUpload (pkg/exposer/csi_snapshot.go) and are garbage-collected with it when the backup is deleted.
   The backup VolumeSnapshot carries no ownerReference by design, and the VolumeSnapshotContent is cluster-scoped, so both are left for an operator.
-  A parent release the crash prevented is left to the parent backup's deletion.
+  When the node-agent restarts, it resumes the DataUpload and runs `OnCompleted` again, which repeats the `Retain` patch and the parent release.
+  A parent release that still does not happen is left to the parent backup's deletion.
 - The `Completed` status update declines, as today, when another final phase is already set.
   The snapshot is then retained and its parent released, while the DataUpload is not `Completed`.
   The next backup of the volume can be a full read, and the retained snapshot is deleted when its backup is deleted.
@@ -359,7 +361,8 @@ It never waits on the driver, and a driver failure never fails or blocks the bac
 The DataUpload delete item action does not know whether a snapshot was retained, and it does not need to.
 A snapshot that was released, or never retained, is already gone, and `DeleteSnapshot` replies `0 OK` for it.
 So attempting every handle costs one temporary content per volume per deleted backup and nothing on the storage.
-The DataUpload delete item action returns an error only when the request could not be issued at all, that is the temporary content could not be created or deleted because of an API error.
+The DataUpload delete item action returns an error only when the request could not be issued at all because of an API error.
+That is a failed read of the CSIDriver, other than not found, or a temporary content that could not be created or deleted.
 That error fails the request as any delete item action error does: the backup-deletion controller marks the DeleteBackupRequest `Processed` with it before it touches the repository data or the tarball.
 The user's retry re-reads the handle; otherwise the handle would be lost with the tarball.
 
@@ -524,8 +527,8 @@ The release path reads the current DataUpload's own spec and the data path resul
 
 **RBAC.**
 The node-agent gets `cbt.storage.k8s.io` SnapshotMetadataServices for the driver's declaration; without that verb the read fails, a warning is logged for each block data mover volume, and the manual setting decides.
-The node-agent patches the backup VolumeSnapshotContent's `deletionPolicy`, and creates and deletes VolumeSnapshotContents and writes their status for the release.
-The velero server's delete item action creates and deletes VolumeSnapshotContents and writes their status, and lists `storage.k8s.io` CSIDrivers for the driver check.
+The node-agent patches the backup VolumeSnapshotContent's `deletionPolicy`, and creates and deletes VolumeSnapshotContents and patches their status for the release.
+The velero server's delete item action creates and deletes VolumeSnapshotContents and patches their status, and gets `storage.k8s.io` CSIDrivers for the driver check.
 The user documentation lists these verbs; an install that restricts Velero's RBAC must grant them, or the retention path fails with Forbidden while every other path keeps working.
 
 ## Compatibility
