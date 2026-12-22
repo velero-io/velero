@@ -3,8 +3,8 @@
 ## Abstract
 
 This design adds incremental backup support to the Velero block data mover for storage that requires the base snapshot for delta: storage types, such as Ceph RBD, that need the base (parent) volume snapshot to still exist when changed blocks are computed.
-Velero decides when to retain a snapshot and records it on the DataUpload in the same status update that marks the DataUpload `Completed`.
-It keeps one snapshot per volume: the node-agent asks for the parent's deletion when the next backup of the volume completes, and backup deletion asks for the deletion of whatever a backup recorded.
+Velero decides when to retain a snapshot inside the CSI snapshot exposer, and the DataUpload carries the snapshot handle in `spec.csiSnapshot` from the moment it is created.
+It keeps one snapshot per volume: the exposer asks for the parent's deletion when the next backup of the volume completes, and backup deletion asks for the deletion of the snapshot of every block data mover DataUpload of the backup.
 Both go through a temporary VolumeSnapshotContent that the CSI snapshotter sidecar deletes; Velero issues the request and does not wait for the driver.
 Retention no longer depends on the `deletionPolicy` of the user's VolumeSnapshotClass.
 It targets Velero 1.19.1, as agreed in the 2026-10-27 community meeting (#10743, #10744).
@@ -23,7 +23,8 @@ On storage that requires the base snapshot, deleting the backup snapshot after e
 A driver declares which case it is through `SnapshotMetadataService.spec.requireBaseSnapshotForDelta` ([kubernetes-csi/external-snapshot-metadata#258](https://github.com/kubernetes-csi/external-snapshot-metadata/issues/258), [ceph/ceph-csi#6680](https://github.com/ceph/ceph-csi/issues/6680)).
 The field is released in external-snapshot-metadata v1.2.0 (#10722).
 When a driver sets it, Velero follows it and needs no user configuration.
-The `requireBaseSnapshotForDelta` volume policy parameter of this design carries the same name and states the same fact by hand; it is the manual configuration for drivers that do not set the field yet and for clusters whose `SnapshotMetadataService` CRD does not have it.
+The `requireBaseSnapshotForDelta` setting of this design carries the same name and states the same fact by hand, per storage class in the node-agent configuration.
+It is the manual configuration for drivers that do not set the field yet and for clusters whose `SnapshotMetadataService` CRD does not have it.
 
 Release status in three facts:
 
@@ -37,17 +38,17 @@ Release status in three facts:
 
 - Retain the base snapshot for the block data mover when the driver's `SnapshotMetadataService` declares `requireBaseSnapshotForDelta`, with no user configuration.
 - Let users opt into base snapshot retention through configuration Velero owns when the driver declares nothing, independent of the VolumeSnapshotClass `deletionPolicy`.
-- Own the retained snapshot's lifecycle: a volume keeps one retained snapshot at rest, released when the next backup of the volume completes, and whatever a backup recorded is deleted when the backup is deleted ([rolling base](#rolling-base)).
-- Record retained snapshots in the backup, so the record survives Velero restarts and backup sync to another cluster, and an operator can always find the handle of a snapshot Velero did not delete.
+- Own the retained snapshot's lifecycle: a volume keeps one retained snapshot at rest, released when the next backup of the volume completes, and a backup's snapshot is deleted when the backup is deleted ([rolling base](#rolling-base)).
+- Record the snapshot handle in the backup, so it survives Velero restarts and backup sync to another cluster, and an operator can always find the handle of a snapshot Velero did not delete.
 - Retain no snapshot for failed, canceled or interrupted data movements.
 - Never fail a completed data movement, and never block a backup deletion, for a retention step.
-- Change nothing for storage that does not require the base snapshot: a driver that declares nothing and a user who does not opt in keep today's behavior.
+- Retain nothing for storage that does not require the base snapshot: a driver that declares nothing and a user who does not opt in keep today's backup behavior.
 
 ## Non Goals
 
 - Honoring a `Retain` VolumeSnapshotClass.
 - Retention for volumes backed up through a VolumeGroupSnapshot.
-The sidecar never issues `DeleteSnapshot` for a group member, so retention needs group-level handling; a `requireBaseSnapshotForDelta` policy is ignored for them with a warning, and on storage that requires the base snapshot their backups stay full reads.
+The sidecar never issues `DeleteSnapshot` for a group member, so retention needs group-level handling; neither the driver's declaration nor the manual setting retains for them, and on storage that requires the base snapshot their backups stay full reads.
 Tracked in #10915; on Ceph RBD the snapshot metadata calls also fail for group members today ([ceph-csi issue 6763](https://github.com/ceph/ceph-csi/issues/6763)).
 - The restore-side baseline snapshot, cleaned up separately in #10699.
 - Concurrent backups of one volume are unsupported and out of scope.
@@ -60,40 +61,42 @@ A VolumeSnapshotContent left in deletion is the only trace, and manual cleanup s
 
 ## High-Level Design
 
-Retention is decided per volume ([configuration](#configuration)).
+Retention is decided per volume by the CSI snapshot exposer in the node-agent ([configuration](#configuration)).
 When the driver's `SnapshotMetadataService` sets `spec.requireBaseSnapshotForDelta`, that value decides.
-Otherwise the existing volume policy decides: a `requireBaseSnapshotForDelta` parameter next to the existing `dataMover` parameter of the `snapshot` action, off by default.
+Otherwise the node-agent `backupPVC` configuration decides: a `requireBaseSnapshotForDelta` setting per storage class, off by default.
 Retention applies to the block data mover only.
+The exposer is the only component with retention logic: the backup controller, the backup-deletion controller and the DataUpload controller stay neutral to data movers.
 
 The backup VolumeSnapshotContent is created with `deletionPolicy: Delete`, as on current main.
 The exposer's existing `RetainVSC` call is not this retention: it keeps the storage snapshot alive only while ownership passes from the user's content to the backup content, and the backup content keeps `Delete` ([retaining the snapshot](#retaining-the-snapshot)).
 Retention here means switching that *backup* content to `Retain` so the storage snapshot outlives the backup's cleanup.
-When a DataUpload subject to retention completes, the node-agent writes the snapshot handle, the CSI driver and the deletion secret into a new `DataUpload.status.retainedCSIStorageSnapshot` field in the same status update that marks it `Completed`.
-Only after that update succeeds does it switch the content to `Retain`, best effort, so the snapshot survives the exposer cleanup that follows.
-That cleanup deletes the backup VolumeSnapshot and, best effort, the `Retain` backup VolumeSnapshotContent object, so on the normal path no API object outlives the backup.
-The only objects that outlive a backup are the DataUpload record in the tarball and, after a release or a backup deletion the driver has not finished, a temporary VolumeSnapshotContent in deletion.
+The backup action that creates the DataUpload writes the snapshot handle, the deletion secret and the managed-by value into `DataUpload.spec.csiSnapshot`, next to the driver that is already there.
+When the data movement completes, the DataUpload controller calls the exposer, and the exposer switches the content to `Retain`, best effort, so the snapshot survives the cleanup that follows.
+That cleanup deletes the backup VolumeSnapshot and, best effort, the backup VolumeSnapshotContent object, so on the normal path no API object outlives the backup.
+The only objects that outlive a backup are the DataUpload in the tarball and, after a release or a backup deletion the driver has not finished, a temporary VolumeSnapshotContent in deletion.
 
 The DataUpload in the backup tarball is the only record a deletion reads.
-Nothing reads or writes other DataUploads in the cluster, and a `Completed` DataUpload is never written again.
+Nothing reads or writes other DataUploads in the cluster, and retention writes nothing to a DataUpload after its creation.
 
-Data movements that do not complete never retain, by ordering: the record and the `Retain` switch exist only after the completion's status update has won `Completed` ([unfinished data movements](#unfinished-data-movements)).
+Data movements that do not complete never retain: only the completion path calls the exposer's retention step ([unfinished data movements](#unfinished-data-movements)).
 
 A retained snapshot is released by the next completed backup of the same volume that retained its own snapshot, which knows the base handle its delta was computed against ([releasing the base at completion](#releasing-the-base-at-completion)).
-Whatever a backup recorded is deleted when the backup is deleted, in a delete item action that runs first in the backup-deletion controller's order ([deletion on backup deletion](#deletion-on-backup-deletion)).
+A backup's snapshot is deleted when the backup is deleted, in a delete item action that runs first in the backup-deletion controller's order ([deletion on backup deletion](#deletion-on-backup-deletion)).
 Both issue the deletion through one primitive, a temporary VolumeSnapshotContent named after the handle, and return without waiting for the driver ([deleting a storage snapshot through a temporary content](#deleting-a-storage-snapshot-through-a-temporary-content)).
 
 ```mermaid
 flowchart TD
-    B["Backup of a volume that requires the base snapshot<br/>(driver declaration, else volume policy)"] --> DP[data path completes]
-    DP --> U["one status update: Completed +<br/>status.retainedCSIStorageSnapshot<br/>(declines if another final phase won)"]
-    U -->|declined| X[no record, no Retain: the winning path cleans up as today]
-    U -->|record in response| RT["best effort: patch backup VSC Retain"]
-    U -->|record pruned| NR["log; no Retain; cleanup as today;<br/>next backup is a full read"]
-    RT --> C["Exposer.CleanUp as today, plus best-effort<br/>delete of the Retain VSC object"]
-    C --> REL["issue deletion of the parent handle<br/>through a temporary VSC; log; return"]
-    U --> T[DataUpload in backup tarball carries the record]
+    B["backup action creates the DataUpload<br/>with the snapshot handle in spec.csiSnapshot"] --> DP[data path completes]
+    DP --> OC["DataUpload controller calls<br/>the exposer's OnCompleted"]
+    OC --> DEC{"exposer: base snapshot required?<br/>(driver declaration, else backupPVC configuration)"}
+    DEC -->|no| X["nothing retained: cleanup deletes<br/>the snapshot as today"]
+    DEC -->|yes| RT{"best effort: patch backup VSC Retain"}
+    RT -->|failed| NR["log; cleanup as today;<br/>next backup is a full read"]
+    RT -->|ok| REL["issue deletion of the parent handle<br/>through a temporary VSC; log; return"]
+    REL --> C["Exposer.CleanUp, plus best-effort<br/>delete of the backup VSC object"]
+    C --> T[DataUpload in backup tarball carries the handle]
     T --> D[velero backup delete]
-    D --> DA["DataUpload delete item action: issue deletion<br/>of every record's handle; let the backup go"]
+    D --> DA["DataUpload delete item action: issue deletion of the handle<br/>of every block data mover DataUpload; let the backup go"]
     DA --> P[delete repository data, DataUploads, tarball]
 ```
 
@@ -101,157 +104,166 @@ flowchart TD
 
 ### Configuration
 
-Two sources decide whether a volume's base snapshot is retained, in this order:
+The CSI snapshot exposer decides whether a volume's base snapshot is retained.
+It reads two sources when the data movement completes, in this order:
 
 1. **The driver's declaration.**
-   The backup action reads the `SnapshotMetadataService` named after the volume's CSI driver.
+   The exposer reads the `SnapshotMetadataService` named after the volume's CSI driver.
    When `spec.requireBaseSnapshotForDelta` is set, `true` or `false`, Velero honors it.
-   A volume policy parameter with a different value is ignored, with a warning in the backup log that names both values.
-2. **The volume policy parameter.**
-   When the field is not set, the `requireBaseSnapshotForDelta` parameter below decides, and without it nothing is retained.
+   A manual setting with a different value is ignored, with a warning in the node-agent log that names both values.
+2. **The node-agent configuration.**
+   When the field is not set, the `requireBaseSnapshotForDelta` setting below decides, and without it nothing is retained.
 
-The field counts as not set when the driver does not set it, when the cluster's `SnapshotMetadataService` CRD is older than v1.2.0 and so has no such field, and when the driver has no `SnapshotMetadataService` or the CRD is not installed.
+The field counts as not set when the driver does not set it, when the cluster's `SnapshotMetadataService` CRD has no such field, and when the driver has no `SnapshotMetadataService` or the CRD is not installed.
 A failed read is logged as a warning and treated as not set, so a backup never fails for it.
-The read behaves the same on every CRD version: a field the CRD does not have reads as not set.
-One line in the backup log names the value and what decided it: the driver's declaration, the volume policy, or the default when neither is set.
-The warning for a differing policy value is logged once per volume and counts in the backup's warnings, until the user removes the parameter.
+One line in the node-agent log names the value and what decided it: the driver's declaration, the configuration, or the default when neither is set.
 
-The manual configuration reuses the volume policy, the same surface that already selects the data mover per volume ([1], "Selectable Data Mover Type").
-The `snapshot` action gains one parameter, `requireBaseSnapshotForDelta`:
+The manual configuration reuses the `backupPVC` section of the node-agent configuration, which already holds the per storage class settings of a data movement backup ([BackupPVC configuration](https://velero.io/docs/main/data-movement-backup-pvc-configuration/)).
+The entry of a storage class gains one boolean, `requireBaseSnapshotForDelta`:
 
-```yaml
-version: v1
-volumePolicies:
-- conditions:
-    csi:
-      driver: rbd.csi.ceph.com
-  action:
-    type: snapshot
-    parameters:
-      dataMover: velero-block
-      requireBaseSnapshotForDelta: true
+```json
+{
+    "backupPVC": {
+        "rook-ceph-block": {
+            "requireBaseSnapshotForDelta": true
+        }
+    }
+}
 ```
 
-The policy is stored in a ConfigMap in the Velero namespace and attached to the backup through `--resource-policies-configmap` or `Backup.spec.resourcePolicy`, like any other volume policy.
-The parent design [1] sketches the parameter as `RetainSnapshot`; this design names it `requireBaseSnapshotForDelta`, after the `SnapshotMetadataService` field, so the manual setting and the driver's declaration are one concept.
-A policy condition on the CSI driver expresses the requirement at its own granularity: requiring the base snapshot is a property of the storage, so all volumes of that driver opt in together.
+The key is the storage class of the source volume, as for the other `backupPVC` settings.
+The parent design [1] sketches the option as `RetainSnapshot`; this design names it `requireBaseSnapshotForDelta`, after the `SnapshotMetadataService` field, so the manual setting and the driver's declaration are one concept.
+A storage class expresses the requirement at its own granularity: requiring the base snapshot is a property of the storage, so all volumes of that class opt in together.
 
-The parameter defaults to `false`, which is today's behavior: the snapshot is deleted when the backup completes.
-Both sources are only read for volumes backed up by the block data mover.
-A parameter set to `true` is ignored, with a warning, for any other data mover and for a volume whose backup snapshot is a VolumeGroupSnapshot member (Non Goals); a driver declaration does not retain for a group member either, and a log line says so.
+The setting defaults to `false`, which is today's behavior: the snapshot is deleted when the backup completes.
+The node-agent loads its configuration at start, so a change applies after the node-agent restarts, as for the other `backupPVC` settings.
+Both sources are only read for volumes backed up by the block data mover; the file system data mover ignores the setting.
+The DataUpload of a VolumeGroupSnapshot member carries no snapshot handle (Non Goals), so neither source retains for it, and a log line says so.
 
-The value is validated strictly: a YAML boolean or exactly `true`/`false`, anything else fails validation with the received and the allowed values.
-For `action.type: snapshot` the parameter names are also checked against a closed list (`dataMover`, `snapshotClass`, `requireBaseSnapshotForDelta`).
-In 1.19.1 an unknown name does not fail validation: the backup logs a warning that lists the allowed names, and the warning counts in the backup's warnings.
-A typo such as `requireBaseSnapshotsForDelta` then shows up as a backup warning instead of silently turning every incremental back into a full backup, and existing policies that carry extra keys keep working after a patch upgrade.
-Unknown names on the `snapshot` action become a validation error in 1.20; the 1.19.1 changelog carries the deprecation note.
-Unknown parameters stay accepted for `custom` actions, which pass arbitrary parameters to plugins.
-
-The decision is made once, server-side, where the DataUpload is created.
-The node-agent never re-evaluates it, because the policy ConfigMap is not guaranteed to be readable from the node-agent and the global-policy annotation has its own semantics.
-The decision travels on the DataUpload as `requireBaseSnapshotForDelta` in `spec.dataMoverConfig`, the string map the DataUpload spec already defines.
-The backup action that creates the DataUpload writes `"true"` when the decision is to retain and omits the key otherwise.
-`DataMoverConfig` is forwarded to the data path, which ignores unknown keys, so a key read by the node-agent's DataUpload reconcile is safe there.
-The setter must not depend on the uploader-config branch that initializes the map today.
+The exposer makes the decision itself.
+Nothing about it is written to the DataUpload, and the volume policy does not change.
 
 ```mermaid
 flowchart TD
-    V[volume in backup] --> DM{data mover?}
-    DM -->|not velero-block| NO1["no base-snapshot retention: backup VSC stays Delete,<br/>snapshot deleted at cleanup as today;<br/>requireBaseSnapshotForDelta ignored with a warning"]
-    DM -->|velero-block| DD{"driver's SnapshotMetadataService sets<br/>spec.requireBaseSnapshotForDelta?"}
-    DD -->|true| YES["retain: record with Completed,<br/>then best-effort Retain"]
+    V[data movement completed] --> DM{data mover?}
+    DM -->|not velero-block| NO1["no base-snapshot retention: backup VSC stays Delete,<br/>snapshot deleted at cleanup as today"]
+    DM -->|velero-block| H{"snapshot handle on the DataUpload?"}
+    H -->|"no: VolumeGroupSnapshot member"| NO1
+    H -->|yes| DD{"driver's SnapshotMetadataService sets<br/>spec.requireBaseSnapshotForDelta?"}
+    DD -->|true| YES["retain: best-effort Retain"]
     DD -->|false| NO2["no base-snapshot retention, 1.19.0 behavior;<br/>decision logged"]
-    DD -->|"not set"| PM{"volume policy matched<br/>with requireBaseSnapshotForDelta: true?"}
-    PM -->|no match, or false| NO2
+    DD -->|"not set"| PM{"backupPVC entry of the storage class sets<br/>requireBaseSnapshotForDelta: true?"}
+    PM -->|no entry, or false| NO2
     PM -->|true| YES
 ```
 
 ### Retaining the snapshot
 
-When the data path of a DataUpload whose `spec.dataMoverConfig` sets `requireBaseSnapshotForDelta` to `"true"` completes, the node-agent reads the backup VolumeSnapshotContent to get the snapshot handle, the deletion secret and, when set, the `snapshot.storage.kubernetes.io/managed-by` label value.
-The content still exists at that point because the exposer cleanup has not run yet (below).
-The exposer creates the backup content itself, synchronously, copying the source content's status handle into `spec.source.snapshotHandle`, so the handle is read from `spec.source.snapshotHandle` with `status.snapshotHandle` as a fallback.
-The deletion secret is not a field: it lives in the content's `snapshot.storage.kubernetes.io/deletion-secret-name` and `-namespace` annotations.
-The driver is already on `DataUpload.spec.csiSnapshot`.
-
-The record, a `RetainedCSIStorageSnapshot` struct, is persisted in a new optional field, `DataUpload.status.retainedCSIStorageSnapshot`.
-The field is additive, so the DataUpload CRD changes are backward compatible.
-Every field has a reader in the deletion: the handle names the snapshot, the driver selects the sidecar and the installed-driver check, the secret and the managed-by value go onto the temporary content.
+**The snapshot's details on the DataUpload.**
+`CSISnapshotSpec`, the type of `DataUpload.spec.csiSnapshot`, gains three optional fields next to the driver it already has:
 
 ```go
-type RetainedCSIStorageSnapshot struct {
-    CSISnapshotHandle   string                     `json:"csiSnapshotHandle"`
-    Driver              string                     `json:"driver"`
-    DeletionSecretRef   *corev1api.SecretReference `json:"deletionSecretRef,omitempty"`
-    ManagedByLabelValue string                     `json:"managedByLabelValue,omitempty"`
+type CSISnapshotSpec struct {
+    // existing fields: VolumeSnapshotNamespace, VolumeSnapshot, StorageClass,
+    // SnapshotClass, Driver, CleanUp
+
+    // SnapshotHandle is the CSI handle of the snapshot to be backed up
+    // +optional
+    SnapshotHandle string `json:"snapshotHandle,omitempty"`
+
+    // DeletionSecretRef is the secret the CSI driver needs to delete the snapshot
+    // +optional
+    DeletionSecretRef *corev1api.SecretReference `json:"deletionSecretRef,omitempty"`
+
+    // ManagedByLabelValue is the value of the snapshot.storage.kubernetes.io/managed-by
+    // label of the VolumeSnapshotContent, when set
+    // +optional
+    ManagedByLabelValue string `json:"managedByLabelValue,omitempty"`
 }
 ```
 
-The name avoids the existing `RetainedSnapshot` field of `VolumeInfo`, which holds the VolumeSnapshot name on the data-mover paths and would otherwise sit next to it in `velero backup describe` with a different meaning.
+The CSI PVC backup action fills them when it creates the DataUpload.
+It already waits for the VolumeSnapshotContent's handle before that point and copies the driver from the same content.
+The handle is the content's `status.snapshotHandle`.
+The deletion secret is not a field: it lives in the content's `snapshot.storage.kubernetes.io/deletion-secret-name` and `-namespace` annotations.
+The backup action leaves the three fields empty when the snapshot is a VolumeGroupSnapshot member (Non Goals).
+The fields are additive, so the DataUpload CRD change is backward compatible; DataDownload shares the type and leaves them empty.
+Every field has a reader in the release and in the backup deletion: the handle names the snapshot, the secret and the managed-by value go onto the temporary content.
+The driver selects the sidecar and the installed-driver check.
+The handle is on the DataUpload before the snapshot can be retained, so a retained snapshot is always recorded, and no component writes a retention result to the DataUpload.
 
-**One status update.**
-The record is written in the same `UpdateDataUploadWithRetry` call that writes `Completed`, `snapshotID` and the other result fields in `OnDataUploadCompleted` (pkg/controller/data_upload_controller.go).
-That update function declines, without a write, when the DataUpload is already in a final state, and the helper retries only on a conflict.
-So the DataUpload is never partially updated: either it is `Completed` with its record, or it is not `Completed` and carries no record.
-Retaining a snapshot that is not recorded is the one outcome that must not happen, and this ordering makes it impossible; not retaining a recorded snapshot is harmless, and the ordering allows it.
+**The exposer's step at completion.**
+`SnapshotExposer` (pkg/exposer/snapshot.go) gains one method, `OnCompleted`.
+The DataUpload controller calls it in `OnDataUploadCompleted` (pkg/controller/data_upload_controller.go), before the existing `CleanUp` call.
+The call is neutral to data movers.
+The DataUpload controller passes the DataUpload's `spec.csiSnapshot`, its data mover, the `backupPVC` configuration and the data path result's `ParentSnapshotHandle`, as it passes the expose parameters today.
+The method returns nothing, so it cannot fail the DataUpload.
 
-Upstream runs `Exposer.CleanUp` before that update.
-On the retention path the order moves: the status update first, then the `Retain` patch, then the cleanup.
-A DataUpload without retention keeps today's order, cleanup first, then the update.
-The completion callback on the retention path:
+```go
+type SnapshotExposer interface {
+    // existing methods: Expose, GetExposed, PeekExposed, DiagnoseExpose, CleanUp
 
-1. Reads the backup content for the handle, the secret and the managed-by value; a content that is already gone means no retention, and the completion callback continues with step 2 and no record.
-2. Runs the one status update: `Completed` plus the record, declining if another final phase won.
-   `client.Update` fills the object from the API server's response, so a field an old CRD pruned is already missing there.
-3. If the response carries the record, patches the backup content's `deletionPolicy` to `Retain`, one attempt.
-   If the record is missing from the response, or the patch fails, the completion callback logs a warning and continues; the content stays `Delete` and the snapshot is deleted at cleanup as today.
-4. Runs the unchanged `Exposer.CleanUp`, then deletes the `Retain` content object explicitly, best effort; a content object that lingers is logged.
-   The explicit delete is needed because a VolumeSnapshot deletion cascades to its content only when the content's policy is `Delete`, and deleting a `Retain` content removes only the API object.
-5. Issues the deletion of the parent snapshot ([releasing the base at completion](#releasing-the-base-at-completion)).
+    // OnCompleted runs the steps the exposer needs after the data movement of
+    // an exposed snapshot completed. It is called before CleanUp.
+    OnCompleted(context.Context, corev1api.ObjectReference, any)
+}
+```
 
-Nothing after step 2 can fail the backup, and nothing after step 2 writes the DataUpload again.
-`Exposer.CleanUp` keeps its signature.
-A record the API server pruned (a 1.19.1 binary against a DataUpload CRD that was not updated with it) is the case step 3 guards.
-The startup schema check of #9260 (`--crd-schema-check`) lists the missing field at server start, and step 3 costs one full read on the next backup.
+The CSI exposer's `OnCompleted`:
+
+1. Returns when the data mover is not the block data mover, or when the DataUpload carries no snapshot handle.
+2. Makes the [configuration](#configuration) decision, and returns when the base snapshot is not required.
+3. Patches the backup content's `deletionPolicy` to `Retain`, one attempt.
+   If the patch fails, it logs a warning and returns; the content stays `Delete` and the snapshot is deleted at cleanup as today.
+4. Issues the deletion of the parent snapshot ([releasing the base at completion](#releasing-the-base-at-completion)).
+
+`Exposer.CleanUp` keeps its signature and runs for every outcome as today.
+It gains one best-effort step, the delete of the backup content object by name; a content object that lingers is logged.
+The explicit delete is needed because a VolumeSnapshot deletion cascades to its content only when the content's policy is `Delete`, and deleting a `Retain` content removes only the API object.
+The status update that marks the DataUpload `Completed` follows the cleanup, unchanged.
+
+Nothing in `OnCompleted` can fail the backup.
+A handle the API server pruned (a 1.19.1 binary against a DataUpload CRD that was not updated with it) reads as no handle: step 1 returns, and the next backup is a full read.
+The startup schema check of #9260 (`--crd-schema-check`) lists the missing field at server start.
 
 ```mermaid
 flowchart TD
-    DP[data path completes] --> RD["read backup VSC:<br/>handle, secret, managed-by"]
-    RD --> U{"UpdateDataUploadWithRetry:<br/>Completed + record"}
-    U -->|declined: final phase already set| NONE["no record, no Retain;<br/>the path that won owns cleanup"]
-    U -->|response has record| RT{"patch VSC Retain<br/>(one attempt)"}
-    U -->|response lacks record| SK["log warning;<br/>content stays Delete"]
-    RT -->|failed| SK
-    RT -->|ok| CU["Exposer.CleanUp as today;<br/>best-effort delete of the Retain VSC object"]
-    SK --> CU0[Exposer.CleanUp as today: snapshot deleted]
-    CU --> REL[issue deletion of the parent handle]
-    U -. crash after update, before Retain .-> W1["record stale; backup VS and Delete VSC left;<br/>snapshot deleted when the backup is deleted"]
-    RT -. crash after Retain, before cleanup .-> W2["snapshot retained and recorded: correct;<br/>backup VS and VSC objects left"]
+    CR["backup action creates the DataUpload:<br/>handle, secret, managed-by in spec.csiSnapshot"] --> DP[data path completes]
+    DP --> OC{"OnCompleted: block data mover,<br/>handle present, base snapshot required?"}
+    OC -->|no| CU0[Exposer.CleanUp as today: snapshot deleted]
+    OC -->|yes| RT{"patch VSC Retain<br/>(one attempt)"}
+    RT -->|failed| SK["log warning;<br/>content stays Delete"]
+    SK --> CU0
+    RT -->|ok| REL[issue deletion of the parent handle]
+    REL --> CU["Exposer.CleanUp as today;<br/>best-effort delete of the backup VSC object"]
+    CU --> ST[status update: Completed, as today]
+    CU0 --> ST
+    RT -. crash after Retain, before cleanup .-> W2["snapshot retained, handle on the DataUpload: correct;<br/>backup VS and VSC objects left"]
 ```
 
 ### Unfinished data movements
 
 Retention is applied only when a data movement finishes.
-The rule holds by ordering, not by a repair path: the record and the `Retain` switch exist only after the completion's status update has written `Completed`, and that update declines when any other final phase is already set ([retaining the snapshot](#retaining-the-snapshot)).
-A cancel, failure or timeout that wins its final phase first therefore leaves a DataUpload with no record and a content that still reads `Delete`, and the cleanup that path runs deletes the snapshot as today.
-Only the completion callback patches `Retain`, and only after its update won, so no path can produce a retained, unrecorded snapshot.
+Only `OnDataUploadCompleted` calls the exposer's `OnCompleted`, and only `OnCompleted` patches `Retain`.
+A cancel, failure or timeout therefore leaves a content that still reads `Delete`, and the cleanup that path runs deletes the snapshot as today.
+No path can produce a retained, unrecorded snapshot: the handle is on the DataUpload from its creation.
 
-Two windows remain after the completion's update, both acceptable:
+Two windows remain at completion, both acceptable:
 
-- A crash or an error between the update and the `Retain` patch leaves the content `Delete`.
-  After an error, the cleanup that follows deletes the snapshot: the record is stale, the next backup of the volume is a full read, and the backup deletion's request for the handle finds the snapshot gone ([deletion on backup deletion](#deletion-on-backup-deletion)).
-  After a crash, nothing runs the cleanup: the backup VolumeSnapshot and its `Delete` content stay, and the storage snapshot with them, until the backup is deleted and the deletion's request removes it.
-- A crash after the `Retain` patch and before the cleanup leaves the snapshot retained and recorded, which is correct, and the exposer's objects behind.
+- A crash after the `Retain` patch and before the cleanup leaves the snapshot retained, which is correct, and the exposer's objects behind.
   The backup pod and the backup PVC carry an ownerReference to the DataUpload (pkg/exposer/csi_snapshot.go) and are garbage-collected with it when the backup is deleted.
   The backup VolumeSnapshot carries no ownerReference by design, and the VolumeSnapshotContent is cluster-scoped, so both are left for an operator.
-  No resume logic exists for a `Completed` DataUpload.
+  A parent release the crash prevented is left to the parent backup's deletion.
+- The `Completed` status update declines, as today, when another final phase is already set.
+  The snapshot is then retained and its parent released, while the DataUpload is not `Completed`.
+  The next backup of the volume can be a full read, and the retained snapshot is deleted when its backup is deleted.
 
-A `Completed` DataUpload deleted through the API keeps its snapshot: its record lives on in the backup tarball, and the backup deletion finds it there.
+A DataUpload deleted through the API keeps its snapshot: its handle lives on in the backup tarball, and the backup deletion finds it there.
 
 ### Deleting a storage snapshot through a temporary content
 
 Both the release and the backup deletion delete a storage snapshot the same way.
-The caller creates a statically provisioned VolumeSnapshotContent named `vsc-<hash>` of the driver and the snapshot handle, with `deletionPolicy: Delete`, the handle in `spec.source.snapshotHandle`, no `volumeSnapshotClassName`, the `snapshot.storage.kubernetes.io/volumesnapshotcontent-bound-protection` finalizer, the record's `managed-by` label value and the record's deletion secret in the `snapshot.storage.kubernetes.io/deletion-secret-name` and `-namespace` annotations.
+The caller creates a statically provisioned VolumeSnapshotContent named `vsc-<hash>` of the driver and the snapshot handle, with `deletionPolicy: Delete`, the handle in `spec.source.snapshotHandle`, no `volumeSnapshotClassName`, the `snapshot.storage.kubernetes.io/volumesnapshotcontent-bound-protection` finalizer, the DataUpload's `managed-by` label value and the DataUpload's deletion secret in the `snapshot.storage.kubernetes.io/deletion-secret-name` and `-namespace` annotations.
 It seeds the handle into `status.snapshotHandle` through the status subresource, then deletes the content and returns.
 The CSI snapshotter sidecar issues `DeleteSnapshot` to the driver and removes the content when the driver answers.
 The name is deterministic so a second request for the same handle, a release and a backup deletion that meet, or a retry, gets `AlreadyExists` and reuses the content.
@@ -267,17 +279,19 @@ A snapshot that is already gone is success: the CSI spec's `DeleteSnapshot` sect
 
 ### Releasing the base at completion
 
-After the completion's status update and the `Retain` patch, the node-agent issues the deletion of the base this backup's delta was computed against.
+After the `Retain` patch, the exposer issues the deletion of the base this backup's delta was computed against.
 The release needs the parent's snapshot handle, and the change ID is not always one.
 On the generic CSI path `GetCBTInfo` (pkg/util/csi/cbt.go) takes the change ID from the VolumeSnapshotContent's handle; when the VolumeSnapshot carries the vSphere CNS annotations, the change ID is the CNS change ID.
 Sent to `DeleteSnapshot`, a change ID that is not a handle answers `0 OK` and deletes nothing, so snapshots would pile up with no warning.
 
 The handle is therefore carried explicitly.
-`GetCBTInfo` also returns the snapshot handle of the backup VolumeSnapshotContent, on both paths.
+The exposer passes the DataUpload's `spec.csiSnapshot.snapshotHandle` to the data-mover pod.
 The block uploader writes it to the repository snapshot as a new tag, `cbt-snapshot-handle`, next to the `cbt-change-id` tag it writes today (pkg/uploader/block/snapshot.go).
 The tag is specific to the block data mover: it goes through the tags the uploader already passes when it creates the snapshot, and the unified repository interface does not change.
+The uploader `Provider` interface shared with the file system uploader does not change either: the block uploader's provider exposes the parent's handle through a method of its own, and the data path reads it by type assertion.
 On the next backup the block uploader reads the tag of the parent repository snapshot inside the data-mover pod; the node-agent does not have it, so the data path result reports it.
 `BackupResult` (pkg/datapath/types.go) gains `ParentSnapshotHandle`, carried to the node-agent in the pod's termination message as `snapshotID` and `fallbackFull` are.
+The DataUpload controller hands it to `OnCompleted` without reading it.
 The uploader reports it whenever the parent repository snapshot has the tag, on either kind of storage and full-read fallback included; it does not decide whether the parent is deleted.
 A parent taken before this release has no tag, so nothing is released for it; it was not retained either.
 
@@ -297,59 +311,70 @@ type BackupResult struct {
 }
 ```
 
-The node-agent decides: it issues the deletion only when `ParentSnapshotHandle` is present and this backup retained its own snapshot, that is the record was written and the `Retain` patch succeeded.
+The exposer decides: it issues the deletion only when `ParentSnapshotHandle` is present and this backup retained its own snapshot, that is the `Retain` patch succeeded.
 That is the `requireBaseSnapshotForDelta` decision.
-A backup on storage that does not require the base, a backup with neither the driver's declaration nor the policy, or one that lost its record or failed the `Retain` switch issues nothing, and the parent snapshot stays until its backup is deleted.
-Driver, deletion secret and managed-by value come from the current backup's own record; the base is on the same storage.
-The node-agent runs the temporary-content deletion of [deleting a storage snapshot through a temporary content](#deleting-a-storage-snapshot-through-a-temporary-content) with the parent handle and returns.
+A backup on storage that does not require the base, a backup with neither the driver's declaration nor the manual setting, or one that failed the `Retain` switch issues nothing, and the parent snapshot stays until its backup is deleted.
+Driver, deletion secret and managed-by value come from the current DataUpload's `spec.csiSnapshot`; the base is on the same storage.
+The exposer runs the temporary-content deletion of [deleting a storage snapshot through a temporary content](#deleting-a-storage-snapshot-through-a-temporary-content) with the parent handle and returns.
 It logs at info when the request was issued and at warning, with the handle and the driver, when it could not be issued because of an API error.
-Nothing is written to the DataUpload, which is `Completed`, and nothing waits on the driver.
-A release that was not issued, or that the driver does not finish, is left to the parent backup's deletion, whose tarball still carries the record.
+Nothing is written to the DataUpload, and nothing waits on the driver.
+A release that was not issued, or that the driver does not finish, is left to the parent backup's deletion, whose tarball still carries the handle.
 
 A failed or canceled backup never reaches this step, so its parent stays the chain's base for the retry, which is the cleanup-phase ordering Ramen uses ([rolling base](#rolling-base)).
 
 ```mermaid
 flowchart TD
-    U[Completed + record written] --> RT{Retain patch succeeded?}
+    OC[OnCompleted: base snapshot required] --> RT{Retain patch succeeded?}
     RT -->|no| N0["nothing issued;<br/>parent stays until its backup is deleted"]
-    RT -->|yes| CU[Exposer.CleanUp]
-    CU --> Q{ParentSnapshotHandle present?}
+    RT -->|yes| Q{ParentSnapshotHandle present?}
     Q -->|no| N1["nothing to release: first backup,<br/>or a parent without the tag"]
     Q -->|yes| S["temporary vsc-hash for the parent handle:<br/>create, seed status, delete, return"]
     S -->|issued| OK["log info; sidecar deletes the snapshot;<br/>one snapshot per volume at rest"]
     S -->|API error| TO["log warning with handle and driver;<br/>parent backup's deletion covers it"]
-    U -. crash before release .-> TO
+    OC -. crash before release .-> TO
 ```
 
 ### Deletion on backup deletion
 
 Backup deletion is the authoritative removal: the newest snapshot of a chain is never released by a later backup if its backup is deleted first, if retention is turned off, or if the volume is gone, and a release can have been missed.
-The existing DataUpload delete item action (`pkg/datamover/dataupload_delete_action.go`), which applies to `datauploads.velero.io` items in the tarball and writes the snapshot-info ConfigMap of the repository data, gains one step: it issues the deletion for the record of every DataUpload of the backup and lets the backup go.
+The existing DataUpload delete item action (`pkg/datamover/dataupload_delete_action.go`), which applies to `datauploads.velero.io` items in the tarball and writes the snapshot-info ConfigMap of the repository data, gains one step.
+It issues the deletion for the snapshot handle of every block data mover DataUpload of the backup and lets the backup go.
 The step sits behind that action's owner check and before the ConfigMap is written, so one action gives one order and one error path for the DeleteBackupRequest.
+It does not depend on the DataUpload's phase.
 The owner check stays as it is: a DataUpload whose `velero.io/backup-name` label is missing or names another backup is skipped with a warning.
 Without it, deleting a backup that captured the Velero namespace would issue the deletion for the retained snapshots of other, live backups, and the next backup of each of those volumes would be a full read.
 The backup-deletion controller runs delete item actions first, before the repository data, the local DataUploads and the tarball (pkg/controller/backup_deletion_controller.go).
 
-For each DataUpload item of the backup that carries a record, the DataUpload delete item action:
+For each DataUpload item of the backup whose data mover is the block data mover and whose `spec.csiSnapshot` carries a snapshot handle, the DataUpload delete item action:
 
-1. Checks that the record's driver is a CSIDriver the cluster runs.
+1. Checks that the DataUpload's driver is a CSIDriver the cluster runs.
    An unknown driver is skipped with a warning log: a content for a driver the cluster does not run would never be reconciled and would linger.
 2. Runs the temporary-content deletion of [deleting a storage snapshot through a temporary content](#deleting-a-storage-snapshot-through-a-temporary-content) and continues with the next item.
 
 It never waits on the driver, and a driver failure never fails or blocks the backup deletion: the sidecar keeps retrying, and the content is the trace.
-A snapshot already released, or never retained because the `Retain` patch did not land, is deleted on the first `DeleteSnapshot` with `0 OK`, so attempting every record costs one temporary content per volume per deleted backup and nothing on the storage.
+The DataUpload delete item action does not know whether a snapshot was retained, and it does not need to.
+A snapshot that was released, or never retained, is already gone, and `DeleteSnapshot` replies `0 OK` for it.
+So attempting every handle costs one temporary content per volume per deleted backup and nothing on the storage.
 The DataUpload delete item action returns an error only when the request could not be issued at all, that is the temporary content could not be created or deleted because of an API error.
 That error fails the request as any delete item action error does: the backup-deletion controller marks the DeleteBackupRequest `Processed` with it before it touches the repository data or the tarball.
-The user's retry re-reads the record; otherwise the handle would be lost with the tarball.
+The user's retry re-reads the handle; otherwise the handle would be lost with the tarball.
 
-When the tarball is gone from backup storage, the backup-deletion controller skips the delete item actions and no record is read; the cluster DataUploads are not a source of truth.
+This change also fixes the `velero.io/backup-name` label of the ConfigMap.
+The DataUpload delete item action writes the label value through `label.GetValidName`.
+The backup-deletion controller already lists these ConfigMaps by that value.
+A label value is at most 63 characters.
+With the raw backup name, the create fails for a longer name, and the backup cannot be deleted.
+The new step shares that error path, so the fix is in this change.
+A create that finds the ConfigMap already there is success, so a retried deletion request passes.
+
+When the tarball is gone from backup storage, the backup-deletion controller skips the delete item actions and no handle is read; the cluster DataUploads are not a source of truth.
 A backup whose tarball is gone leaves its retained snapshot, if any, to [manual cleanup](#manual-cleanup).
 
 ```mermaid
 flowchart TD
     D[velero backup delete] --> TB{tarball readable?}
     TB -->|not found| OFF["delete item actions skipped;<br/>snapshot left to manual cleanup"]
-    TB -->|yes| ACT["DataUpload delete item action per item with a record"]
+    TB -->|yes| ACT["DataUpload delete item action per block data mover item with a handle"]
     ACT --> DRV{driver installed?}
     DRV -->|no| WARN["skip with warning log;<br/>handle stays in the tarball"]
     DRV -->|yes| DEL["temporary vsc-hash: create, seed, delete, return<br/>(gone snapshot: DeleteSnapshot replies OK)"]
@@ -363,9 +388,9 @@ flowchart TD
 ### Manual cleanup
 
 An operator can always find the handle of a snapshot Velero did not delete.
-While the backup exists, `velero backup describe` lists the retained handle per volume, and the DataUpload in the tarball carries the full record.
+While the backup exists, the DataUpload in the tarball carries the handle, the driver and the deletion secret in `spec.csiSnapshot`.
+The cluster DataUpload carries the same for as long as that object exists.
 After a release or a backup deletion the driver did not finish, the temporary content left in deletion carries the handle in `spec.source.snapshotHandle` and the driver in `spec.driver`.
-If the tarball is lost, the cluster DataUpload's status still carries the record for as long as that object exists.
 The steps are: delete the snapshot on the storage, then remove the content's finalizer so the object goes away.
 
 ### Rolling base
@@ -377,7 +402,7 @@ The Ceph team's statement of the need is the same: only the two snapshots `GetMe
 Ramen's incremental sync rotates two RBD snapshots the same way on the same primitive, go-ceph `DiffIterateByID`, which ceph-csi's `GetMetadataDelta` uses ([Incremental-Sync.md](https://github.com/RamenDR/ramen/blob/main/docs/design/Incremental-Sync.md), [snapshot_method.go](https://github.com/RamenDR/ceph-volsync-plugin/blob/main/internal/mover/ceph/snapshot_method.go)).
 
 Release runs only after completion, never during the data movement, so a retry of a failed movement still finds its base.
-A missed release keeps the older snapshot until its backup is deleted; the backup deletion issues the request for every record regardless.
+A missed release keeps the older snapshot until its backup is deleted; the backup deletion issues the request for every handle regardless.
 The `requireBaseSnapshotForDelta` contract is unchanged: the base must exist at the next delta, and only the retention horizon moves from backup lifetime to the next completed backup.
 
 Deleting the backup that holds the chain's only snapshot makes the next backup of that volume a full read, and the chain restarts from that backup's snapshot.
@@ -403,13 +428,13 @@ Had `b2`'s release of `s1` been missed, `s1` would stay until `b1` is deleted, a
 
 ```mermaid
 flowchart LR
-    B1["b1 completes: records s1<br/>chain holds s1"] --> B2["b2 completes against base s1:<br/>records s2<br/>chain holds s1 + s2 at peak"]
-    B2 --> R1["b2's node-agent issues deletion of s1<br/>chain holds s2"]
+    B1["b1 completes: retains s1<br/>chain holds s1"] --> B2["b2 completes against base s1:<br/>retains s2<br/>chain holds s1 + s2 at peak"]
+    B2 --> R1["b2's exposer step issues deletion of s1<br/>chain holds s2"]
     B2 -. release missed .-> K1["s1 stays until b1 is deleted;<br/>chain still continues from s2"]
-    R1 --> B3["b3 completes against base s2:<br/>records s3"]
-    B3 --> R2["b3's node-agent issues deletion of s2<br/>chain holds s3"]
+    R1 --> B3["b3 completes against base s2:<br/>retains s3"]
+    B3 --> R2["b3's exposer step issues deletion of s2<br/>chain holds s3"]
     R2 --> D3["delete b3: delete item action issues deletion of s3<br/>chain holds nothing"]
-    D3 --> B4["b4: full read, records s4, chain restarts"]
+    D3 --> B4["b4: full read, retains s4, chain restarts"]
     R2 --> D12["delete b1 or b2: DeleteSnapshot replies OK,<br/>storage unchanged"]
 ```
 
@@ -420,12 +445,12 @@ The design adds no events.
 
 | kind | key | on | meaning |
 |---|---|---|---|
-| spec field | `dataMoverConfig["requireBaseSnapshotForDelta"]` = `"true"` | DataUpload | retention decision; written only when the driver's declaration or a matching policy asks for retention, absent otherwise |
-| status field | `status.retainedCSIStorageSnapshot` | DataUpload | the record, written with `Completed` in one update ([retaining the snapshot](#retaining-the-snapshot)) |
+| spec fields | `spec.csiSnapshot.snapshotHandle`, `deletionSecretRef`, `managedByLabelValue` | DataUpload | the snapshot's handle and what its deletion needs; written by the backup action at creation, read by the exposer and by the DataUpload delete item action ([retaining the snapshot](#retaining-the-snapshot)) |
+| configuration | `backupPVC.<storage class>.requireBaseSnapshotForDelta` | node-agent configuration | the manual setting, read by the exposer when the driver declares nothing ([configuration](#configuration)) |
+| interface method | `SnapshotExposer.OnCompleted` | pkg/exposer | the exposer's step at completion, called by the DataUpload controller before `CleanUp` |
 | repository snapshot tag | `cbt-snapshot-handle` | block data mover repository snapshot | the CSI handle of the backup's snapshot, written by the block uploader ([releasing the base at completion](#releasing-the-base-at-completion)) |
 | result field | `BackupResult.parentSnapshotHandle` | data-mover pod termination message | the parent's `cbt-snapshot-handle` tag, present whenever the parent has it |
 | VolumeSnapshotContent | `vsc-<hash>` of driver and handle | cluster | temporary content for one deletion, shared by release and backup deletion ([deleting a storage snapshot through a temporary content](#deleting-a-storage-snapshot-through-a-temporary-content)) |
-| volume info | `retainedCSISnapshotHandle` | backup volume-info file | what `velero backup describe` shows per volume; part of the backup metadata |
 
 ## Alternatives Considered
 
@@ -433,10 +458,24 @@ The design adds no events.
 Rejected: the class is not Velero-owned configuration, it applies to every data mover including the file system one, and nothing deletes the snapshots, so every backup leaks one per volume (#10693, #10723).
 The community decided against it on 2026-10-27 and rolled it back in #10753.
 
-**Let the volume policy parameter override the driver's declaration.**
+**Let the manual setting override the driver's declaration.**
 Rejected: the driver is the authority on how it computes a delta.
 A manual `false` over a driver's `true` would turn every incremental into a full read, and a manual `true` over a driver's `false` would retain a snapshot nothing needs.
-The parameter stays for the drivers and clusters where the field is not set.
+The setting stays for the drivers and clusters where the field is not set.
+
+**Decide in the backup action from a volume policy parameter, and carry the decision on the DataUpload.**
+A `requireBaseSnapshotForDelta` parameter on the `snapshot` action would be read where the DataUpload is created and written to `spec.dataMoverConfig`.
+Rejected: it puts block data mover logic into the backup workflow and the DataUpload controller, which are neutral to data movers.
+Only the exposer is data mover aware, and it can read the driver's declaration itself.
+The volume policy ConfigMap is not guaranteed to be readable from the node-agent, so the manual setting lives in the node-agent configuration the exposer already receives.
+
+**A retention record in the DataUpload status, written with `Completed`.**
+Rejected: its fields repeat `spec.csiSnapshot`, and the DataUpload controller would have to write block data mover state.
+With the handle in the spec from creation, a retained snapshot is recorded without any status write.
+
+**A marker on the DataUpload, so backup deletion issues a deletion only for retained snapshots.**
+Rejected: the marker is a write by the DataUpload controller for a decision only the exposer makes.
+A request for a snapshot that is gone replies `0 OK` and costs one temporary content.
 
 **Never delete; leave cleanup to the storage side.**
 Rejected: storage-side retention policies are opaque to Velero, so a snapshot deleted under a backup's feet would silently degrade incrementals to fulls.
@@ -454,13 +493,13 @@ Rejected: a data movement that fails after that delete has no base for its retry
 Every deletion would go to a controller keyed by a sharded ConfigMap family that counts `DeleteSnapshot` failures per record and moves records it gives up on into an orphan ConfigMap.
 Rejected: it adds a controller, a hand-off protocol and a second state store for a patch release, where a temporary content left in deletion is already the retry and the trace.
 
-**A dedicated CR or ConfigMap as the durable record, instead of DataUpload status.**
-Rejected: the DataUpload already travels in the backup tarball, so its status gives restart survival and backup sync with no new object, where a separate object would need its own lifecycle, deletion and sync story.
+**A dedicated CR or ConfigMap as the durable record, instead of the DataUpload.**
+Rejected: the DataUpload already travels in the backup tarball, so it gives restart survival and backup sync with no new object, where a separate object would need its own lifecycle, deletion and sync story.
 
 ## Security Considerations
 
-**What the record exposes.**
-The record stores references (a snapshot handle, a driver name and a secret reference), never secret data; it is the same information a VolumeSnapshotContent already holds in the cluster.
+**What the DataUpload exposes.**
+`spec.csiSnapshot` stores references (a snapshot handle, a driver name and a secret reference), never secret data; it is the same information a VolumeSnapshotContent already holds in the cluster.
 It travels in the backup tarball, so anyone who can read a backup can see its snapshot handles, driver and secret names — the same sensitivity level as the rest of the backup metadata.
 
 **The deletion secret.**
@@ -471,55 +510,54 @@ A driver whose class references no deletion secret is unaffected; rook-provision
 **Backup storage can drive a delete.**
 The handle and the driver read by the delete item action come from the backup tarball, so anyone able to write the backup storage can make Velero issue `DeleteSnapshot` for an arbitrary handle of a driver the cluster runs.
 Two things bound that.
-The record's driver must be a CSIDriver the cluster runs, or the delete item action skips the record; the `managed-by` label and the deletion secret come from the record, so the call goes to the sidecar and the credentials the record names.
-The release path reads the current DataUpload's own record and the data path result, never the tarball.
+The DataUpload's driver must be a CSIDriver the cluster runs, or the delete item action skips the DataUpload; the `managed-by` label and the deletion secret come from the same DataUpload, so the call goes to the sidecar and the credentials it names.
+The release path reads the current DataUpload's own spec and the data path result, never the tarball.
 
 **RBAC.**
+The node-agent gets `cbt.storage.k8s.io` SnapshotMetadataServices for the driver's declaration; without that verb the read fails, a warning is logged for each block data mover volume, and the manual setting decides.
 The node-agent patches the backup VolumeSnapshotContent's `deletionPolicy`, and creates and deletes VolumeSnapshotContents and writes their status for the release.
 The velero server's delete item action creates and deletes VolumeSnapshotContents and writes their status, and lists `storage.k8s.io` CSIDrivers for the driver check.
-The velero server's backup action gets `cbt.storage.k8s.io` SnapshotMetadataServices for the driver's declaration; without that verb the read fails, a warning is logged for each block data mover volume, and the volume policy parameter decides.
-The role and clusterrole changes ship with the implementation; an operator-managed install that mirrors Velero's RBAC must mirror these verbs too, or the retention path fails with Forbidden while every other path keeps working.
+The user documentation lists these verbs; an install that restricts Velero's RBAC must grant them, or the retention path fails with Forbidden while every other path keeps working.
 
 ## Compatibility
 
-- Storage that does not require the base snapshot, and volumes where neither the driver nor a policy sets `requireBaseSnapshotForDelta`, see exactly the post-#10753 1.19.0 behavior, cleanup order included, and no new field on their objects.
+- Storage that does not require the base snapshot, and volumes where neither the driver nor the node-agent configuration sets `requireBaseSnapshotForDelta`, keep the post-#10753 1.19.0 backup behavior: nothing is retained.
+  Their DataUploads carry the new `spec.csiSnapshot` fields, and deleting a block data mover backup issues one `DeleteSnapshot` request per volume, which the driver answers `0 OK` for a snapshot that is gone.
 - A driver that sets `spec.requireBaseSnapshotForDelta: true` gets retention after the upgrade to 1.19.1 with no user action: one retained snapshot per volume at rest.
-- On a `SnapshotMetadataService` CRD older than v1.2.0 the API server drops the field, so it reads as not set and the volume policy parameter is the way to opt in.
-- The `DataUpload.status.retainedCSIStorageSnapshot` field is additive and optional; older Velero versions ignore it, and a backup without it has nothing to delete.
+- On a `SnapshotMetadataService` CRD that does not have the field, the API server drops it, so it reads as not set and the node-agent configuration is the way to opt in.
+- The `spec.csiSnapshot` fields are additive and optional; older Velero versions ignore them, and a DataUpload without a handle has nothing to retain or delete.
   A binary running against an older CRD is flagged at startup by the #9260 schema check and completes its DataUploads without retention ([retaining the snapshot](#retaining-the-snapshot)).
-- The `cbt-snapshot-handle` tag and `BackupResult.parentSnapshotHandle` are additive; a repository snapshot without the tag, or an older data-mover image that omits the result field, means the node-agent releases nothing.
+- The `requireBaseSnapshotForDelta` setting is additive in the `backupPVC` configuration; an entry without it behaves as today.
+- The `cbt-snapshot-handle` tag and `BackupResult.parentSnapshotHandle` are additive; a repository snapshot without the tag, or an older data-mover image that omits the result field, means the exposer releases nothing.
 - Downgrading from 1.19.1 to 1.19.0 is supported but lossy: the 1.19.0 binary knows nothing of retention, so deleting a backup there leaves the storage snapshot, which is the #10693 condition this design fixes.
   Before rolling back, delete the backups that have retained snapshots, or accept that their snapshots need manual cleanup.
 - A `Retain` VolumeSnapshotClass no longer keeps data mover snapshots, matching 1.19.0; the user docs state this for both data movers.
-- A `snapshot` action with a parameter name outside the closed list keeps working in 1.19.1 and adds one warning to the backup; it becomes a validation error in 1.20, announced in the 1.19.1 changelog. `custom` actions are unaffected.
-- Backup deletion issues one `DeleteSnapshot` request per record through a temporary content and does not wait on it; a request that could not be issued fails the deletion for a retry, a driver failure does not.
-- Backups taken by 1.19.0 never retained and are unaffected; retention starts with 1.19.1.
+- The file system data mover is unaffected: nothing is retained for it, and its backup deletion issues no snapshot deletion.
+- Backup deletion issues one `DeleteSnapshot` request per block data mover DataUpload that carries a handle, through a temporary content, and does not wait on it; a request that could not be issued fails the deletion for a retry, a driver failure does not.
+- Backups taken by 1.19.0 carry no handle and are unaffected; retention starts with 1.19.1.
 - The parent design [2] states that, on storage that requires the base snapshot, a parent snapshot "can NOT be deleted as long as there are incremental backups based on it".
   This design supersedes that sentence: once a backup's delta is uploaded, the repository chain no longer depends on the storage snapshot.
 
 ## Implementation
 
-Built, tracked by #10743 and #10744:
+Delivered in separate pull requests, tracked by #10743 and #10744:
 
-- the read of the driver's `spec.requireBaseSnapshotForDelta` and its precedence over the policy parameter;
-- the `requireBaseSnapshotForDelta` policy parameter with its strict value validation and the warning for unknown `snapshot` parameter names, and the `dataMoverConfig` key on the DataUpload;
-- the record field and the completion order on the retention path ([retaining the snapshot](#retaining-the-snapshot));
-- the `cbt-snapshot-handle` tag, `BackupResult.parentSnapshotHandle` and the release in the completion callback;
-- the temporary-content helper, shared by the release and the existing DataUpload delete item action;
-- the `retainedCSISnapshotHandle` volume-info field and its line in `velero backup describe`.
+1. the `spec.csiSnapshot` fields and the backup action that fills them;
+2. the `cbt-snapshot-handle` tag and `BackupResult.parentSnapshotHandle` in the block uploader;
+3. `SnapshotExposer.OnCompleted` in the CSI exposer: the read of the driver's `spec.requireBaseSnapshotForDelta` (pkg/cbtservice), the `backupPVC` setting, the `Retain` patch and the release, with the temporary-content helper in pkg/util/csi;
+4. the deletion step in the existing DataUpload delete item action;
+5. the kind e2e, its CI jobs and the user documentation.
 
-Tested:
+Tests:
 
-- unit: the driver's declaration decides when set and the policy parameter when not, for a field that is `true`, `false`, unset, dropped by an older CRD, and for a missing object, a missing CRD and a failed read.
-  The one status update declines on a final phase and never writes a record without `Completed`, and no `Retain` patch follows a declined or record-less response.
-  A `Retain` failure leaves the backup `Completed`.
+- unit: the driver's declaration decides when set and the manual setting when not, for a field that is `true`, `false`, unset, dropped by the CRD, and for a missing object, a missing CRD and a failed read.
+  `OnCompleted` does nothing for the file system data mover and for a DataUpload without a handle.
+  A `Retain` failure leaves the backup `Completed` and releases nothing.
   The release issues only with `parentSnapshotHandle` present and the backup's own snapshot retained, and a parent whose change ID is not a handle is released by its tag.
-  The delete item action issues for every record of the backup, skips a DataUpload owned by another backup and an unknown driver, and returns an error only on an API error.
+  The delete item action issues for every block data mover DataUpload of the backup that carries a handle, skips a DataUpload owned by another backup and an unknown driver, and returns an error only on an API error.
 - kind e2e (#10694), with the snapshot metadata service installed so backups are incremental, asserting on csi-driver-host-path's `/csi-data-dir/<handle>.snap` files.
   It checks one snapshot per volume at rest and two during a backup, the base released on completion and not on a failed or canceled backup, the latest backup's deletion followed by a full read, and an older backup's deletion leaving the storage unchanged.
-- live validation on Ceph RBD: the same four behaviors on `rbd snap ls`, plus a node-agent killed between the status update and the release, after which the parent backup's deletion removes the parent snapshot.
-
-Diagnostics: `velero backup describe` shows per volume the retained handle.
+- live validation on Ceph RBD: the same four behaviors on `rbd snap ls`, plus a node-agent killed before the release, after which the parent backup's deletion removes the parent snapshot.
 
 The "Volume Snapshot Retention" section of [1] is updated to point to this design.
 
