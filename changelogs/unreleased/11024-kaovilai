@@ -1,0 +1,1 @@
+Update the base snapshot retention design: the CSI snapshot exposer decides and retains, the manual setting moves to the node-agent backupPVC configuration
