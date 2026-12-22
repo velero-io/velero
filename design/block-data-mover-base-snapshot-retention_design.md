@@ -493,6 +493,11 @@ Rejected: a data movement that fails after that delete has no base for its retry
 Every deletion would go to a controller keyed by a sharded ConfigMap family that counts `DeleteSnapshot` failures per record and moves records it gives up on into an orphan ConfigMap.
 Rejected: it adds a controller, a hand-off protocol and a second state store for a patch release, where a temporary content left in deletion is already the retry and the trace.
 
+**Run the `Completed` status update before the exposer's step.**
+The step would then run only for a DataUpload that won `Completed`, which closes the window where another final phase is already set ([unfinished data movements](#unfinished-data-movements)).
+Rejected: it moves the status update ahead of the cleanup for every DataUpload, or makes the DataUpload controller choose an order per data mover.
+The window costs one full read, and the backup's deletion removes the snapshot.
+
 **A dedicated CR or ConfigMap as the durable record, instead of the DataUpload.**
 Rejected: the DataUpload already travels in the backup tarball, so it gives restart survival and backup sync with no new object, where a separate object would need its own lifecycle, deletion and sync story.
 
