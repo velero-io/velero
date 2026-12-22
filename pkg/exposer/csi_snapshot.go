@@ -250,9 +250,6 @@ func (e *csiSnapshotExposer) Expose(ctx context.Context, ownerObject corev1api.O
 	backupPVCAnnotations := map[string]string{}
 	intoleratableNodes := []string{}
 	backupPVCVolumeAttributesClass := csiExposeParam.SourceVolumeAttributesClass
-	// An inherited VAC is expected not to fit when the backupPVC uses another driver's StorageClass,
-	// so dropping it is only logged at info level.
-	vacDropLevel := logrus.InfoLevel
 	if value, exists := csiExposeParam.BackupPVCConfig[csiExposeParam.StorageClass]; exists {
 		if value.StorageClass != "" {
 			backupPVCStorageClass = value.StorageClass
@@ -260,7 +257,6 @@ func (e *csiSnapshotExposer) Expose(ctx context.Context, ownerObject corev1api.O
 
 		if value.VolumeAttributesClass != "" {
 			backupPVCVolumeAttributesClass = value.VolumeAttributesClass
-			vacDropLevel = logrus.WarnLevel
 		}
 
 		backupPVCReadOnly = value.ReadOnly
@@ -294,7 +290,7 @@ func (e *csiSnapshotExposer) Expose(ctx context.Context, ownerObject corev1api.O
 	}
 
 	backupPVCVAC := getIntermediatePVCVolumeAttributesClass(ctx, e.kubeClient, backupPVCVolumeAttributesClass, &backupPVCStorageClass,
-		"backup PVC", vacDropLevel, curLog)
+		"backup PVC", curLog)
 
 	backupPVC, err := e.createBackupPVC(ctx, ownerObject, backupVS.Name, backupPVCStorageClass, backupPVCVAC, csiExposeParam.AccessMode, volumeSize, backupPVCReadOnly, backupPVCReadWriteOncePod, backupPVCAnnotations, csiExposeParam.DataMover)
 	if err != nil {

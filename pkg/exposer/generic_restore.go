@@ -207,7 +207,7 @@ func (e *genericRestoreExposer) Expose(ctx context.Context, ownerObject corev1ap
 			curLog.Infof("Creating cache PVC with size %v", cacheVolumeSize)
 
 			cacheVAC := getIntermediatePVCVolumeAttributesClass(ctx, e.kubeClient, param.CacheVolume.VolumeAttributesClass, &param.CacheVolume.StorageClass,
-				"cache PVC", logrus.WarnLevel, curLog)
+				"cache PVC", curLog)
 			if pvc, err := createCachePVC(ctx, e.kubeClient.CoreV1(), ownerObject, param.CacheVolume.StorageClass, cacheVAC, cacheVolumeSize, selectedNode); err != nil {
 				return errors.Wrap(err, "error to create cache pvc")
 			} else {
@@ -1067,7 +1067,7 @@ func (e *genericRestoreExposer) getRestorePVCVolumeAttributesClass(ctx context.C
 	}
 	log := e.log.WithField("target PVC", fmt.Sprintf("%s/%s", targetPVC.Namespace, targetPVC.Name))
 	return getIntermediatePVCVolumeAttributesClass(ctx, e.kubeClient, *targetPVC.Spec.VolumeAttributesClassName, targetPVC.Spec.StorageClassName,
-		"restore PVC", logrus.WarnLevel, log)
+		"restore PVC", log)
 }
 
 func (e *genericRestoreExposer) validateSelectedNode(ctx context.Context, node string, dataMover string, log logrus.FieldLogger) bool {
