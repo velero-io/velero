@@ -54,6 +54,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 
 	"github.com/velero-io/velero/internal/credentials"
 	"github.com/velero-io/velero/internal/hook"
@@ -1020,7 +1021,7 @@ func (ctx *restoreContext) processSelectedResource(
 			if namespace != "" && !existingNamespaces.Has(targetNS) {
 				logger := ctx.log.WithField("namespace", namespace)
 
-				if !ctx.ensureNamespace(logger, namespace, targetNS, &warnings, &errs) {
+				if !ctx.ensureNamespace(logger, namespace, targetNS, &errs) {
 					continue
 				}
 
@@ -1088,7 +1089,7 @@ func (c *namespaceCreateRecorder) Create(ctx go_context.Context, ns *corev1api.N
 	return created, err
 }
 
-func (ctx *restoreContext) ensureNamespace(logger logrus.FieldLogger, source, target string, warnings, errs *results.Result) bool {
+func (ctx *restoreContext) ensureNamespace(logger logrus.FieldLogger, source, target string, errs *results.Result) bool {
 	nsPath, err := archive.GetItemFilePath(ctx.restoreDir, "namespaces", "", source)
 	if err != nil {
 		errs.AddVeleroError(err)
@@ -1120,6 +1121,14 @@ func (ctx *restoreContext) ensureNamespace(logger logrus.FieldLogger, source, ta
 		errs.Add("", fmt.Errorf("restoring managed fields for namespace %q: create response lacks a resource version", ns.Name))
 		return ready
 	}
+	fields, err = restoredNamespaceFields(ns, client.created, fields)
+	if err != nil {
+		errs.Add("", fmt.Errorf("filtering managed fields for namespace %q: %w", ns.Name, err))
+		return ready
+	}
+	if len(fields) == 0 {
+		return ready
+	}
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
 		"resourceVersion": client.created.ResourceVersion,
 		"managedFields":   fields,
@@ -1128,14 +1137,55 @@ func (ctx *restoreContext) ensureNamespace(logger logrus.FieldLogger, source, ta
 		_, err = client.Patch(requestContext, ns.Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{})
 	}
 	if err != nil {
-		patchErr := fmt.Errorf("restoring managed fields for namespace %q: %w", ns.Name, err)
+		errs.Add("", fmt.Errorf("restoring managed fields for namespace %q: %w", ns.Name, err))
 		if apierrors.IsNotFound(err) {
-			warnings.Add("", patchErr)
-		} else {
-			errs.Add("", patchErr)
+			delete(ctx.restoredItems, key)
+			return false
 		}
 	}
 	return ready
+}
+
+// restoredNamespaceFields keeps ownership only for fields copied by getNamespace
+// that survived admission. In particular, metadata.finalizers and status are
+// not copied, while spec.finalizers is restored as an atomic list.
+func restoredNamespaceFields(ns, created *corev1api.Namespace, archived []metav1.ManagedFieldsEntry) ([]metav1.ManagedFieldsEntry, error) {
+	restored := fieldpath.NewSet()
+	addMetadata := func(name string, requested, actual map[string]string) {
+		for key, value := range requested {
+			if got, ok := actual[key]; ok && value == got {
+				restored.Insert(fieldpath.MakePathOrDie("metadata", name))
+				restored.Insert(fieldpath.MakePathOrDie("metadata", name, key))
+			}
+		}
+	}
+	addMetadata("labels", ns.Labels, created.Labels)
+	addMetadata("annotations", ns.Annotations, created.Annotations)
+	if len(ns.Spec.Finalizers) > 0 && slices.Equal(ns.Spec.Finalizers, created.Spec.Finalizers) {
+		restored.Insert(fieldpath.MakePathOrDie("spec", "finalizers"))
+	}
+
+	var fields []metav1.ManagedFieldsEntry
+	for _, entry := range archived {
+		if entry.FieldsV1 == nil || entry.Subresource == "status" {
+			continue
+		}
+		owned := fieldpath.NewSet()
+		if err := owned.FromJSON(entry.FieldsV1.GetRawReader()); err != nil {
+			return nil, err
+		}
+		kept := owned.Intersection(restored)
+		if kept.Empty() {
+			continue
+		}
+		raw, err := kept.ToJSON()
+		if err != nil {
+			return nil, err
+		}
+		entry.FieldsV1 = metav1.NewFieldsV1(string(raw))
+		fields = append(fields, entry)
+	}
+	return fields, nil
 }
 
 // getNamespace reads the namespace to create and its separately restored field
@@ -1482,7 +1532,7 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 	}
 
 	// Additional items may need a namespace that the main restore has not created.
-	if namespace != "" && !ctx.ensureNamespace(restoreLogger, obj.GetNamespace(), namespace, &warnings, &errs) {
+	if namespace != "" && !ctx.ensureNamespace(restoreLogger, obj.GetNamespace(), namespace, &errs) {
 		return warnings, errs, itemExists
 	}
 

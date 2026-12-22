@@ -1229,6 +1229,7 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 		name, mappedTo          string
 		pod, additional         bool
 		noNamespace, noFields   bool
+		omittedOnly, mixed      bool
 		existing, alreadyExists bool
 		patchError              error
 	}{
@@ -1238,9 +1239,12 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 		{name: "namespace created for additional pod", mappedTo: "mapped-team", pod: true, additional: true},
 		{name: "namespace missing from backup", pod: true, noNamespace: true},
 		{name: "archived namespace has no ownership", noFields: true},
+		{name: "skip ownership of omitted fields", omittedOnly: true},
+		{name: "only restore ownership of copied fields", mixed: true},
 		{name: "existing target namespace", existing: true},
 		{name: "namespace concurrently created", pod: true, alreadyExists: true},
 		{name: "namespace disappeared before patch", patchError: notFound},
+		{name: "dependent pod skipped if namespace disappears", pod: true, patchError: notFound},
 		{name: "patch conflicts but dependent pod restores", pod: true, patchError: conflict},
 		{name: "patch denied", patchError: forbidden},
 	} {
@@ -1251,7 +1255,7 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 			h.AddItems(t, test.Pods())
 
 			target := source
-			restore := defaultRestore().IncludedResources("namespaces")
+			restore := defaultRestore()
 			if tc.mappedTo != "" {
 				target = tc.mappedTo
 				restore.NamespaceMappings(source, target)
@@ -1265,6 +1269,11 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 			}}
 			if tc.existing {
 				require.NoError(t, h.KubeClient.Tracker().Add(targetNS))
+			}
+			wantFields := fields
+			if tc.mixed {
+				wantFields = []metav1.ManagedFieldsEntry{fields[0]}
+				wantFields[0].FieldsV1 = metav1.NewFieldsV1(`{"f:metadata":{"f:annotations":{"f:example.org/note":{}},"f:labels":{".":{},"f:team":{}}},"f:spec":{"f:finalizers":{}}}`)
 			}
 
 			h.KubeClient.PrependReactor("create", "namespaces", func(action kubetesting.Action) (bool, runtime.Object, error) {
@@ -1282,10 +1291,14 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 				require.Equal(t, target, patch.GetName())
 				require.Equal(t, k8stypes.MergePatchType, patch.GetPatchType())
 				want, err := json.Marshal(map[string]any{"metadata": map[string]any{
-					"resourceVersion": resourceVersion, "managedFields": fields,
+					"resourceVersion": resourceVersion, "managedFields": wantFields,
 				}})
 				require.NoError(t, err)
 				require.JSONEq(t, string(want), string(patch.GetPatch()))
+				if apierrors.IsNotFound(tc.patchError) {
+					require.NoError(t, h.KubeClient.Tracker().Delete(nsResource, "", target))
+					return false, nil, nil // Let the fake API return NotFound.
+				}
 				return tc.patchError != nil, nil, tc.patchError
 			})
 
@@ -1295,7 +1308,27 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 					TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
 					ObjectMeta: metav1.ObjectMeta{Name: source, Labels: map[string]string{"team": "backup"}},
 				}
-				if !tc.noFields {
+				switch {
+				case tc.mixed:
+					ns.Finalizers = []string{"example.org/cleanup"}
+					ns.Annotations = map[string]string{"example.org/note": "backup"}
+					ns.Spec.Finalizers = []corev1api.FinalizerName{"kubernetes"}
+					ns.ManagedFields = []metav1.ManagedFieldsEntry{fields[0], fields[0]}
+					ns.ManagedFields[0].FieldsV1 = metav1.NewFieldsV1(`{
+						"f:metadata": {
+							"f:annotations": {"f:example.org/note": {}},
+							"f:finalizers": {},
+							"f:labels": {".": {}, "f:team": {}, "f:stale": {}}
+						},
+						"f:spec": {"f:finalizers": {}}
+					}`)
+					ns.ManagedFields[1].Subresource = "status"
+					ns.ManagedFields[1].FieldsV1 = metav1.NewFieldsV1(`{"f:metadata":{"f:labels":{"f:team":{}}},"f:status":{"f:phase":{}}}`)
+				case tc.omittedOnly:
+					ns.Finalizers = []string{"example.org/cleanup"}
+					ns.ManagedFields = []metav1.ManagedFieldsEntry{fields[0]}
+					ns.ManagedFields[0].FieldsV1 = metav1.NewFieldsV1(`{"f:metadata":{"f:finalizers":{}}}`)
+				case !tc.noFields:
 					ns.ManagedFields = fields
 				}
 				tar.AddItems("namespaces", ns)
@@ -1303,6 +1336,8 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 			if tc.pod {
 				restore.IncludedResources("pods")
 				tar.AddItems("pods", builder.ForPod(source, "pod-1").Result())
+			} else {
+				restore.IncludedResources("namespaces")
 			}
 			var actions []riav2.RestoreItemAction
 			if tc.additional {
@@ -1327,32 +1362,32 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 			req := &Request{Log: h.log, Restore: restore.Result(), Backup: defaultBackup().Result(), BackupReader: tar.Done()}
 			warnings, errs := h.restorer.Restore(req, actions, nil)
 			if tc.patchError != nil {
-				if apierrors.IsNotFound(tc.patchError) {
-					require.Len(t, warnings.Cluster, 1)
-					require.Contains(t, warnings.Cluster[0], tc.patchError.Error())
-					require.True(t, errs.IsEmpty(), "expected no errors, got %v", errs)
-				} else {
-					require.Len(t, errs.Cluster, 1)
-					require.Contains(t, errs.Cluster[0], tc.patchError.Error())
-					require.Empty(t, errs.Velero)
-					require.Empty(t, errs.Namespaces)
-					require.True(t, warnings.IsEmpty(), "expected no warnings, got %v", warnings)
-				}
+				require.Len(t, errs.Cluster, 1)
+				require.Contains(t, errs.Cluster[0], tc.patchError.Error())
+				require.Empty(t, errs.Velero)
+				require.Empty(t, errs.Namespaces)
+				require.True(t, warnings.IsEmpty(), "expected no warnings, got %v", warnings)
 			} else {
 				assertEmptyResults(t, warnings, errs)
 			}
 			got, err := h.KubeClient.CoreV1().Namespaces().Get(t.Context(), target, metav1.GetOptions{})
+			archived := &corev1api.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}}
+			status, recorded := req.RestoredItems[itemKey{resource: resourceKey(archived), name: target}]
+			if apierrors.IsNotFound(tc.patchError) {
+				require.True(t, apierrors.IsNotFound(err), "expected missing namespace, got %v", err)
+				require.False(t, recorded)
+				assertAPIContents(t, h, map[*test.APIResource][]string{test.Pods(): nil})
+				return
+			}
 			require.NoError(t, err)
 			created := !tc.existing && !tc.alreadyExists
-			wantPatch := created && !tc.noNamespace && !tc.noFields
+			wantPatch := created && !tc.noNamespace && !tc.noFields && !tc.omittedOnly
 			patches := 0
 			for _, action := range h.KubeClient.Actions() {
 				if action.Matches("patch", "namespaces") {
 					patches++
 				}
 			}
-			archived := &corev1api.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}}
-			status, recorded := req.RestoredItems[itemKey{resource: resourceKey(archived), name: target}]
 			require.Equal(t, created, recorded)
 			if created {
 				require.Equal(t, restoredItemStatus{action: ItemRestoreResultCreated, itemExists: true, createdName: target}, status)
@@ -1367,7 +1402,7 @@ func TestRestoreNamespaceManagedFields(t *testing.T) {
 			if wantPatch {
 				require.Equal(t, 1, patches)
 				if tc.patchError == nil {
-					require.Equal(t, fields, got.ManagedFields)
+					require.Equal(t, wantFields, got.ManagedFields)
 				}
 			} else {
 				require.Zero(t, patches)
