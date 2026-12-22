@@ -45,6 +45,7 @@ import (
 	veleroshared "github.com/velero-io/velero/pkg/apis/velero/shared"
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	"github.com/velero-io/velero/pkg/cbtservice"
 	veleroclient "github.com/velero-io/velero/pkg/client"
 	"github.com/velero-io/velero/pkg/kuberesource"
 	"github.com/velero-io/velero/pkg/label"
@@ -1320,7 +1321,7 @@ func (p *pvcBackupItemAction) decideBaseSnapshotRetention(
 	driverName := ""
 	if vsc != nil {
 		driverName = vsc.Spec.Driver
-		driver = driverRequiresBaseSnapshotForDelta(context.Background(), p.crClient, driverName, log)
+		driver = cbtservice.DriverRequiresBaseSnapshotForDelta(context.Background(), p.crClient, driverName, log)
 	}
 
 	// A VolumeGroupSnapshot member's backend snapshot belongs to the group
@@ -1345,7 +1346,7 @@ func (p *pvcBackupItemAction) decideBaseSnapshotRetention(
 		return false
 	}
 
-	retain, decidedBy, policyIgnored := decideBaseSnapshotRetention(driver, policy)
+	retain, decidedBy, policyIgnored := cbtservice.DecideBaseSnapshotRetention(driver, policy)
 	if policyIgnored {
 		log.Warnf(
 			"The requireBaseSnapshotForDelta parameter of the volume policy is %t, but the SnapshotMetadataService of CSI driver %s sets it to %t; following the driver and ignoring the volume policy",
