@@ -125,6 +125,13 @@ func (r *backupDeletionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // +kubebuilder:rbac:groups=velero.io,resources=deletebackuprequests/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=velero.io,resources=backups,verbs=delete
 
+// The DataUpload delete item action issues the deletion of a retained
+// snapshot through a temporary VolumeSnapshotContent, after checking that the
+// cluster runs the snapshot's CSI driver.
+// +kubebuilder:rbac:groups=storage.k8s.io,resources=csidrivers,verbs=get
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=get;create;delete
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents/status,verbs=update
+
 func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.logger.WithFields(logrus.Fields{
 		"controller":          constant.ControllerBackupDeletion,

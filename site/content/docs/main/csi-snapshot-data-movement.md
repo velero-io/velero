@@ -159,6 +159,11 @@ When retention applies, Velero owns the retained snapshot's lifecycle:
 - The retention decision travels on the `DataUpload` as `spec.dataMoverConfig.requireBaseSnapshotForDelta: "true"`, written only when the driver's declaration or the volume policy decides to retain.
 - `velero backup describe --details` reports the retained snapshot handle per volume.
 
+Retention needs these permissions, which the default installation already has through `cluster-admin`:
+
+- Velero server: `get` on `snapshotmetadataservices.cbt.storage.k8s.io` and on `csidrivers.storage.k8s.io`; `get`, `create` and `delete` on `volumesnapshotcontents.snapshot.storage.k8s.io`, and `update` on its `status`.
+- Node-agent: `get`, `create`, `delete` and `patch` on `volumesnapshotcontents.snapshot.storage.k8s.io`, and `update` on its `status`.
+
 Some CSI drivers need a secret to delete a snapshot. The secret is recorded with the retained snapshot; for a backup synced to another cluster, the secret must exist in that cluster too.
 
 To delete a retained snapshot, Velero creates a temporary `VolumeSnapshotContent` named `vsc-<hash>` for it and deletes it, so that the CSI snapshotter asks the driver to delete the snapshot; Velero does not wait for the driver. If the driver keeps failing the deletion, the `VolumeSnapshotContent` stays in deletion, carrying the snapshot handle in `spec.source.snapshotHandle`, and the snapshot needs manual cleanup. A record that names a CSI driver the cluster does not run is skipped with a warning.
