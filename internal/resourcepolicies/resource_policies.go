@@ -73,10 +73,9 @@ const (
 // validSnapshotActionParameters is the closed list of parameter names of the
 // snapshot action. A typo such as "requireBaseSnapshotsForDelta" would otherwise
 // read as false and silently turn every incremental back into a full backup.
-// An unknown name does not fail validation in this release, so existing
-// policies with extra keys keep working after a patch upgrade: the backup logs
-// one warning listing the allowed names, counted in its warnings (see
-// UnknownSnapshotActionParameters). It becomes a validation error in 1.20.
+// An unknown name does not fail validation, so existing policies with extra
+// keys keep working: the backup logs one warning listing the allowed names,
+// counted in its warnings (see UnknownSnapshotActionParameters).
 // The custom action keeps accepting arbitrary parameters, which it passes to
 // plugins.
 var validSnapshotActionParameters = map[string]struct{}{
@@ -98,7 +97,7 @@ func SnapshotActionParameterNames() []string {
 
 // UnknownSnapshotActionParameters returns, sorted and without duplicates, the
 // parameter names of the snapshot actions of the volume policies that are not
-// in the closed list. Validation accepts them in this release; the caller
+// in the closed list. Validation accepts them; the caller
 // warns about them in the backup log.
 func (p *Policies) UnknownSnapshotActionParameters() []string {
 	if p == nil {

@@ -2845,7 +2845,6 @@ func TestWarnUnknownSnapshotActionParameters(t *testing.T) {
 				require.Len(t, warnings, 1, "the warning is listed in the backup's results")
 				assert.Contains(t, warnings[0], "csiSnapshotTimeout, requireBaseSnapshotsForDelta")
 				assert.Contains(t, warnings[0], "the allowed parameters are dataMover, requireBaseSnapshotForDelta, snapshotClass")
-				assert.Contains(t, warnings[0], "fail validation from Velero 1.20")
 			}
 		})
 	}
