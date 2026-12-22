@@ -288,9 +288,13 @@ The handle is therefore carried explicitly.
 The exposer passes the DataUpload's `spec.csiSnapshot.snapshotHandle` to the data-mover pod.
 The block uploader writes it to the repository snapshot as a new tag, `cbt-snapshot-handle`, next to the `cbt-change-id` tag it writes today (pkg/uploader/block/snapshot.go).
 The tag is specific to the block data mover: it goes through the tags the uploader already passes when it creates the snapshot, and the unified repository interface does not change.
-The uploader `Provider` interface shared with the file system uploader does not change either: the block uploader's provider exposes the parent's handle through a method of its own, and the data path reads it by type assertion.
+
+The uploader detects the parent from the repository snapshot, whether the parent is provided or auto-detected, so returning the parent's details after a backup is generic uploader behavior.
+`Provider.RunBackup` (pkg/uploader/provider/provider.go) returns them for both data movers.
+The file system uploader returns the parent repository snapshot ID, the only detail it records.
+The block uploader returns the parent repository snapshot ID, the parent source snapshot ID and the parent source snapshot handle.
 On the next backup the block uploader reads the tag of the parent repository snapshot inside the data-mover pod; the node-agent does not have it, so the data path result reports it.
-`BackupResult` (pkg/datapath/types.go) gains `ParentSnapshotHandle`, carried to the node-agent in the pod's termination message as `snapshotID` and `fallbackFull` are.
+`BackupResult` (pkg/datapath/types.go) gains `ParentSnapshotHandle`, taken from those details and carried to the node-agent in the pod's termination message as `snapshotID` and `fallbackFull` are.
 The DataUpload controller hands it to `OnCompleted` without reading it.
 The uploader reports it whenever the parent repository snapshot has the tag, on either kind of storage and full-read fallback included; it does not decide whether the parent is deleted.
 A parent taken before this release has no tag, so nothing is released for it; it was not retained either.
@@ -548,7 +552,7 @@ The user documentation lists these verbs; an install that restricts Velero's RBA
 Delivered in separate pull requests, tracked by #10743 and #10744:
 
 1. the `spec.csiSnapshot` fields and the backup action that fills them;
-2. the `cbt-snapshot-handle` tag and `BackupResult.parentSnapshotHandle` in the block uploader;
+2. the `cbt-snapshot-handle` tag, the parent details `Provider.RunBackup` returns, and `BackupResult.parentSnapshotHandle`;
 3. `SnapshotExposer.OnCompleted` in the CSI exposer: the read of the driver's `spec.requireBaseSnapshotForDelta` (pkg/cbtservice), the `backupPVC` setting, the `Retain` patch and the release, with the temporary-content helper in pkg/util/csi;
 4. the deletion step in the existing DataUpload delete item action;
 5. the kind e2e, its CI jobs and the user documentation.
