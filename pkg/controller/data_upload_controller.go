@@ -147,12 +147,6 @@ func NewDataUploadReconciler(
 // +kubebuilder:rbac:groups="",resources=persistentvolumerclaims,verbs=get
 // +kubebuilder:rbac:groups="",resources=secrets;configmaps,verbs=get;list;create;delete
 
-// Base snapshot retention: the node-agent reads the backup
-// VolumeSnapshotContent, switches it to Retain, deletes it, and issues the
-// deletion of the parent's snapshot through a temporary content.
-// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=get;create;delete;patch
-// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents/status,verbs=update
-
 func (r *DataUploadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.logger.WithFields(logrus.Fields{
 		"controller": "dataupload",
