@@ -38,6 +38,7 @@ type parentBackupInfo struct {
 	parentObject udmrepo.ID
 	changeID     string
 	volumeID     string
+	parent       uploader.ParentSnapshotInfo
 }
 
 type backupInfo struct {
@@ -83,13 +84,14 @@ func Backup(ctx context.Context, blkUp Uploader, repoWriter udmrepo.BackupRepo, 
 		return uploader.SnapshotInfo{}, false, errors.Wrapf(err, "error reset pos of block device %s", source)
 	}
 
-	snapID, backupSize, snapshotSize, fallback, err := snapshotSource(ctx, repoWriter, blkUp, sourceInfo, forceFull, parentSnapshot, cbtSource, cbtService, tags, uploaderCfg, log, "Block Uploader")
+	snapID, backupSize, snapshotSize, fallback, parent, err := snapshotSource(ctx, repoWriter, blkUp, sourceInfo, forceFull, parentSnapshot, cbtSource, cbtService, tags, uploaderCfg, log, "Block Uploader")
 	snapshotInfo := uploader.SnapshotInfo{
 		ID:              snapID,
 		SnapshotSize:    snapshotSize,
 		IncrementalSize: backupSize,
 		SourceSize:      sourceInfo.size,
 		Fallback:        fallback,
+		Parent:          parent,
 	}
 
 	return snapshotInfo, false, err
@@ -108,7 +110,7 @@ func snapshotSource(
 	uploaderCfg map[string]string,
 	log logrus.FieldLogger,
 	description string,
-) (string, int64, int64, bool, error) {
+) (string, int64, int64, bool, uploader.ParentSnapshotInfo, error) {
 	log.Info("Start to snapshot...")
 	snapshotStartTime := time.Now()
 
@@ -135,7 +137,7 @@ func snapshotSource(
 
 	snap, backupSize, err := u.Backup(source, parentBackup.parentObject, bitmap.Iterator(), uploaderCfg)
 	if err != nil {
-		return "", 0, 0, fallback, errors.Wrapf(err, "failed to run uploader backup for si %v", source)
+		return "", 0, 0, fallback, parentBackup.parent, errors.Wrapf(err, "failed to run uploader backup for si %v", source)
 	}
 
 	if snap.Tags == nil {
@@ -144,6 +146,9 @@ func snapshotSource(
 
 	snap.Tags[uploader.CBTChangeIDTag] = cbtSource.ChangeID
 	snap.Tags[uploader.CBTVolumeIDTag] = cbtSource.VolumeID
+	if cbtSource.SnapshotHandle != "" {
+		snap.Tags[uploader.CBTSnapshotHandleTag] = cbtSource.SnapshotHandle
+	}
 	if snapshotTags != nil {
 		maps.Copy(snap.Tags, snapshotTags)
 	}
@@ -152,16 +157,16 @@ func snapshotSource(
 
 	snapID, err := rep.SaveSnapshot(ctx, snap)
 	if err != nil {
-		return "", 0, 0, fallback, errors.Wrapf(err, "failed to save snapshot %v", snap)
+		return "", 0, 0, fallback, parentBackup.parent, errors.Wrapf(err, "failed to save snapshot %v", snap)
 	}
 
 	if err = rep.Flush(ctx); err != nil {
-		return "", 0, 0, fallback, errors.Wrapf(err, "failed to flush repository")
+		return "", 0, 0, fallback, parentBackup.parent, errors.Wrapf(err, "failed to flush repository")
 	}
 
 	log.Infof("Created snapshot with root %v and ID %v in %v", snap.RootObject, snapID, time.Since(snapshotStartTime).Truncate(time.Second))
 
-	return string(snapID), backupSize, snap.TotalSize, fallback, nil
+	return string(snapID), backupSize, snap.TotalSize, fallback, parentBackup.parent, nil
 }
 
 func getParentBackupInfo(ctx context.Context, rep udmrepo.BackupRepo, forceFull bool, parentSnapshot string, volumeID string,
@@ -223,6 +228,11 @@ func getParentBackupInfo(ctx context.Context, rep udmrepo.BackupRepo, forceFull 
 		parentObject: obj,
 		changeID:     previous.Tags[uploader.CBTChangeIDTag],
 		volumeID:     previous.Tags[uploader.CBTVolumeIDTag],
+		parent: uploader.ParentSnapshotInfo{
+			RepoSnapshotID:       string(previous.ID),
+			SourceSnapshotID:     previous.Tags[uploader.CBTChangeIDTag],
+			SourceSnapshotHandle: previous.Tags[uploader.CBTSnapshotHandleTag],
+		},
 	}, nil
 }
 

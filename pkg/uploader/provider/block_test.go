@@ -303,6 +303,20 @@ func TestBlockProviderRunBackup(t *testing.T) {
 			},
 		},
 		{
+			name:    "details of the parent are returned",
+			path:    "/dev/sda",
+			updater: &FakeBackupProgressUpdater{},
+			mockBackupResult: uploader.SnapshotInfo{
+				ID: "snap-parent-details",
+				Parent: uploader.ParentSnapshotInfo{
+					RepoSnapshotID:       "parent-snapshot",
+					SourceSnapshotID:     "parent-change-id",
+					SourceSnapshotHandle: "parent-handle",
+				},
+			},
+			expectedID: "snap-parent-details",
+		},
+		{
 			name:             "empty realSource is passed through unchanged",
 			path:             "/dev/sda",
 			realSource:       "",
@@ -337,7 +351,7 @@ func TestBlockProviderRunBackup(t *testing.T) {
 				log:           logrus.New(),
 			}
 
-			snapshotID, isEmpty, size, incrSize, sourceSize, fallback, err := bp.RunBackup(
+			snapshotID, isEmpty, size, incrSize, sourceSize, fallback, parent, err := bp.RunBackup(
 				t.Context(),
 				tc.path,
 				tc.realSource,
@@ -355,6 +369,7 @@ func TestBlockProviderRunBackup(t *testing.T) {
 			assert.Equal(t, tc.expectedIncrSize, incrSize)
 			assert.Equal(t, tc.expectedSourceSize, sourceSize)
 			assert.Equal(t, tc.mockBackupResult.Fallback, fallback)
+			assert.Equal(t, tc.mockBackupResult.Parent, parent)
 
 			if tc.expectError {
 				require.Error(t, err)
@@ -405,7 +420,7 @@ func TestBlockProviderCancelThroughWrappedError(t *testing.T) {
 			log:           logrus.New(),
 		}
 
-		_, _, _, _, _, _, err := bp.RunBackup(
+		_, _, _, _, _, _, _, err := bp.RunBackup(
 			t.Context(), "/dev/sda", "ns/pvc", map[string]string{}, false, "",
 			CBTParam{}, uploader.PersistentVolumeBlock, map[string]string{},
 			&FakeBackupProgressUpdater{},

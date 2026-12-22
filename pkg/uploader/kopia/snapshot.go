@@ -192,12 +192,15 @@ func Backup(ctx context.Context, fsUploader SnapshotUploader, repoWriter repo.Re
 
 	kopiaCtx := kopia.SetupKopiaLog(ctx, log)
 
-	snapID, snapshotSize, fallback, err := SnapshotSource(kopiaCtx, repoWriter, fsUploader, sourceInfo, sourceEntry, forceFull, parentSnapshot, tags, uploaderCfg, updater, log, "Kopia Uploader")
+	snapID, snapshotSize, fallback, parentSnapshotID, err := SnapshotSource(kopiaCtx, repoWriter, fsUploader, sourceInfo, sourceEntry, forceFull, parentSnapshot, tags, uploaderCfg, updater, log, "Kopia Uploader")
 	snapshotInfo := &uploader.SnapshotInfo{
 		ID:           snapID,
 		SnapshotSize: snapshotSize,
 		SourceSize:   snapshotSize,
 		Fallback:     fallback,
+		Parent: uploader.ParentSnapshotInfo{
+			RepoSnapshotID: parentSnapshotID,
+		},
 	}
 
 	return snapshotInfo, false, err
@@ -245,7 +248,7 @@ func SnapshotSource(
 	updater uploader.ProgressUpdater,
 	log logrus.FieldLogger,
 	description string,
-) (string, int64, bool, error) {
+) (string, int64, bool, string, error) {
 	log.Info("Start to snapshot...")
 	snapshotStartTime := time.Now()
 
@@ -287,26 +290,28 @@ func SnapshotSource(
 		log.Info("Forcing full snapshot")
 	}
 
+	parentSnapshotID := ""
 	for i := range previous {
 		log.Infof("Using parent snapshot %s, start time %v, end time %v, description %s", previous[i].ID, previous[i].StartTime.ToTime(), previous[i].EndTime.ToTime(), previous[i].Description)
+		parentSnapshotID = string(previous[i].ID)
 	}
 
 	policyTree, err := setupPolicy(ctx, rep, sourceInfo, uploaderCfg)
 	if err != nil {
-		return "", 0, fallback, errors.Wrapf(err, "unable to set policy for si %v", sourceInfo)
+		return "", 0, fallback, parentSnapshotID, errors.Wrapf(err, "unable to set policy for si %v", sourceInfo)
 	}
 
 	manifest, err := u.Upload(ctx, rootDir, policyTree, sourceInfo, previous...)
 	if err != nil {
-		return "", 0, fallback, errors.Wrapf(err, "failed to upload the kopia snapshot for si %v", sourceInfo)
+		return "", 0, fallback, parentSnapshotID, errors.Wrapf(err, "failed to upload the kopia snapshot for si %v", sourceInfo)
 	}
 
 	if manifest.IncompleteReason != "" {
 		if _, _, _, err := reportSnapshotStatus(manifest, policyTree, fallback); err != nil {
-			return "", 0, fallback, err
+			return "", 0, fallback, parentSnapshotID, err
 		}
 
-		return "", 0, fallback, errors.Errorf("kopia upload incomplete: %s", manifest.IncompleteReason)
+		return "", 0, fallback, parentSnapshotID, errors.Errorf("kopia upload incomplete: %s", manifest.IncompleteReason)
 	}
 
 	manifest.Tags = snapshotTags
@@ -315,19 +320,20 @@ func SnapshotSource(
 	manifest.Pins = []string{"velero-pin"}
 
 	if _, err = saveSnapshotFunc(ctx, rep, manifest); err != nil {
-		return "", 0, fallback, errors.Wrapf(err, "failed to save kopia manifest %v", manifest.ID)
+		return "", 0, fallback, parentSnapshotID, errors.Wrapf(err, "failed to save kopia manifest %v", manifest.ID)
 	}
 
 	_, err = applyRetentionPolicyFunc(ctx, rep, sourceInfo, true)
 	if err != nil {
-		return "", 0, fallback, errors.Wrapf(err, "failed to apply kopia retention policy for si %v", sourceInfo)
+		return "", 0, fallback, parentSnapshotID, errors.Wrapf(err, "failed to apply kopia retention policy for si %v", sourceInfo)
 	}
 
 	if err = rep.Flush(ctx); err != nil {
-		return "", 0, fallback, errors.Wrapf(err, "failed to flush kopia repository")
+		return "", 0, fallback, parentSnapshotID, errors.Wrapf(err, "failed to flush kopia repository")
 	}
 	log.Infof("Created snapshot with root %v and ID %v in %v", manifest.RootObjectID(), manifest.ID, time.Since(snapshotStartTime).Truncate(time.Second))
-	return reportSnapshotStatus(manifest, policyTree, fallback)
+	snapID, snapSize, fallback, err := reportSnapshotStatus(manifest, policyTree, fallback)
+	return snapID, snapSize, fallback, parentSnapshotID, err
 }
 
 func reportSnapshotStatus(manifest *snapshot.Manifest, policyTree *policy.Tree, fallback bool) (string, int64, bool, error) {

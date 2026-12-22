@@ -68,6 +68,7 @@ func TestRunBackup(t *testing.T) {
 		hookBackupFunc func(ctx context.Context, fsUploader kopia.SnapshotUploader, repoWriter repo.RepositoryWriter, sourcePath string, realSource string, forceFull bool, parentSnapshot string, volMode uploader.PersistentVolumeMode, uploaderCfg map[string]string, tags map[string]string, updater uploader.ProgressUpdater, log logrus.FieldLogger) (*uploader.SnapshotInfo, bool, error)
 		volMode        uploader.PersistentVolumeMode
 		notError       bool
+		expectedParent uploader.ParentSnapshotInfo
 	}{
 		{
 			name: "success to backup",
@@ -75,6 +76,14 @@ func TestRunBackup(t *testing.T) {
 				return &uploader.SnapshotInfo{}, false, nil
 			},
 			notError: true,
+		},
+		{
+			name: "success to backup with a parent",
+			hookBackupFunc: func(ctx context.Context, fsUploader kopia.SnapshotUploader, repoWriter repo.RepositoryWriter, sourcePath string, realSource string, forceFull bool, parentSnapshot string, volMode uploader.PersistentVolumeMode, uploaderCfg map[string]string, tags map[string]string, updater uploader.ProgressUpdater, log logrus.FieldLogger) (*uploader.SnapshotInfo, bool, error) {
+				return &uploader.SnapshotInfo{Parent: uploader.ParentSnapshotInfo{RepoSnapshotID: "parent-snapshot"}}, false, nil
+			},
+			notError:       true,
+			expectedParent: uploader.ParentSnapshotInfo{RepoSnapshotID: "parent-snapshot"},
 		},
 		{
 			name: "get error to backup",
@@ -106,9 +115,10 @@ func TestRunBackup(t *testing.T) {
 				tc.volMode = uploader.PersistentVolumeFilesystem
 			}
 			kopiaBackupFunc = tc.hookBackupFunc
-			_, _, _, _, _, _, err := kp.RunBackup(t.Context(), "var", "", nil, false, "", CBTParam{}, tc.volMode, map[string]string{}, &updater)
+			_, _, _, _, _, _, parent, err := kp.RunBackup(t.Context(), "var", "", nil, false, "", CBTParam{}, tc.volMode, map[string]string{}, &updater)
 			if tc.notError {
-				assert.NoError(t, err)
+				require.NoError(t, err)
+				assert.Equal(t, tc.expectedParent, parent)
 			} else {
 				assert.Error(t, err)
 			}
@@ -159,7 +169,7 @@ func TestRunBackupCancellation(t *testing.T) {
 			mockBRepo := udmrepomocks.NewBackupRepo(t)
 			mockBRepo.On("GetAdvancedFeatures").Return(udmrepo.AdvancedFeatureInfo{})
 			kp := &kopiaProvider{log: logrus.New(), bkRepo: mockBRepo}
-			id, _, _, _, _, fallback, err := kp.RunBackup(ctx, "/data", "", nil, false, "",
+			id, _, _, _, _, fallback, _, err := kp.RunBackup(ctx, "/data", "", nil, false, "",
 				CBTParam{}, uploader.PersistentVolumeFilesystem, nil, &FakeBackupProgressUpdater{})
 
 			assert.Equal(t, "snapshot-for-cleanup", id)

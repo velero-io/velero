@@ -58,6 +58,7 @@ type BackupStartParam struct {
 	VolumeID       string
 	ChangeID       string
 	SnapshotID     string
+	SnapshotHandle string
 	CBTService     cbtservice.Service
 }
 
@@ -197,7 +198,7 @@ func (dp *generalDataPath) StartBackup(source AccessPoint, uploaderConfig map[st
 			dp.wgDataPath.Done()
 		}()
 
-		snapshotID, emptySnapshot, totalBytes, incrementalBytes, sourceSize, fallback, err := dp.uploaderProv.RunBackup(
+		snapshotID, emptySnapshot, totalBytes, incrementalBytes, sourceSize, fallback, parent, err := dp.uploaderProv.RunBackup(
 			dp.ctx,
 			source.ByPath,
 			backupParam.RealSource,
@@ -206,9 +207,10 @@ func (dp *generalDataPath) StartBackup(source AccessPoint, uploaderConfig map[st
 			backupParam.ParentSnapshot,
 			provider.CBTParam{
 				Source: cbtservice.SourceInfo{
-					Snapshot: backupParam.SnapshotID,
-					VolumeID: backupParam.VolumeID,
-					ChangeID: backupParam.ChangeID,
+					Snapshot:       backupParam.SnapshotID,
+					VolumeID:       backupParam.VolumeID,
+					ChangeID:       backupParam.ChangeID,
+					SnapshotHandle: backupParam.SnapshotHandle,
 				},
 				Service: backupParam.CBTService,
 			},
@@ -227,13 +229,14 @@ func (dp *generalDataPath) StartBackup(source AccessPoint, uploaderConfig map[st
 			dp.callbacks.OnFailed(context.Background(), dp.namespace, dp.jobName, dataPathErr)
 		} else {
 			dp.callbacks.OnCompleted(context.Background(), dp.namespace, dp.jobName, Result{Backup: BackupResult{
-				SnapshotID:       snapshotID,
-				EmptySnapshot:    emptySnapshot,
-				Source:           source,
-				TotalBytes:       totalBytes,
-				IncrementalBytes: ptr.To(incrementalBytes),
-				SourceSize:       sourceSize,
-				FallbackFull:     fallback,
+				SnapshotID:           snapshotID,
+				EmptySnapshot:        emptySnapshot,
+				Source:               source,
+				TotalBytes:           totalBytes,
+				IncrementalBytes:     ptr.To(incrementalBytes),
+				SourceSize:           sourceSize,
+				FallbackFull:         fallback,
+				ParentSnapshotHandle: parent.SourceSnapshotHandle,
 			}})
 		}
 	}()

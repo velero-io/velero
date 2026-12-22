@@ -28,6 +28,9 @@ const (
 	SnapshotUploaderTag  = "snapshot-uploader"
 	CBTChangeIDTag       = "cbt-change-id"
 	CBTVolumeIDTag       = "cbt-volume-id"
+	// CBTSnapshotHandleTag is the tag the block uploader writes on its
+	// repository snapshot: the CSI handle of the snapshot being backed up.
+	CBTSnapshotHandleTag = "cbt-snapshot-handle"
 )
 
 type PersistentVolumeMode string
@@ -56,6 +59,19 @@ type SnapshotInfo struct {
 	IncrementalSize int64
 	SourceSize      int64
 	Fallback        bool
+	Parent          ParentSnapshotInfo
+}
+
+// ParentSnapshotInfo is what the uploader knows about the parent of a backup.
+// A field is empty when the backup has no parent or the uploader does not record it.
+type ParentSnapshotInfo struct {
+	// RepoSnapshotID is the ID of the parent repository snapshot
+	RepoSnapshotID string
+	// SourceSnapshotID is the identifier of the source snapshot of the parent, that is the change ID the parent was
+	// saved with, recorded by the block uploader only
+	SourceSnapshotID string
+	// SourceSnapshotHandle is the CSI handle of the source snapshot of the parent, recorded by the block uploader only
+	SourceSnapshotHandle string
 }
 
 // Progress which defined two variables to record progress
