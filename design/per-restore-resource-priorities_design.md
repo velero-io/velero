@@ -78,7 +78,9 @@ The rules:
 
 1. The anchor must be a type in the server list (except `customresourcedefinitions`), otherwise validation fails.
 2. An inserted type must not already be in the server list, so server types never move.
-3. Several entries on one anchor apply in the order they are written.
+3. At most one entry has a given anchor and position.
+To insert several types at one spot, list them in that entry, in restore order.
+One anchor can have both a `before` and an `after` entry.
 
 Rules 1 and 2 together mean that an inserted type cannot be an anchor, so there are no chains and no cycles.
 Because server types never move, every order between two server types holds as it is today.
@@ -150,7 +152,9 @@ type RestoreResourcePriorities struct {
 	// Insertions inserts resource types into the server list for this restore
 	// only. Each entry places its resources right before or right after an
 	// anchor type from the server list. Types in the server list cannot be
-	// inserted, so they never move. When empty, the server order is used unchanged.
+	// inserted, so they never move. No two entries may have the same anchor and
+	// position: list all the types for one spot in one entry. When empty, the
+	// server order is used unchanged.
 	// +optional
 	// +nullable
 	// +kubebuilder:validation:MaxItems=50
@@ -199,7 +203,8 @@ The values are lowercase, like the other enums in `RestoreSpec` (`existingResour
 Inputs are the server's high and low lists, `SH` and `SL`, parsed from `--restore-resource-priorities` as today, and the validated entries.
 
 1. If `spec.resourcePriorities` is nil or its `insertions` list is empty, nothing changes, and the restorer uses the server list through today's code path.
-2. For each server entry `s`, `before(s)` is the resources of every entry with anchor `s` and position `before`, in the order the entries and their resources are written.
+2. For each server entry `s`, `before(s)` is the resources of the entry with anchor `s` and position `before`, in the order they are written, or nothing if there is no such entry.
+Validation allows at most one such entry (check 5).
 `after(s)` is built in the same way.
 Anchors are matched to server entries by canonical name (next section).
 3. The effective high list `EH` is, for each `s` in `SH` in order: `before(s)`, then `s`, then `after(s)`.
@@ -263,6 +268,8 @@ The controller repeats these schema checks, and the CLI runs the same function b
 With the default list this includes the workload controller types.
 `customresourcedefinitions` cannot be inserted either.
 4. No resource appears twice across all entries, compared by canonical name.
+5. No two entries have the same anchor and position, compared by canonical name, so `clusterroles before` and `clusterroles.rbac.authorization.k8s.io before` count as the same.
+The types for one spot go in one entry.
 
 Not validation errors:
 
@@ -311,12 +318,13 @@ Entries are written as `anchor position [resources]`.
 | 3 | Fail-closed webhook, webhook last | `packageinstalls.packaging.carvel.dev after [VWC]` | `SH`, then `SL` followed by VWC | Valid |
 | 4 | Fail-closed webhook, Widgets earlier | `services after [widgets.demo.example.com]` | `... endpoints, services, widgets.demo.example.com, controllerrevisions.apps ...` | Valid |
 | 5 | ResourceQuota (#8100) | `namespaces after [resourcequotas]` | `customresourcedefinitions, namespaces, resourcequotas, storageclasses ...` | Valid |
-| 6 | Several entries on one anchor | `pods before [a.example.io]`, `pods after [c.example.io]`, `pods before [b.example.io]` | `... priorityclasses, a.example.io, b.example.io, pods, c.example.io, replicasets.apps ...` | Valid |
+| 6 | Both positions on one anchor | `pods before [a.example.io, b.example.io]`, `pods after [c.example.io]` | `... priorityclasses, a.example.io, b.example.io, pods, c.example.io, replicasets.apps ...` | Valid |
 | 7 | Anchor not in the server list | `horizontalpodautoscalers.autoscaling after [x.example.io]` | | `FailedValidation`; the same for an inserted type used as an anchor, and for `customresourcedefinitions` |
 | 8 | Insert a server type | `services after [datauploads.velero.io]` | | `FailedValidation`; the same for a workload type, for example `pods before [deployments.apps]`, and for `clusterroles.rbac.authorization.k8s.io`, through the name table |
 | 9 | Backup name of a default type as anchor | `clusterroles.rbac.authorization.k8s.io before [x.example.io]` | `... persistentvolumeclaims, x.example.io, clusterroles ...` | Valid, through the name table |
 | 10 | Short name of a server type as a resource | `namespaces after [cm]` | `... namespaces, cm, storageclasses ...` | Valid, but `cm` is skipped at restore time with a warning, because it resolves to `configmaps`; ConfigMaps keep their place. As an anchor, `cm` would fail validation (row 7) |
 | 11 | Short name of a workload type as a resource | `pods before [deploy]` | `... priorityclasses, deploy, pods ...` | Valid, but `deploy` is skipped at restore time with a warning, because it resolves to `deployments.apps`; Deployments keep their place |
+| 12 | Same anchor and position twice | `pods before [a.example.io]`, `pods before [b.example.io]` | | `FailedValidation`; row 6 shows the valid form, with both types in one entry |
 
 Restore order for sample backups (first time each type is restored; Namespaces are created when the first item in them is restored, so they are left out; CRDs go first in their own pass).
 Rows use the numbers of the worked examples above.
@@ -345,7 +353,8 @@ The cost of insertion is that only the listed types move, so every Antrea type t
 --resource-priorities-insert-after ANCHOR=TYPE[,TYPE...]
 ```
 
-Each use adds one entry, and uses of the same flag keep their order.
+Each use adds one entry.
+A flag can be given more than once with different anchors; giving it twice with the same anchor fails validation (check 5), so all the types for one anchor go in one use, separated by commas.
 The order between the two flags does not matter, because entries with different positions never interleave.
 
 Help text for `--resource-priorities-insert-before` (the other flag says "right after"):
@@ -354,7 +363,8 @@ Help text for `--resource-priorities-insert-before` (the other flag says "right 
 Restore the listed resource types right before ANCHOR, for this restore only.
 ANCHOR must be a type in the server's --restore-resource-priorities list, and
 the listed types must not be in it. Use the names stored in the backup, for
-example horizontalpodautoscalers.autoscaling. Can be given more than once.
+example horizontalpodautoscalers.autoscaling. Can be given more than once,
+with a different ANCHOR each time.
 ```
 
 Examples:
@@ -369,7 +379,7 @@ velero restore create widgets-restore --from-backup widgets-backup \
 velero restore create --from-backup app-backup --resource-priorities-insert-after 'namespaces=resourcequotas'
 ```
 
-`Validate()` runs the validation checks that do not need the server list (1 and 4) before anything is created.
+`Validate()` runs the validation checks that do not need the server list (1, 4 and 5) before anything is created.
 
 `pkg/builder/restore_builder.go` gets `ResourcePriorityInsertion(anchor string, position velerov1api.InsertionPosition, resources ...string)`.
 Schedules have no restore template, so nothing changes for schedules.
@@ -468,7 +478,7 @@ The second PR implements the insertions, and the design doc moves to `design/Imp
 1. `pkg/apis/velero/v1/restore_types.go`: the spec field and the new types.
 Regenerate `zz_generated.deepcopy.go` and `config/crd/v1/bases/velero.io_restores.yaml` with controller-gen v0.16.5 (`hack/update-3generated-crd-code.sh`).
 A unit test asserts that the embedded Restore CRD has `spec.resourcePriorities.insertions`.
-2. `pkg/util/velero/restore/priorities.go` (new; the controller and the CLI already import this package): the name table, `ValidatePriorityInsertions(server *types.Priorities, insertions []velerov1api.ResourcePriorityInsertion) []string` (with a nil server list it runs only checks 1 and 4, for the CLI) and `ApplyPriorityInsertions(server types.Priorities, insertions []velerov1api.ResourcePriorityInsertion) types.Priorities`.
+2. `pkg/util/velero/restore/priorities.go` (new; the controller and the CLI already import this package): the name table, `ValidatePriorityInsertions(server *types.Priorities, insertions []velerov1api.ResourcePriorityInsertion) []string` (with a nil server list it runs only checks 1, 4 and 5, for the CLI) and `ApplyPriorityInsertions(server types.Priorities, insertions []velerov1api.ResourcePriorityInsertion) types.Priorities`.
 3. `pkg/controller/restore_controller.go`: a `resourcePriorities types.Priorities` field and `NewRestoreReconciler` parameter, validation in `validateAndComplete`, and `Request.ResourcePriorities` in `runValidatedRestore`.
 `pkg/cmd/server/server.go` passes `s.config.RestoreResourcePriorities`, and the other `NewRestoreReconciler` callers (mostly tests) are updated.
 4. `pkg/restore/request.go` and `pkg/restore/restore.go`: `Request.ResourcePriorities`, its use in `RestoreWithResolvers`, the log line in `execute`, and the skip with warning in `getOrderedResourceCollection`.
@@ -478,13 +488,13 @@ A unit test asserts that the embedded Restore CRD has `spec.resourcePriorities.i
 
 ### Test plan
 
-- `pkg/util/velero/restore/priorities_test.go`: `ApplyPriorityInsertions` cases for every valid row of the worked examples, a property test (removing the inserted types gives the server lists, inserted types appear in the order written, inputs are not modified), and `ValidatePriorityInsertions` cases for every failing row and a duplicate across entries.
+- `pkg/util/velero/restore/priorities_test.go`: `ApplyPriorityInsertions` cases for every valid row of the worked examples, a property test (removing the inserted types gives the server lists, inserted types appear in the order written, inputs are not modified), and `ValidatePriorityInsertions` cases for every failing row, a duplicate type across entries, and a repeated anchor and position written with two spellings of one canonical name.
 - `pkg/cmd/server/config/config_test.go`: every `defaultRestorePriorities` entry is canonical or in the name table.
 - `pkg/controller/restore_controller_test.go`: `TestValidateAndCompleteWithResourcePriorityInsertions`, following `TestValidateAndCompleteWithResourceModifierSpecified`.
 Cases: valid entries pass, each invalid input fails validation with its message, and a nil `resourcePriorities` or an empty `insertions` list is treated as unset.
 - `pkg/restore/restore_test.go`: extend `TestRestoreResourcePriorities` with cases that set `Request.ResourcePriorities`, a skipped-entry warning case (`cm`; `test.ConfigMaps` in `pkg/test/resources.go` has the short name `cm`), and a case that runs a restore with the field and then one without it on the same restorer to show nothing leaks into later restores.
 `Test_getOrderedResources` does not change.
-- `pkg/cmd/cli/restore/create_test.go`: each flag once and repeated, an entry without `=`, an invalid name, and no flag.
+- `pkg/cmd/cli/restore/create_test.go`: each flag once and repeated with different anchors, the same anchor twice with one flag, an entry without `=`, an invalid name, and no flag.
 - `pkg/cmd/util/output/restore_describer_test.go` and `restore_structured_describer_test.go`: the block with the field set, and no block without the field.
 - Optional e2e test, if maintainers want one: the fail-closed webhook scenario from row 3, which fails today and completes with the field set.
 
