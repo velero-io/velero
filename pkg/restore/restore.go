@@ -2445,8 +2445,11 @@ func (hwe *hooksWaitExecutor) groupHooks(restoreName string, pod *corev1api.Pod,
 // To optimize memory usage, ensure that the variables used in this function are kept to a minimum to prevent unnecessary retention in memory.
 func (hwe *hooksWaitExecutor) exec(execHooksByContainer map[string][]hook.PodExecRestoreHook, pod *corev1api.Pod, multiHookTracker *hook.MultiHookTracker, restoreName string) {
 	go func() {
-		if errs := hwe.waitExecHookHandler.HandleHooks(hwe.hooksContext, hwe.log, pod, execHooksByContainer, multiHookTracker, restoreName); len(errs) > 0 {
+		errs, stopHooks := hwe.waitExecHookHandler.HandleHooks(hwe.hooksContext, hwe.log, pod, execHooksByContainer, multiHookTracker, restoreName)
+		if len(errs) > 0 {
 			hwe.log.WithError(kubeerrs.NewAggregate(errs)).Error("unable to successfully execute post-restore hooks")
+		}
+		if stopHooks {
 			hwe.hooksCancelFunc()
 		}
 	}()
