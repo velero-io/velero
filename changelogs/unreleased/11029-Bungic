@@ -1,0 +1,1 @@
+Fix panic in "velero backup describe -o json" for a backup that has no expiration yet
