@@ -1,0 +1,1 @@
+Keep download request names valid when downloading artifacts for long backup or restore names.
