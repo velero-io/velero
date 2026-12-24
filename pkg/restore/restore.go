@@ -45,6 +45,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	kubeerrs "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -53,6 +54,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 
 	"github.com/velero-io/velero/internal/credentials"
 	"github.com/velero-io/velero/internal/hook"
@@ -1026,33 +1028,8 @@ func (ctx *restoreContext) processSelectedResource(
 			if namespace != "" && !existingNamespaces.Has(targetNS) {
 				logger := ctx.log.WithField("namespace", namespace)
 
-				nsPath, err := archive.GetItemFilePath(ctx.restoreDir, "namespaces", "", namespace)
-				if err != nil {
-					errs.AddVeleroError(err)
+				if !ctx.ensureNamespace(logger, namespace, targetNS, &errs) {
 					continue
-				}
-
-				ns := getNamespace(logger, nsPath, targetNS)
-				_, nsCreated, err := kube.EnsureNamespaceExistsAndIsReady(
-					go_context.Background(),
-					ns,
-					ctx.namespaceClient,
-					ctx.resourceTerminatingTimeout,
-					ctx.resourceDeletionStatusTracker,
-				)
-				if err != nil {
-					errs.AddVeleroError(err)
-					continue
-				}
-
-				// Add the newly created namespace to the list of restored items.
-				if nsCreated {
-					itemKey := itemKey{
-						resource:  resourceKey(ns),
-						namespace: ns.Namespace,
-						name:      ns.Name,
-					}
-					ctx.restoredItems[itemKey] = restoredItemStatus{action: ItemRestoreResultCreated, itemExists: true, createdName: ns.Name}
 				}
 
 				// Keep track of namespaces that we know exist so we don't
@@ -1106,11 +1083,121 @@ func (ctx *restoreContext) processSelectedResource(
 	return processedItems, warnings, errs
 }
 
-// getNamespace returns a namespace API object that we should attempt to
-// create before restoring anything into it. It will come from the backup
-// tarball if it exists, else will be a new one. If from the tarball, it
-// will retain its labels, annotations, and spec.
-func getNamespace(logger logrus.FieldLogger, path, remappedName string) *corev1api.Namespace {
+// namespaceCreateRecorder captures the API server's response without changing
+// the shared namespace readiness logic.
+type namespaceCreateRecorder struct {
+	corev1.NamespaceInterface
+	created *corev1api.Namespace
+}
+
+func (c *namespaceCreateRecorder) Create(ctx go_context.Context, ns *corev1api.Namespace, opts metav1.CreateOptions) (*corev1api.Namespace, error) {
+	created, err := c.NamespaceInterface.Create(ctx, ns, opts)
+	c.created = created
+	return created, err
+}
+
+func (ctx *restoreContext) ensureNamespace(logger logrus.FieldLogger, source, target string, errs *results.Result) bool {
+	nsPath, err := archive.GetItemFilePath(ctx.restoreDir, "namespaces", "", source)
+	if err != nil {
+		errs.AddVeleroError(err)
+		return false
+	}
+	ns, fields := getNamespace(logger, nsPath, target)
+	client := &namespaceCreateRecorder{NamespaceInterface: ctx.namespaceClient}
+	requestContext := go_context.Background()
+	ready, created, err := kube.EnsureNamespaceExistsAndIsReady(
+		requestContext, ns, client, ctx.resourceTerminatingTimeout, ctx.resourceDeletionStatusTracker,
+	)
+	if err != nil {
+		errs.AddVeleroError(err)
+		return false
+	}
+	if !created {
+		return ready
+	}
+
+	key := itemKey{resource: resourceKey(ns), namespace: ns.Namespace, name: ns.Name}
+	ctx.restoredItems[key] = restoredItemStatus{action: ItemRestoreResultCreated, itemExists: true, createdName: ns.Name}
+
+	// Creating the namespace assigns ownership to Velero. Restore the backed-up
+	// ownership afterward without updating the fields themselves.
+	if len(fields) == 0 {
+		return ready
+	}
+	if client.created == nil || client.created.ResourceVersion == "" {
+		errs.Add("", fmt.Errorf("restoring managed fields for namespace %q: create response lacks a resource version", ns.Name))
+		return ready
+	}
+	fields, err = restoredNamespaceFields(ns, client.created, fields)
+	if err != nil {
+		errs.Add("", fmt.Errorf("filtering managed fields for namespace %q: %w", ns.Name, err))
+		return ready
+	}
+	if len(fields) == 0 {
+		return ready
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+		"resourceVersion": client.created.ResourceVersion,
+		"managedFields":   fields,
+	}})
+	if err == nil {
+		_, err = client.Patch(requestContext, ns.Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{})
+	}
+	if err != nil {
+		errs.Add("", fmt.Errorf("restoring managed fields for namespace %q: %w", ns.Name, err))
+		if apierrors.IsNotFound(err) {
+			delete(ctx.restoredItems, key)
+			return false
+		}
+	}
+	return ready
+}
+
+// restoredNamespaceFields keeps ownership only for fields copied by getNamespace
+// that survived admission. In particular, metadata.finalizers and status are
+// not copied, while spec.finalizers is restored as an atomic list.
+func restoredNamespaceFields(ns, created *corev1api.Namespace, archived []metav1.ManagedFieldsEntry) ([]metav1.ManagedFieldsEntry, error) {
+	restored := fieldpath.NewSet()
+	addMetadata := func(name string, requested, actual map[string]string) {
+		for key, value := range requested {
+			if got, ok := actual[key]; ok && value == got {
+				restored.Insert(fieldpath.MakePathOrDie("metadata", name))
+				restored.Insert(fieldpath.MakePathOrDie("metadata", name, key))
+			}
+		}
+	}
+	addMetadata("labels", ns.Labels, created.Labels)
+	addMetadata("annotations", ns.Annotations, created.Annotations)
+	if len(ns.Spec.Finalizers) > 0 && slices.Equal(ns.Spec.Finalizers, created.Spec.Finalizers) {
+		restored.Insert(fieldpath.MakePathOrDie("spec", "finalizers"))
+	}
+
+	var fields []metav1.ManagedFieldsEntry
+	for _, entry := range archived {
+		if entry.FieldsV1 == nil || entry.Subresource == "status" {
+			continue
+		}
+		owned := fieldpath.NewSet()
+		if err := owned.FromJSON(entry.FieldsV1.GetRawReader()); err != nil {
+			return nil, err
+		}
+		kept := owned.Intersection(restored)
+		if kept.Empty() {
+			continue
+		}
+		raw, err := kept.ToJSON()
+		if err != nil {
+			return nil, err
+		}
+		entry.FieldsV1 = metav1.NewFieldsV1(string(raw))
+		fields = append(fields, entry)
+	}
+	return fields, nil
+}
+
+// getNamespace reads the namespace to create and its separately restored field
+// ownership. If the backup has no usable namespace, it returns a blank one.
+func getNamespace(logger logrus.FieldLogger, path, remappedName string) (*corev1api.Namespace, []metav1.ManagedFieldsEntry) {
 	var nsBytes []byte
 	var err error
 
@@ -1123,7 +1210,7 @@ func getNamespace(logger logrus.FieldLogger, path, remappedName string) *corev1a
 			ObjectMeta: metav1.ObjectMeta{
 				Name: remappedName,
 			},
-		}
+		}, nil
 	}
 
 	var backupNS corev1api.Namespace
@@ -1137,7 +1224,7 @@ func getNamespace(logger logrus.FieldLogger, path, remappedName string) *corev1a
 			ObjectMeta: metav1.ObjectMeta{
 				Name: remappedName,
 			},
-		}
+		}, nil
 	}
 
 	return &corev1api.Namespace{
@@ -1151,7 +1238,7 @@ func getNamespace(logger logrus.FieldLogger, path, remappedName string) *corev1a
 			Annotations: backupNS.Annotations,
 		},
 		Spec: backupNS.Spec,
-	}
+	}, backupNS.ManagedFields
 }
 
 func (ctx *restoreContext) getApplicableActions(groupResource schema.GroupResource, namespace string) []framework.RestoreItemResolvedActionV2 {
@@ -1480,34 +1567,9 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		}
 	}
 
-	// Namespace creation runs unconditionally when namespace != "", regardless of
-	// mustInclude. This ensures target namespaces exist for additional items that
-	// bypass the namespace-exclusion check above.
-	if namespace != "" {
-		// If the namespace scoped resource should be restored, ensure that the
-		// namespace into which the resource is being restored into exists.
-		// This is the *remapped* namespace that we are ensuring exists.
-		nsPath, err := archive.GetItemFilePath(ctx.restoreDir, "namespaces", "", obj.GetNamespace())
-		if err != nil {
-			errs.AddVeleroError(err)
-			return warnings, errs, itemExists
-		}
-
-		nsToEnsure := getNamespace(restoreLogger, nsPath, namespace)
-		_, nsCreated, err := kube.EnsureNamespaceExistsAndIsReady(go_context.Background(), nsToEnsure, ctx.namespaceClient, ctx.resourceTerminatingTimeout, ctx.resourceDeletionStatusTracker)
-		if err != nil {
-			errs.AddVeleroError(err)
-			return warnings, errs, itemExists
-		}
-		// Add the newly created namespace to the list of restored items.
-		if nsCreated {
-			itemKey := itemKey{
-				resource:  resourceKey(nsToEnsure),
-				namespace: nsToEnsure.Namespace,
-				name:      nsToEnsure.Name,
-			}
-			ctx.restoredItems[itemKey] = restoredItemStatus{action: ItemRestoreResultCreated, itemExists: true, createdName: nsToEnsure.Name}
-		}
+	// Additional items may need a namespace that the main restore has not created.
+	if namespace != "" && !ctx.ensureNamespace(restoreLogger, obj.GetNamespace(), namespace, &errs) {
+		return warnings, errs, itemExists
 	}
 
 	// Make a copy of object retrieved from backup to make it available unchanged
