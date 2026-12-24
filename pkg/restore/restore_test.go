@@ -5926,8 +5926,9 @@ func (f *recordingDynamicFactory) DynamicSharedInformerFactory() dynamicinformer
 
 func TestRestoreDoesNotModifyInformerCacheObject(t *testing.T) {
 	h := newHarness(t)
-	h.AddItems(t, test.Pods(
-		builder.ForPod("ns-1", "pod-1").ObjectMeta(builder.WithUID("uid-1")).Result(),
+	h.AddItems(t, withVerbs(
+		test.Pods(builder.ForPod("ns-1", "pod-1").ObjectMeta(builder.WithUID("uid-1")).Result()),
+		"list", "create", "get", "delete", "watch",
 	))
 	factory := &recordingDynamicFactory{DynamicFactory: h.restorer.dynamicFactory}
 	h.restorer.dynamicFactory = factory
