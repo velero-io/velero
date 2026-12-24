@@ -1,0 +1,1 @@
+Delete the CSI VolumeSnapshots of a backup that is marked Failed at server startup because it was InProgress when the server restarted
