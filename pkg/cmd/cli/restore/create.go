@@ -1,5 +1,5 @@
 /*
-Copyright 2020 the Velero contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -402,12 +402,30 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 		return err
 	}
 
-	var updates chan *api.Restore
+	type operationUpdate struct {
+		restore *api.Restore
+		deleted bool
+	}
+	var updates chan operationUpdate
 	if o.Wait {
 		stop := make(chan struct{})
 		defer close(stop)
 
-		updates = make(chan *api.Restore)
+		updates = make(chan operationUpdate)
+
+		notify := func(obj any, deleted bool) {
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
+			restore, ok := obj.(*api.Restore)
+			if !ok {
+				return
+			}
+			select {
+			case updates <- operationUpdate{restore: restore, deleted: deleted}:
+			case <-stop:
+			}
+		}
 
 		lw := kube.InternalLW{
 			Client:     o.client,
@@ -419,6 +437,9 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 		_, _ = restoreInformer.AddEventHandler(
 			cache.FilteringResourceEventHandler{
 				FilterFunc: func(obj any) bool {
+					if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+						obj = tombstone.Obj
+					}
 					restore, ok := obj.(*api.Restore)
 					if !ok {
 						return false
@@ -427,18 +448,10 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 				},
 				Handler: cache.ResourceEventHandlerFuncs{
 					UpdateFunc: func(_, obj any) {
-						restore, ok := obj.(*api.Restore)
-						if !ok {
-							return
-						}
-						updates <- restore
+						notify(obj, false)
 					},
 					DeleteFunc: func(obj any) {
-						restore, ok := obj.(*api.Restore)
-						if !ok {
-							return
-						}
-						updates <- restore
+						notify(obj, true)
 					},
 				},
 			},
@@ -461,16 +474,21 @@ func (o *CreateOptions) Run(c *cobra.Command, f client.Factory) error {
 			select {
 			case <-ticker.C:
 				fmt.Print(".")
-			case restore, ok := <-updates:
+			case update, ok := <-updates:
 				if !ok {
 					fmt.Println("\nError waiting: unable to watch restores.")
 					return nil
 				}
 
+				restore := update.restore
+
 				if restore.Status.Phase == api.RestorePhaseFailedValidation || restore.Status.Phase == api.RestorePhaseCompleted ||
 					restore.Status.Phase == api.RestorePhasePartiallyFailed || restore.Status.Phase == api.RestorePhaseFailed {
 					fmt.Printf("\nRestore completed with status: %s. You may check for more information using the commands `velero restore describe %s` and `velero restore logs %s`.\n", restore.Status.Phase, restore.Name, restore.Name)
 					return nil
+				}
+				if update.deleted {
+					return fmt.Errorf("restore %q was deleted before completion", restore.Name)
 				}
 			}
 		}
