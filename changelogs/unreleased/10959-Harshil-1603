@@ -1,0 +1,1 @@
+Preserve gzip-encoded backup downloads and avoid double decompression of backup and restore logs.
