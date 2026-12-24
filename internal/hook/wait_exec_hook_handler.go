@@ -34,6 +34,9 @@ import (
 )
 
 type WaitExecHookHandler interface {
+	// HandleHooks runs the restore exec hooks of a pod and returns their errors.
+	// stopHooks is true if a hook with OnError mode Fail failed or did not run,
+	// which means that no more hooks should run in any pod of the restore.
 	HandleHooks(
 		ctx context.Context,
 		log logrus.FieldLogger,
@@ -41,7 +44,7 @@ type WaitExecHookHandler interface {
 		byContainer map[string][]PodExecRestoreHook,
 		multiHookTracker *MultiHookTracker,
 		restoreName string,
-	) []error
+	) (errs []error, stopHooks bool)
 }
 
 type ListWatchFactory interface {
@@ -77,9 +80,9 @@ func (e *DefaultWaitExecHookHandler) HandleHooks(
 	byContainer map[string][]PodExecRestoreHook,
 	multiHookTracker *MultiHookTracker,
 	restoreName string,
-) []error {
+) ([]error, bool) {
 	if pod == nil {
-		return nil
+		return nil, false
 	}
 
 	// If hooks are defined for a container that does not exist in the pod log a warning and discard
@@ -92,7 +95,7 @@ func (e *DefaultWaitExecHookHandler) HandleHooks(
 		}
 	}
 	if len(byContainer) == 0 {
-		return nil
+		return nil, false
 	}
 
 	// Every hook in every container can have its own wait timeout. Rather than setting up separate
@@ -109,6 +112,7 @@ func (e *DefaultWaitExecHookHandler) HandleHooks(
 	waitStart := time.Now()
 
 	var errors []error
+	stopHooks := false
 
 	// The first time this handler is called after a container starts running it will execute all
 	// pending hooks for that container. Subsequent invocations of this handler will never execute
@@ -175,6 +179,7 @@ func (e *DefaultWaitExecHookHandler) HandleHooks(
 					}
 
 					if hook.Hook.OnError == velerov1api.HookErrorModeFail {
+						stopHooks = true
 						cancel()
 						return
 					}
@@ -201,6 +206,7 @@ func (e *DefaultWaitExecHookHandler) HandleHooks(
 				}
 
 				if hookErr != nil && hook.Hook.OnError == velerov1api.HookErrorModeFail {
+					stopHooks = true
 					cancel()
 					return
 				}
@@ -259,10 +265,13 @@ func (e *DefaultWaitExecHookHandler) HandleHooks(
 
 			hookLog.Error(err)
 			errors = append(errors, err)
+			if hook.Hook.OnError == velerov1api.HookErrorModeFail {
+				stopHooks = true
+			}
 		}
 	}
 
-	return errors
+	return errors, stopHooks
 }
 
 func podHasContainer(pod *corev1api.Pod, containerName string) bool {

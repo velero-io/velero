@@ -1,0 +1,1 @@
+Fix a failed restore exec hook with onError Continue canceling the hooks of other pods
