@@ -226,7 +226,11 @@ func DescribeBackupStatusInSF(ctx context.Context, kbClient kbclient.Client, d *
 	// Expiration can't be 0, it is always set to a 30-day default. It can be nil
 	// if the controller hasn't processed this Backup yet, in which case this will
 	// just display `<nil>`, though this should be temporary.
-	backupStatusInfo["expiration"] = status.Expiration.String()
+	if status.Expiration == nil {
+		backupStatusInfo["expiration"] = "<nil>"
+	} else {
+		backupStatusInfo["expiration"] = status.Expiration.String()
+	}
 
 	defer d.Describe("status", backupStatusInfo)
 
