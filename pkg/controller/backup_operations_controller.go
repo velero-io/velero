@@ -181,9 +181,10 @@ func (c *backupOperationsReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, errors.Wrap(err, "error getting backup operations")
 	}
 	stillInProgress, changes, opsCompleted, opsFailed, errs := getBackupItemOperationProgress(backup, pluginManager, operations.Operations)
-	// if len(errs)>0, need to update backup errors and error log
+	// ErrsSinceUpdate triggers the upload and the CR patch below. The upload clears it, so it is lost if the
+	// patch then fails. Count the failed operations instead.
 	operations.ErrsSinceUpdate = append(operations.ErrsSinceUpdate, errs...)
-	backup.Status.Errors += len(operations.ErrsSinceUpdate)
+	backup.Status.Errors = addFailedOperations(backup.Status.Errors, backup.Status.BackupItemOperationsFailed, opsFailed)
 	completionChanges := false
 	if backup.Status.BackupItemOperationsCompleted != opsCompleted || backup.Status.BackupItemOperationsFailed != opsFailed {
 		completionChanges = true
@@ -194,12 +195,12 @@ func (c *backupOperationsReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		operations.ChangesSinceUpdate = true
 	}
 
-	if len(operations.ErrsSinceUpdate) > 0 {
+	if opsFailed > 0 {
 		backup.Status.Phase = velerov1api.BackupPhaseWaitingForPluginOperationsPartiallyFailed
 	}
 
 	// if stillInProgress is false, backup moves to finalize phase and needs update
-	// if operations.ErrsSinceUpdate is not empty, then backup phase needs to change to
+	// if any operation failed, then backup phase needs to change to
 	// BackupPhaseWaitingForPluginOperationsPartiallyFailed and needs update
 	// If the only changes are incremental progress, then no write is necessary, progress can remain in memory
 	if !stillInProgress {
@@ -383,6 +384,13 @@ func getBackupItemOperationProgress(
 		}
 	}
 	return inProgressOperations, changes, completedCount, failedCount, errs
+}
+
+// addFailedOperations returns the error count including the failed operations that are not counted yet.
+// Both counts are written to the CR in the same patch, so a failed operation whose patch was lost is still
+// missing from recordedFailed and gets counted on the next reconcile, also after a server restart.
+func addFailedOperations(errCount, recordedFailed, opsFailed int) int {
+	return errCount + max(opsFailed-recordedFailed, 0)
 }
 
 // wrap the error message to include the BIA name
