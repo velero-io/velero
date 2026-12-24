@@ -1336,6 +1336,9 @@ func updateVolumeInfos(
 				volumeInfos[index].SnapshotDataMovementInfo.SourceSize = dataUpload.Status.SourceSize
 				volumeInfos[index].SnapshotDataMovementInfo.Phase = dataUpload.Status.Phase
 				volumeInfos[index].FallbackFull = dataUpload.Status.FallbackFull
+				if record := dataUpload.Status.RetainedCSIStorageSnapshot; record != nil {
+					volumeInfos[index].SnapshotDataMovementInfo.RetainedCSISnapshotHandle = record.CSISnapshotHandle
+				}
 
 				if dataUpload.Status.Phase == velerov2alpha1.DataUploadPhaseCompleted {
 					volumeInfos[index].Result = volume.VolumeResultSucceeded

@@ -276,6 +276,7 @@ The handle is therefore carried explicitly.
 `GetCBTInfo` also returns the snapshot handle of the backup VolumeSnapshotContent, on both paths.
 The block uploader writes it to the repository snapshot as a new tag, `cbt-snapshot-handle`, next to the `cbt-change-id` tag it writes today (pkg/uploader/block/snapshot.go).
 The tag is specific to the block data mover: it goes through the tags the uploader already passes when it creates the snapshot, and the unified repository interface does not change.
+The uploader `Provider` interface shared with the file system uploader does not change either: the block uploader's provider exposes the parent's handle through a method of its own, and the data path reads it by type assertion.
 On the next backup the block uploader reads the tag of the parent repository snapshot inside the data-mover pod; the node-agent does not have it, so the data path result reports it.
 `BackupResult` (pkg/datapath/types.go) gains `ParentSnapshotHandle`, carried to the node-agent in the pod's termination message as `snapshotID` and `fallbackFull` are.
 The uploader reports it whenever the parent repository snapshot has the tag, on either kind of storage and full-read fallback included; it does not decide whether the parent is deleted.
@@ -328,6 +329,15 @@ The existing DataUpload delete item action (`pkg/datamover/dataupload_delete_act
 The step sits behind that action's owner check and before the ConfigMap is written, so one action gives one order and one error path for the DeleteBackupRequest.
 The owner check stays as it is: a DataUpload whose `velero.io/backup-name` label is missing or names another backup is skipped with a warning.
 Without it, deleting a backup that captured the Velero namespace would issue the deletion for the retained snapshots of other, live backups, and the next backup of each of those volumes would be a full read.
+
+This change also fixes the `velero.io/backup-name` label of the ConfigMap.
+The DataUpload delete item action writes the label value through `label.GetValidName`.
+The backup-deletion controller already lists these ConfigMaps by that value.
+A label value is at most 63 characters.
+With the raw backup name, the create fails for a longer name, and the backup cannot be deleted.
+The new step shares that error path, so the fix is in this change.
+A create that finds the ConfigMap already there is success, so a retried deletion request passes.
+
 The backup-deletion controller runs delete item actions first, before the repository data, the local DataUploads and the tarball (pkg/controller/backup_deletion_controller.go).
 
 For each DataUpload item of the backup that carries a record, the DataUpload delete item action:

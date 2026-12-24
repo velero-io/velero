@@ -115,10 +115,60 @@ Even in environments where CSI Changed Block Tracking (CBT) is unavailable (e.g.
 
 ### VolumeSnapshotClass
 
-Use a `VolumeSnapshotClass` with `deletionPolicy: Delete` for Velero built-in data movers (`velero-fs` and `velero-block`). After successful data movement, Velero deletes the underlying snapshot regardless of the SnapshotClass deletion policy. Setting `deletionPolicy: Retain` does not preserve the snapshot after a successful backup.  
+Use a `VolumeSnapshotClass` with `deletionPolicy: Delete` for Velero built-in data movers (`velero-fs` and `velero-block`). After successful data movement, Velero deletes the underlying snapshot regardless of the SnapshotClass deletion policy. Setting `deletionPolicy: Retain` does not preserve the snapshot after a successful backup; retention is configured through Velero's own volume policy, see [base snapshot retention](#base-snapshot-retention).
 
 Velero first creates a `VolumeSnapshot` in the workload namespace, then creates a static `VolumeSnapshot` and `VolumeSnapshotContent` in the Velero namespace referencing the same underlying snapshot.  
 If you use `deletionPolicy: Retain` and the operation fails or is canceled before the handoff completes, the source `VolumeSnapshotContent` and underlying snapshot may remain. These resources require manual cleanup.  
+
+### Base snapshot retention
+
+Some storages, such as Ceph RBD, need the base (parent) volume snapshot to still exist when changed blocks are computed: the driver calculates the delta by diffing against the snapshot its change ID refers to. Deleting the backup snapshot after each backup on such storage forces every later incremental backup back to a full read of the allocated blocks, and incremental restores degrade to full restores.
+
+For the **block data mover**, Velero retains the base snapshot when the CSI driver declares that it requires it, and otherwise when the volume policy asks for it. Two sources decide, in this order:
+
+1. **The driver's declaration.** Velero reads the `SnapshotMetadataService` named after the volume's CSI driver. When its `spec.requireBaseSnapshotForDelta` is set, `true` or `false`, Velero follows it with no user configuration. A volume policy parameter with a different value is ignored, with a warning in the backup log that names both values; the warning counts in the backup's warnings.
+2. **The volume policy parameter.** When the driver does not set the field, `requireBaseSnapshotForDelta` in the volume policy decides; without it nothing is retained.
+
+The field is treated as not set when the driver does not set it, when the cluster's `SnapshotMetadataService` CRD is older than external-snapshot-metadata v1.2.0 (the API server drops the field), and when the driver has no `SnapshotMetadataService` or the CRD is not installed. A failed read is logged as a warning and treated as not set; it never fails the backup. The Velero server needs `get` on `snapshotmetadataservices.cbt.storage.k8s.io`; an install with restricted RBAC must grant it, or every block data mover volume logs a warning and the volume policy parameter decides. The backup log names, per volume, the decision and the source that made it: `Base snapshot retention: true, decided by the CSI driver's SnapshotMetadataService`.
+
+For drivers that do not set the field, opt into base snapshot retention per volume through the volume policy, next to the `dataMover` parameter of the `snapshot` action:
+
+```yaml
+version: v1
+volumePolicies:
+- conditions:
+    csi:
+      driver: rbd.csi.ceph.com
+  action:
+    type: snapshot
+    parameters:
+      dataMover: velero-block
+      requireBaseSnapshotForDelta: true
+```
+
+The parameter defaults to `false`, which is today's behavior: the snapshot is deleted when the backup completes. The file system data mover never retains snapshots, and neither does a volume snapshotted as a member of a VolumeGroupSnapshot, whatever the driver declares or the policy asks.
+
+When retention applies, Velero owns the retained snapshot's lifecycle:
+
+- When the data movement completes, Velero records the snapshot on the `DataUpload` (`status.retainedCSIStorageSnapshot`) in the same update that marks it `Completed`, then keeps the snapshot in the storage. The record travels with the backup, so backup sync carries it to another cluster.
+- After the backup completes, Velero requests the deletion of the snapshot the backup's changed blocks were computed against, so one snapshot per volume stays in the storage between backups.
+- A backup with `spec.backupType: Full` does not use a parent, so it releases nothing: it retains its own snapshot, and the snapshot of the previous backup stays until that backup is deleted.
+- When a backup is deleted, Velero requests the deletion of the snapshot its record names. A snapshot that is already gone is deleted successfully.
+- A failed, canceled or interrupted data movement never retains; its snapshot is deleted with the rest of the data movement's resources.
+- Before enabling `requireBaseSnapshotForDelta`, the cluster's `DataUpload` CRD must carry the `retainedCSIStorageSnapshot` status field. On clusters that ship the CRD separately, upgrade the CRD first: while it predates the field, the record cannot be written, and the backups complete without retention, so every later backup of the volume reads in full.
+- The retention decision travels on the `DataUpload` as `spec.dataMoverConfig.requireBaseSnapshotForDelta: "true"`, written only when the driver's declaration or the volume policy decides to retain.
+- `velero backup describe --details` reports the retained snapshot handle per volume.
+
+Retention needs these permissions, which the default installation already has through `cluster-admin`:
+
+- Velero server: `get` on `snapshotmetadataservices.cbt.storage.k8s.io` and on `csidrivers.storage.k8s.io`; `get`, `create` and `delete` on `volumesnapshotcontents.snapshot.storage.k8s.io`, and `update` on its `status`.
+- Node-agent: `get`, `create`, `delete` and `patch` on `volumesnapshotcontents.snapshot.storage.k8s.io`, and `update` on its `status`.
+
+Some CSI drivers need a secret to delete a snapshot. The secret is recorded with the retained snapshot; for a backup synced to another cluster, the secret must exist in that cluster too.
+
+To delete a retained snapshot, Velero creates a temporary `VolumeSnapshotContent` named `vsc-<hash>` for it and deletes it, so that the CSI snapshotter asks the driver to delete the snapshot; Velero does not wait for the driver. If the driver keeps failing the deletion, the `VolumeSnapshotContent` stays in deletion, carrying the snapshot handle in `spec.source.snapshotHandle`, and the snapshot needs manual cleanup. A record that names a CSI driver the cluster does not run is skipped with a warning.
+
+Deleting the most recent backup of a volume also deletes its snapshot; the next backup of the volume then reads in full and starts a new chain.
 
 ### Install Velero Node Agent
 

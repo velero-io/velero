@@ -692,6 +692,10 @@ func describeDataMovement(d *Describer, details bool, info *volume.BackupVolumeI
 			d.Printf("\t\t\t\tBackup Type: %s\n", backupType)
 		}
 
+		if info.SnapshotDataMovementInfo.RetainedCSISnapshotHandle != "" {
+			d.Printf("\t\t\t\tRetained Snapshot Handle: %s\n", info.SnapshotDataMovementInfo.RetainedCSISnapshotHandle)
+		}
+
 		d.Printf("\t\t\t\tUploader Type: %s\n", info.SnapshotDataMovementInfo.UploaderType)
 		d.Printf("\t\t\t\tMoved data Size (bytes): %d\n", info.SnapshotDataMovementInfo.Size)
 		// Print whenever the uploader measured a figure, including zero. A zero-delta

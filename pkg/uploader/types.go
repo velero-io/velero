@@ -27,6 +27,9 @@ const (
 	SnapshotRequesterTag = "snapshot-requester"
 	SnapshotUploaderTag  = "snapshot-uploader"
 	CBTChangeIDTag       = "cbt-change-id"
+	// CBTSnapshotHandleTag is the tag the block uploader writes on its
+	// repository snapshot: the CSI handle of the backup's snapshot.
+	CBTSnapshotHandleTag = "cbt-snapshot-handle"
 	CBTVolumeIDTag       = "cbt-volume-id"
 )
 
@@ -56,6 +59,10 @@ type SnapshotInfo struct {
 	IncrementalSize int64
 	SourceSize      int64
 	Fallback        bool
+	// ParentSnapshotHandle is the cbt-snapshot-handle tag of the parent
+	// repository snapshot the backup was taken against; empty for a first
+	// backup or a parent without the tag.
+	ParentSnapshotHandle string
 }
 
 // Progress which defined two variables to record progress

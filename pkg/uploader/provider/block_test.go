@@ -548,3 +548,32 @@ func TestBlockProviderRunRestore(t *testing.T) {
 		})
 	}
 }
+
+// The handle of the parent's snapshot is exposed by the block provider itself,
+// not through the RunBackup results the other uploaders share.
+func TestBlockProviderParentSnapshotHandle(t *testing.T) {
+	orig := blockBackupFunc
+	defer func() { blockBackupFunc = orig }()
+	blockBackupFunc = func(_ context.Context, _ block.Uploader, _ udmrepo.BackupRepo, _ string, _ string, _ cbtservice.SourceInfo, _ bool, _ string, _ cbtservice.Service, _ map[string]string, _ map[string]string, _ logrus.FieldLogger) (uploader.SnapshotInfo, bool, error) {
+		return uploader.SnapshotInfo{ID: "snap-2", ParentSnapshotHandle: "parent-handle"}, false, nil
+	}
+
+	bp := &blockProvider{
+		requestorType: "test",
+		bkRepo:        udmrepomocks.NewBackupRepo(t),
+		log:           logrus.New(),
+	}
+	assert.Empty(t, bp.ParentSnapshotHandle(), "no handle before a backup ran")
+
+	snapshotID, isEmpty, size, _, _, fallback, err := bp.RunBackup(
+		t.Context(), "/dev/sda", "ns/pvc", map[string]string{}, false, "snap-1",
+		CBTParam{}, uploader.PersistentVolumeBlock, map[string]string{},
+		&FakeBackupProgressUpdater{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "snap-2", snapshotID)
+	assert.False(t, isEmpty)
+	assert.False(t, fallback)
+	assert.Zero(t, size)
+	assert.Equal(t, "parent-handle", bp.ParentSnapshotHandle())
+}

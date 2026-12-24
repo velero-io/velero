@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
 	"github.com/velero-io/velero/pkg/nodeagent"
 	velerotypes "github.com/velero-io/velero/pkg/types"
 	"github.com/velero-io/velero/pkg/util/boolptr"
@@ -300,6 +301,11 @@ func (e *csiSnapshotExposer) Expose(ctx context.Context, ownerObject corev1api.O
 		if err != nil {
 			return errors.Wrap(err, "error to get CBT info")
 		}
+		// A VolumeGroupSnapshot member is never retained, and its snapshot is
+		// released only with its group. Without the handle, the repository
+		// snapshot gets no cbt-snapshot-handle tag, so a later backup of the
+		// volume does not issue DeleteSnapshot for it. The change ID is kept.
+		cbtInfo = withoutGroupMemberHandle(cbtInfo, volumeSnapshot)
 	}
 
 	backupPod, err := e.createBackupPod(
@@ -526,6 +532,29 @@ func getVolumeModeByAccessMode(accessMode string, dataMover string) (corev1api.P
 	}
 }
 
+// withoutGroupMemberHandle clears the snapshot handle of a VolumeGroupSnapshot
+// member and keeps the rest of its changed-block info.
+func withoutGroupMemberHandle(cbtInfo csi.CBTInfo, volumeSnapshot *snapshotv1api.VolumeSnapshot) csi.CBTInfo {
+	if volumeSnapshot != nil && volumeSnapshot.Status != nil && volumeSnapshot.Status.VolumeGroupSnapshotName != nil {
+		cbtInfo.SnapshotHandle = ""
+	}
+	return cbtInfo
+}
+
+// ReleaseRetainedSnapshot issues the deletion of the base snapshot a completed
+// backup was taken against, which no later backup needs: restores read the
+// repository, never a storage snapshot. No parent VolumeSnapshot or content
+// exists during the backup -- the changed-block call takes the base as a bare
+// CSI handle -- so a static content is created here purely as the deletion
+// vehicle (csi.DeleteRetainedSnapshot). It does not wait for the driver.
+//
+// reader must read from the API server, not from a cache
+// (csi.DeleteRetainedSnapshot).
+func ReleaseRetainedSnapshot(ctx context.Context, crClient client.Client, reader client.Reader, base *velerov2alpha1api.RetainedCSIStorageSnapshot,
+	ownerBackupUID types.UID, log logrus.FieldLogger) error {
+	return csi.DeleteRetainedSnapshot(ctx, crClient, reader, base, ownerBackupUID, log)
+}
+
 func (e *csiSnapshotExposer) createBackupVS(ctx context.Context, ownerObject corev1api.ObjectReference, snapshotVS *snapshotv1api.VolumeSnapshot) (*snapshotv1api.VolumeSnapshot, error) {
 	backupVSName := ownerObject.Name
 	backupVSCName := ownerObject.Name
@@ -731,6 +760,7 @@ func (e *csiSnapshotExposer) createBackupPod(
 		args = append(args, fmt.Sprintf("--change-id=%s", cbtInfo.ChangeID))
 		args = append(args, fmt.Sprintf("--volume-id=%s", cbtInfo.VolumeID))
 		args = append(args, fmt.Sprintf("--snapshot-id=%s", cbtInfo.SnapshotID))
+		args = append(args, fmt.Sprintf("--snapshot-handle=%s", cbtInfo.SnapshotHandle))
 	}
 
 	args = append(args, podInfo.logFormatArgs...)

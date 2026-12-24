@@ -8,6 +8,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
+	storagev1api "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -17,7 +19,8 @@ import (
 	"github.com/velero-io/velero/pkg/label"
 	"github.com/velero-io/velero/pkg/plugin/velero"
 	repotypes "github.com/velero-io/velero/pkg/repository/types"
-	datamoverutil "github.com/velero-io/velero/pkg/util/datamover"
+	"github.com/velero-io/velero/pkg/util/csi"
+	"github.com/velero-io/velero/pkg/util/datamover"
 )
 
 type DataUploadDeleteAction struct {
@@ -37,22 +40,21 @@ func (d *DataUploadDeleteAction) Execute(input *velero.DeleteItemActionExecuteIn
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(input.Item.UnstructuredContent(), &du); err != nil {
 		return errors.WithStack(errors.Wrapf(err, "failed to convert input.Item from unstructured"))
 	}
-	// Only create a snapshot-info ConfigMap when the DataUpload's owning
-	// backup (its velero.io/backup-name label) matches the backup currently
-	// being deleted. Two other cases reach this code path and must be
-	// skipped, because the resulting CM would be unmatchable and only adds
-	// etcd churn:
+	// Act only when the DataUpload's owning backup (its velero.io/backup-name
+	// label) matches the backup currently being deleted: both the deletion of
+	// its retained snapshot and the snapshot-info ConfigMap sit behind this
+	// check. Two other cases reach this code path and must be skipped:
 	//
-	//  1. The label is missing. We have no verifiable owner, so a CM created
-	//     with the executing backup's label is a guess that deleteMovedSnapshots
-	//     cannot rely on.
+	//  1. The label is missing. We have no verifiable owner, so neither the
+	//     snapshot nor a CM created with the executing backup's label can be
+	//     attributed to this backup.
 	//  2. The label names a different backup. Velero does not support
 	//     self-protection, so this almost always means the velero namespace
 	//     was captured in a backup tarball and the DataUpload CR belongs to
-	//     an unrelated backup. Creating a CM labeled with the executing
-	//     backup mislabels the snapshot and causes the real owning backup's
-	//     deleteMovedSnapshots query to miss it, leaking the Kopia snapshot
-	//     in the object store.
+	//     an unrelated backup. Deleting its retained snapshot would turn the
+	//     next backup of that live backup's volume into a full read, and a CM
+	//     labeled with the executing backup mislabels the snapshot so the
+	//     real owning backup's deletion misses it.
 	//
 	// Both cases warn so misconfigured installs surface in logs.
 	owner := du.Labels[velerov1.BackupNameLabel]
@@ -60,8 +62,8 @@ func (d *DataUploadDeleteAction) Execute(input *velero.DeleteItemActionExecuteIn
 	case owner == "":
 		d.logger.Warnf(
 			"DataUpload %q has no %q label, so its owning backup cannot be verified; "+
-				"skipping snapshot-info ConfigMap creation because a CM without a verifiable owner "+
-				"cannot be matched back to its snapshot at backup deletion time.",
+				"skipping the deletion of its retained snapshot and the snapshot-info ConfigMap, "+
+				"because neither can be attributed to this backup without a verifiable owner.",
 			du.Name, velerov1.BackupNameLabel,
 		)
 		return nil
@@ -70,26 +72,66 @@ func (d *DataUploadDeleteAction) Execute(input *velero.DeleteItemActionExecuteIn
 			"DataUpload %q belongs to backup %q but is being deleted under backup %q; "+
 				"this almost always means the velero namespace was included in a backup tarball. "+
 				"Velero does not support self-protection — exclude the velero namespace from your schedules. "+
-				"Skipping snapshot-info ConfigMap creation to avoid mislabeling.",
+				"Skipping the deletion of its retained snapshot, which the owning backup may still use as its base, "+
+				"and the snapshot-info ConfigMap, to avoid mislabeling.",
 			du.Name, owner, input.Backup.Name,
 		)
 		return nil
 	}
-	cm := genConfigmap(input.Backup, *du)
-	if cm == nil {
-		// will not fail the backup deletion
-		return nil
+	// A retained snapshot the rolling base did not release yet belongs to this
+	// backup: its deletion is issued here, before the ConfigMap and the
+	// repository data, without waiting for the driver. A deletion that cannot
+	// be issued fails the delete actions, which fails the deletion request
+	// before the repository data, the DataUploads and the tarball are touched,
+	// so the backup stays deletable on retry.
+	if err := d.deleteRetainedSnapshot(input.Backup, du); err != nil {
+		return err
 	}
-	err := d.client.Create(context.Background(), cm)
-	if err != nil {
-		return errors.WithStack(errors.Wrapf(err, "failed to create the configmap for DataUpload %s/%s", du.Namespace, du.Name))
+
+	// The snapshot-info ConfigMap of the repository data. It is only created
+	// for a DataUpload the config can be generated for; the retained snapshot
+	// deletion above does not depend on it.
+	if cm := genConfigmap(input.Backup, *du); cm != nil {
+		err := d.client.Create(context.Background(), cm)
+		if err != nil && !apierrors.IsAlreadyExists(err) {
+			return errors.WithStack(errors.Wrapf(err, "failed to create the configmap for DataUpload %s/%s", du.Namespace, du.Name))
+		}
 	}
 	return nil
 }
 
+// deleteRetainedSnapshot issues the deletion of the retained snapshot a
+// DataUpload of the backup tarball records, and does not wait for the CSI
+// driver. The tarball is the only source: no DataUpload in the cluster is
+// read. A snapshot a later backup already released is gone, and deleting it
+// again succeeds by the CSI spec. A record naming a driver the cluster does
+// not run is skipped with a warning; its handle stays in the tarball for
+// manual cleanup. An error means the deletion could not be issued, which
+// fails the backup deletion request before the tarball goes, so a retry still
+// has the handle.
+func (d *DataUploadDeleteAction) deleteRetainedSnapshot(bak *velerov1.Backup, du *velerov2alpha1.DataUpload) error {
+	ctx := context.Background()
+	record := du.Status.RetainedCSIStorageSnapshot
+	if record == nil || record.CSISnapshotHandle == "" {
+		return nil
+	}
+	log := d.logger.WithField("dataupload", du.Namespace+"/"+du.Name)
+
+	driver := &storagev1api.CSIDriver{}
+	if err := d.client.Get(ctx, client.ObjectKey{Name: record.Driver}, driver); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return errors.Wrapf(err, "error getting CSIDriver %s", record.Driver)
+		}
+		log.Warnf("The cluster does not run CSI driver %s; the retained snapshot %s is left for manual cleanup", record.Driver, record.CSISnapshotHandle)
+		return nil
+	}
+
+	return csi.DeleteRetainedSnapshot(ctx, d.client, d.client, record, bak.UID, log)
+}
+
 // generate the configmap which is to be created and used as a way to communicate the snapshot info to the backup deletion controller
 func genConfigmap(bak *velerov1.Backup, du velerov2alpha1.DataUpload) *corev1api.ConfigMap {
-	if !datamoverutil.IsBuiltInDataMover(du.Spec.DataMover) || du.Status.SnapshotID == "" {
+	if !datamover.IsBuiltInDataMover(du.Spec.DataMover) || du.Status.SnapshotID == "" {
 		return nil
 	}
 	snapshot := repotypes.SnapshotIdentifier{
@@ -117,7 +159,11 @@ func genConfigmap(bak *velerov1.Backup, du velerov2alpha1.DataUpload) *corev1api
 			Namespace: bak.Namespace,
 			Name:      fmt.Sprintf("%s-info", du.Name),
 			Labels: map[string]string{
-				velerov1.BackupNameLabel:             bak.Name,
+				// The backup-deletion controller lists these ConfigMaps by
+				// the sanitized backup name, and a label value is capped at
+				// 63 characters: the raw name of a long backup name fails the
+				// create and left the backup undeletable.
+				velerov1.BackupNameLabel:             label.GetValidName(bak.Name),
 				velerov1.DataUploadSnapshotInfoLabel: "true",
 			},
 		},

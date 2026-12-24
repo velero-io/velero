@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -895,6 +896,8 @@ func (b *backupReconciler) runBackup(backup *pkgbackup.Request) error {
 	}
 	defer backupLog.Dispose(b.logger.WithField(constant.ControllerBackup, kubeutil.NamespaceAndName(backup)))
 
+	warnUnknownSnapshotActionParameters(backupLog, backup.ResPolicies)
+
 	backupLog.Info("Setting up backup temp file")
 	backupFile, err := os.CreateTemp("", "")
 	if err != nil {
@@ -1211,4 +1214,18 @@ func modifyResourceIncludeExclude(include, exclude, addedExclude []string) (modi
 	}
 
 	return modifiedInclude, modifiedExclude
+}
+
+// warnUnknownSnapshotActionParameters logs one warning in the backup log for the
+// parameter names of the snapshot actions of the backup's volume policies,
+// global ones included, that are not in the closed list. Validation accepts
+// them and runs before the backup log exists, so the warning is logged here,
+// where the backup's log counter counts it in status.warnings.
+func warnUnknownSnapshotActionParameters(log logrus.FieldLogger, policies *resourcepolicies.Policies) {
+	unknown := policies.UnknownSnapshotActionParameters()
+	if len(unknown) == 0 {
+		return
+	}
+	log.Warnf("The volume policies set unknown parameters %s on the %q action, which are ignored; the allowed parameters are %s.",
+		strings.Join(unknown, ", "), resourcepolicies.Snapshot, strings.Join(resourcepolicies.SnapshotActionParameterNames(), ", "))
 }

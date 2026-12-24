@@ -19,6 +19,7 @@ package test
 import (
 	"testing"
 
+	snapshotmetadataservicev1beta1 "github.com/kubernetes-csi/external-snapshot-metadata/client/apis/snapshotmetadataservice/v1beta1"
 	volumegroupsnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
 
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
@@ -46,6 +47,7 @@ func NewFakeControllerRuntimeClientBuilder(t *testing.T) *k8sfake.ClientBuilder 
 	require.NoError(t, snapshotv1api.AddToScheme(scheme))
 	require.NoError(t, storagev1api.AddToScheme(scheme))
 	require.NoError(t, volumegroupsnapshotv1.AddToScheme(scheme))
+	require.NoError(t, snapshotmetadataservicev1beta1.AddToScheme(scheme))
 
 	return k8sfake.NewClientBuilder().WithScheme(scheme)
 }
