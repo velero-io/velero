@@ -395,7 +395,7 @@ type BackupStorageLocationSpec struct {
 
     // Encryption specifies client-side encryption settings for backups stored in this location.
     // +optional
-    Encryption *BSLEncryptionConfig `json:"encryption,omitempty"`
+    Encryption BSLEncryptionConfig `json:"encryption,omitempty"`
 }
 
 type BSLEncryptionConfig struct {
