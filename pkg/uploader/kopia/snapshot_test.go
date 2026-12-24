@@ -18,7 +18,9 @@ package kopia
 
 import (
 	"context"
+	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1034,4 +1036,83 @@ func TestFileRestoreConcurrency(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBackupRawBlockIgnoresExclude(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		warn    bool
+	}{
+		{name: "patterns warn", payload: `["*"]`, warn: true},
+		{name: "missing key"},
+		{name: "empty array", payload: `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalBlock := localBlockEntryFunc
+			originalSet, originalTree := setPolicyFunc, treeForSourceFunc
+			originalLoad, originalSave := loadSnapshotFunc, saveSnapshotFunc
+			originalRetention := applyRetentionPolicyFunc
+			t.Cleanup(func() {
+				localBlockEntryFunc = originalBlock
+				setPolicyFunc, treeForSourceFunc = originalSet, originalTree
+				loadSnapshotFunc, saveSnapshotFunc = originalLoad, originalSave
+				applyRetentionPolicyFunc = originalRetention
+			})
+			entry := virtualfs.NewStaticDirectory("device", []fs.Entry{
+				virtualfs.StreamingFileFromReader("device", io.NopCloser(strings.NewReader("full device payload"))),
+			})
+			localBlockEntryFunc = func(string) (fs.Entry, error) { return entry, nil }
+			s := injectSnapshotFuncs()
+			manifest := &snapshot.Manifest{ID: "full-block", RootEntry: &snapshot.DirEntry{}}
+			MockFuncs(s, []mockArgs{
+				{returns: []any{manifest, nil}},
+				{returns: []any{manifest.ID, nil}},
+				{returns: []any{nil, nil}},
+				{returns: []any{nil, nil}},
+				{returns: []any{nil}},
+				{returns: []any{manifest, nil}},
+				{returns: []any{nil}},
+			})
+			var logs strings.Builder
+			log := logrus.New()
+			log.SetOutput(&logs)
+			cfg := map[string]string{"ParallelFilesUpload": "3"}
+			if tc.payload != "" {
+				cfg["Exclude"] = tc.payload
+			}
+			info, _, err := Backup(t.Context(), s.uploderMock, s.repoWriterMock, "/dev/test", "", true, "",
+				uploader.PersistentVolumeBlock, cfg, nil, &fakeProgressUpdater{}, log)
+			require.NoError(t, err)
+			assert.Equal(t, "full-block", info.ID)
+			assert.Equal(t, tc.payload, cfg["Exclude"])
+			if tc.warn {
+				assert.Contains(t, logs.String(), "backing up the full volume")
+			} else {
+				assert.NotContains(t, logs.String(), "ignored: raw-block source")
+			}
+			s.policyMock.AssertCalled(t, "SetPolicy", mock.Anything, mock.Anything, mock.Anything,
+				mock.MatchedBy(func(p *policy.Policy) bool {
+					return !slices.Contains(p.FilesPolicy.IgnoreRules, "*") && *p.UploadPolicy.MaxParallelFileReads == 3
+				}))
+			s.uploderMock.AssertCalled(t, "Upload", mock.Anything, entry, mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func TestBackupRawBlockRejectsInvalidExcludeBeforeDeviceRead(t *testing.T) {
+	originalBlock := localBlockEntryFunc
+	t.Cleanup(func() { localBlockEntryFunc = originalBlock })
+	localBlockEntryFunc = func(string) (fs.Entry, error) {
+		t.Fatal("device must not be opened for invalid exclusion transport")
+		return nil, nil
+	}
+	uploaderMock := &uploadermocks.Uploader{}
+	for _, payload := range []string{"not-json", `[42]`, strings.Repeat(" ", 65537)} {
+		_, _, err := Backup(t.Context(), uploaderMock, nil, "/dev/test", "", true, "",
+			uploader.PersistentVolumeBlock, map[string]string{"Exclude": payload}, nil,
+			&fakeProgressUpdater{}, logrus.New())
+		require.ErrorContains(t, err, "failed to read Exclude uploader config")
+	}
+	uploaderMock.AssertNotCalled(t, "Upload", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }

@@ -54,6 +54,7 @@ var listSnapshotsFunc = snapshot.ListSnapshots
 var filesystemEntryFunc = snapshotfs.FilesystemEntryFromIDWithPath
 var restoreEntryFunc = restore.Entry
 var flushVolumeFunc = flushVolume
+var localBlockEntryFunc = getLocalBlockEntry
 
 const UploaderConfigMultipartKey = "uploader-multipart"
 const MaxErrorReported = 10
@@ -179,7 +180,11 @@ func Backup(ctx context.Context, fsUploader SnapshotUploader, repoWriter repo.Re
 	var sourceEntry fs.Entry
 
 	if volMode == uploader.PersistentVolumeBlock {
-		sourceEntry, err = getLocalBlockEntry(source)
+		uploaderCfg, err = uploaderutil.IgnoreExcludeForRawBlock(uploaderCfg, log.WithField("source", source))
+		if err != nil {
+			return nil, false, err
+		}
+		sourceEntry, err = localBlockEntryFunc(source)
 		if err != nil {
 			return nil, false, errors.Wrap(err, "unable to get local block device entry")
 		}
