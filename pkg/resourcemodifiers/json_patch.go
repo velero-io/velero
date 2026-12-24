@@ -1,6 +1,7 @@
 package resourcemodifiers
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -19,10 +20,17 @@ type JSONPatch struct {
 }
 
 func (p *JSONPatch) ToString() string {
-	if addQuotes(&p.Value) {
-		return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": "%s"}`, p.Operation, p.From, p.Path, p.Value)
+	value := p.Value
+	if addQuotes(&value) {
+		value = `"` + value + `"`
+		// Quotes, backslashes or newlines can make this an invalid JSON string,
+		// for example when the value is a config file. Encode the value as it is then.
+		if !json.Valid([]byte(value)) {
+			encoded, _ := json.Marshal(p.Value) // marshaling a string cannot fail
+			value = string(encoded)
+		}
 	}
-	return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": %s}`, p.Operation, p.From, p.Path, p.Value)
+	return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": %s}`, p.Operation, p.From, p.Path, value)
 }
 
 func addQuotes(value *string) bool {
@@ -48,8 +56,9 @@ func addQuotes(value *string) bool {
 	if strings.HasPrefix(*value, "{") || strings.HasPrefix(*value, "[") {
 		return false
 	}
-	// if value is a number, then don't add quotes
-	if _, err := strconv.ParseFloat(*value, 64); err == nil {
+	// if value is a number, then don't add quotes.
+	// ParseFloat also accepts "0755", "+5" or "NaN", which are not JSON numbers.
+	if _, err := strconv.ParseFloat(*value, 64); err == nil && json.Valid([]byte(*value)) {
 		return false
 	}
 	return true
