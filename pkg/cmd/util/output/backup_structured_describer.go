@@ -34,6 +34,7 @@ import (
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/cmd/util/cacert"
 	"github.com/velero-io/velero/pkg/cmd/util/downloadrequest"
+	"github.com/velero-io/velero/pkg/util/collections"
 	"github.com/velero-io/velero/pkg/util/results"
 )
 
@@ -91,6 +92,16 @@ func DescribeBackupInSF(
 	}, outputFormat)
 }
 
+// hasScopedResourceFilters returns true if the backup uses the cluster-scoped or
+// namespace-scoped resource filters. They cannot be combined with the old filters.
+func hasScopedResourceFilters(spec velerov1api.BackupSpec) bool {
+	return !collections.UseOldResourceFilters(spec) &&
+		(len(spec.IncludedClusterScopedResources) > 0 ||
+			len(spec.ExcludedClusterScopedResources) > 0 ||
+			len(spec.IncludedNamespaceScopedResources) > 0 ||
+			len(spec.ExcludedNamespaceScopedResources) > 0)
+}
+
 // DescribeBackupSpecInSF describes a backup spec in structured format.
 func DescribeBackupSpecInSF(d *StructuredDescriber, spec velerov1api.BackupSpec) {
 	backupSpecInfo := make(map[string]any)
@@ -104,9 +115,16 @@ func DescribeBackupSpecInSF(d *StructuredDescriber, spec velerov1api.BackupSpec)
 
 	// describe resources
 	resourcesInfo := make(map[string]string)
-	resourcesInfo["included"] = JoinStringWithFallback(spec.IncludedResources, "*")
-	resourcesInfo["excluded"] = JoinStringWithFallback(spec.ExcludedResources, emptyDisplay)
-	resourcesInfo["clusterScoped"] = BoolPointerString(spec.IncludeClusterResources, "excluded", "included", "auto")
+	if hasScopedResourceFilters(spec) {
+		resourcesInfo["includedClusterScoped"] = JoinStringWithFallback(spec.IncludedClusterScopedResources, emptyDisplay)
+		resourcesInfo["excludedClusterScoped"] = JoinStringWithFallback(spec.ExcludedClusterScopedResources, emptyDisplay)
+		resourcesInfo["includedNamespaceScoped"] = JoinStringWithFallback(spec.IncludedNamespaceScopedResources, "*")
+		resourcesInfo["excludedNamespaceScoped"] = JoinStringWithFallback(spec.ExcludedNamespaceScopedResources, emptyDisplay)
+	} else {
+		resourcesInfo["included"] = JoinStringWithFallback(spec.IncludedResources, "*")
+		resourcesInfo["excluded"] = JoinStringWithFallback(spec.ExcludedResources, emptyDisplay)
+		resourcesInfo["clusterScoped"] = BoolPointerString(spec.IncludeClusterResources, "excluded", "included", "auto")
+	}
 	backupSpecInfo["resources"] = resourcesInfo
 
 	// describe label selector
@@ -115,6 +133,15 @@ func DescribeBackupSpecInSF(d *StructuredDescriber, spec velerov1api.BackupSpec)
 		s = metav1.FormatLabelSelector(spec.LabelSelector)
 	}
 	backupSpecInfo["labelSelector"] = s
+
+	// describe or label selectors
+	if len(spec.OrLabelSelectors) > 0 {
+		orLabelSelectors := make([]string, 0, len(spec.OrLabelSelectors))
+		for _, v := range spec.OrLabelSelectors {
+			orLabelSelectors = append(orLabelSelectors, metav1.FormatLabelSelector(v))
+		}
+		backupSpecInfo["orLabelSelectors"] = strings.Join(orLabelSelectors, " or ")
+	}
 
 	// describe storage location
 	backupSpecInfo["storageLocation"] = spec.StorageLocation

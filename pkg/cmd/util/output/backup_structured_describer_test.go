@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1api "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
 	"github.com/velero-io/velero/internal/volume"
@@ -221,6 +222,66 @@ func TestDescribeBackupInSF(t *testing.T) {
 	}
 	DescribeBackupSpecInSF(sd, backupBuilder2.Result().Spec)
 	assert.True(t, reflect.DeepEqual(sd.output, expect2))
+}
+
+func TestDescribeBackupSpecInSFFilters(t *testing.T) {
+	tests := []struct {
+		name                     string
+		backup                   *velerov1api.Backup
+		expectedResources        map[string]string
+		expectedOrLabelSelectors any
+	}{
+		{
+			name:   "no filters",
+			backup: builder.ForBackup("test-ns", "test-backup").Result(),
+			expectedResources: map[string]string{
+				"included":      "*",
+				"excluded":      emptyDisplay,
+				"clusterScoped": "auto",
+			},
+		},
+		{
+			name: "namespace-scoped filter",
+			backup: builder.ForBackup("test-ns", "test-backup").
+				IncludedNamespaceScopedResources("deployments.apps", "configmaps").Result(),
+			expectedResources: map[string]string{
+				"includedClusterScoped":   emptyDisplay,
+				"excludedClusterScoped":   emptyDisplay,
+				"includedNamespaceScoped": "deployments.apps, configmaps",
+				"excludedNamespaceScoped": emptyDisplay,
+			},
+		},
+		{
+			name: "cluster-scoped filters and or label selectors",
+			backup: builder.ForBackup("test-ns", "test-backup").
+				IncludedClusterScopedResources("storageclasses").
+				ExcludedClusterScopedResources("persistentvolumes").
+				ExcludedNamespaceScopedResources("secrets").
+				OrLabelSelector([]*metav1.LabelSelector{
+					{MatchLabels: map[string]string{"app": "a"}},
+					{MatchLabels: map[string]string{"app": "b"}},
+				}).Result(),
+			expectedResources: map[string]string{
+				"includedClusterScoped":   "storageclasses",
+				"excludedClusterScoped":   "persistentvolumes",
+				"includedNamespaceScoped": "*",
+				"excludedNamespaceScoped": "secrets",
+			},
+			expectedOrLabelSelectors: "app=a or app=b",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := &StructuredDescriber{output: make(map[string]any), format: ""}
+			DescribeBackupSpecInSF(sd, tc.backup.Spec)
+
+			spec, ok := sd.output["spec"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tc.expectedResources, spec["resources"])
+			assert.Equal(t, tc.expectedOrLabelSelectors, spec["orLabelSelectors"])
+		})
+	}
 }
 
 func TestDescribePodVolumeBackupsInSF(t *testing.T) {
