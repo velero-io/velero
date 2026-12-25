@@ -81,6 +81,7 @@ var (
 		    restored with their corresponding CRD.
 		  - Namespaces go second because all namespaced resources depend on them.
 		  - Storage Classes are needed to create PVs and PVCs correctly.
+		  - VolumeAttributesClasses are needed to provision and modify volumes whose PVCs reference them.
 		  - VolumeSnapshotClasses  are needed to provision volumes using volumesnapshots
 		  - VolumeSnapshotContents are needed as they contain the handle to the volume snapshot in the
 		    storage provider
@@ -115,6 +116,7 @@ var (
 			"customresourcedefinitions",
 			"namespaces",
 			"storageclasses",
+			"volumeattributesclasses.storage.k8s.io",
 			"volumesnapshotclass.snapshot.storage.k8s.io",
 			"volumesnapshotcontents.snapshot.storage.k8s.io",
 			"volumesnapshots.snapshot.storage.k8s.io",
