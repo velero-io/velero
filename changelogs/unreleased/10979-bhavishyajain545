@@ -1,0 +1,1 @@
+Fix panic in backup when listing namespaces fails

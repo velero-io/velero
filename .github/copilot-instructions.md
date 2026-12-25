@@ -81,3 +81,6 @@ branches.
 - Add unit tests for new exported functions in `pkg/`.
 - Do not commit secrets, credentials, or API tokens.
 - Keep PRs focused; prefer small, reviewable changes over large omnibus PRs.
+- Always sign off commits for the DCO check (`git commit -s`). If a PR comment
+  reports missing sign-offs, re-sign its commits with `git rebase --signoff <base>`
+  and force-push with `--force-with-lease`.

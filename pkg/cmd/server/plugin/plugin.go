@@ -95,6 +95,10 @@ func NewCommand(f client.Factory) *cobra.Command {
 					newChangeStorageClassRestoreItemAction(f),
 				).
 				RegisterRestoreItemAction(
+					"velero.io/change-volume-attributes-class",
+					newChangeVolumeAttributesClassRestoreItemAction(f),
+				).
+				RegisterRestoreItemAction(
 					"velero.io/change-image-name",
 					newChangeImageNameRestoreItemAction(f),
 				).
@@ -319,6 +323,21 @@ func newChangeStorageClassRestoreItemAction(f client.Factory) plugincommon.Handl
 			logger,
 			client.CoreV1().ConfigMaps(f.Namespace()),
 			client.StorageV1().StorageClasses(),
+		), nil
+	}
+}
+
+func newChangeVolumeAttributesClassRestoreItemAction(f client.Factory) plugincommon.HandlerInitializer {
+	return func(logger logrus.FieldLogger) (any, error) {
+		client, err := f.KubeClient()
+		if err != nil {
+			return nil, err
+		}
+
+		return ria.NewChangeVolumeAttributesClassAction(
+			logger,
+			client.CoreV1().ConfigMaps(f.Namespace()),
+			client.StorageV1().VolumeAttributesClasses(),
 		), nil
 	}
 }
