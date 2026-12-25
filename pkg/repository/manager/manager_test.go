@@ -40,9 +40,22 @@ type fakeProvider struct {
 	gotConnectCtx context.Context
 	gotForgetCtx  context.Context
 
+	gotPrepareCtx context.Context
+	gotUnlockCtx  context.Context
+
 	connectErr error
 	forgetErr  error
 	forgetErrs []error
+}
+
+func (f *fakeProvider) PrepareRepo(ctx context.Context, _ provider.RepoParam) error {
+	f.gotPrepareCtx = ctx
+	return nil
+}
+
+func (f *fakeProvider) EnsureUnlockRepo(ctx context.Context, _ provider.RepoParam) error {
+	f.gotUnlockCtx = ctx
+	return nil
 }
 
 func (f *fakeProvider) BoostRepoConnect(ctx context.Context, _ provider.RepoParam) error {
@@ -172,4 +185,67 @@ func TestBatchForgetReturnsConnectError(t *testing.T) {
 
 	require.Len(t, errs, 1)
 	require.ErrorContains(t, errs[0], "boom: connection refused")
+}
+
+// bslGetTrackingClient records the context of the BackupStorageLocation Get made by assembleRepoParam.
+type bslGetTrackingClient struct {
+	kbclient.Client
+	gotBSLGetCtx context.Context
+}
+
+func (c *bslGetTrackingClient) Get(ctx context.Context, key kbclient.ObjectKey, obj kbclient.Object, opts ...kbclient.GetOption) error {
+	if _, ok := obj.(*velerov1.BackupStorageLocation); ok {
+		c.gotBSLGetCtx = ctx
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestRepoManagerCallsPropagateCallerContext(t *testing.T) {
+	type ctxKey struct{}
+
+	tests := []struct {
+		name        string
+		call        func(context.Context, *manager) error
+		providerCtx func(*fakeProvider) context.Context
+	}{
+		{
+			name:        "PrepareRepo",
+			call:        func(ctx context.Context, mgr *manager) error { return mgr.PrepareRepo(ctx, newTestRepo()) },
+			providerCtx: func(prd *fakeProvider) context.Context { return prd.gotPrepareCtx },
+		},
+		{
+			name:        "UnlockRepo",
+			call:        func(ctx context.Context, mgr *manager) error { return mgr.UnlockRepo(ctx, newTestRepo()) },
+			providerCtx: func(prd *fakeProvider) context.Context { return prd.gotUnlockCtx },
+		},
+		{
+			name:        "Forget",
+			call:        func(ctx context.Context, mgr *manager) error { return mgr.Forget(ctx, newTestRepo(), "snapshot-1") },
+			providerCtx: func(prd *fakeProvider) context.Context { return prd.gotForgetCtx },
+		},
+		{
+			name: "BatchForget",
+			call: func(ctx context.Context, mgr *manager) error {
+				return errors.Join(mgr.BatchForget(ctx, newTestRepo(), []string{"snapshot-1"})...)
+			},
+			providerCtx: func(prd *fakeProvider) context.Context { return prd.gotForgetCtx },
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			prd := &fakeProvider{}
+			mgr := newTestManager(t, prd)
+			trackingClient := &bslGetTrackingClient{Client: mgr.client}
+			mgr.client = trackingClient
+
+			ctx := context.WithValue(t.Context(), ctxKey{}, "sentinel")
+			require.NoError(t, test.call(ctx, mgr))
+
+			require.NotNil(t, trackingClient.gotBSLGetCtx)
+			assert.Equal(t, "sentinel", trackingClient.gotBSLGetCtx.Value(ctxKey{}), "the BSL lookup should use the caller's context")
+			require.NotNil(t, test.providerCtx(prd))
+			assert.Equal(t, "sentinel", test.providerCtx(prd).Value(ctxKey{}), "the provider call should use the caller's context")
+		})
+	}
 }
