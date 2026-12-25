@@ -88,7 +88,10 @@ func resolveAction(helper discovery.Helper, action velero.Applicable) (resources
 		return nil, nil, nil, err
 	}
 
-	resources = collections.GetResourceIncludesExcludes(helper, resourceSelector.IncludedResources, resourceSelector.ExcludedResources)
+	resources, err = collections.GetResourceIncludesExcludes(helper, resourceSelector.IncludedResources, resourceSelector.ExcludedResources)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	namespaces = collections.NewIncludesExcludes().Includes(resourceSelector.IncludedNamespaces...).Excludes(resourceSelector.ExcludedNamespaces...)
 
 	selector = labels.Everything()

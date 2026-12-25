@@ -91,3 +91,18 @@ func TestActionResolverLabel(t *testing.T) {
 	require.Empty(t, resources.GetExcludes())
 	require.True(t, selector.Matches(checkLabel))
 }
+
+func TestActionResolverExcludeWildcardError(t *testing.T) {
+	discoveryHelper := velerotest.NewFakeDiscoveryHelper(false, map[schema.GroupVersionResource]schema.GroupVersionResource{})
+	action := mockApplicable{
+		selector: velero.ResourceSelector{
+			ExcludedResources: []string{"*"},
+		},
+	}
+
+	resources, namespaces, selector, err := resolveAction(discoveryHelper, action)
+	require.EqualError(t, err, "excludes list cannot contain '*'")
+	require.Nil(t, resources)
+	require.Nil(t, namespaces)
+	require.Nil(t, selector)
+}
