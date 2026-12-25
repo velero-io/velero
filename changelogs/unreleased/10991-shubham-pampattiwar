@@ -1,0 +1,1 @@
+Propagate hostAliases to data mover, pod volume and maintenance pods, and DNS settings to maintenance pods

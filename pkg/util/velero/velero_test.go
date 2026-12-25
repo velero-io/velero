@@ -453,14 +453,7 @@ func TestGetVolumeMountsFromVeleroServer(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got := GetVolumeMountsFromVeleroServer(test.deploy)
-			if len(got) != len(test.want) {
-				t.Errorf("expected volume mounts to have %d elements, got %d", len(test.want), len(got))
-			}
-			for i, want := range test.want {
-				if got[i] != want {
-					t.Errorf("expected volume mount at index %d to be %v, got %v", i, want, got[i])
-				}
-			}
+			assert.Equal(t, test.want, got)
 		})
 	}
 }
@@ -732,6 +725,73 @@ func TestGetImagePullSecretsFromVeleroServer(t *testing.T) {
 			got := GetImagePullSecretsFromVeleroServer(test.deploy)
 
 			require.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestGetNetworkSettingsFromVeleroServer(t *testing.T) {
+	ndots := "2"
+	tests := []struct {
+		name            string
+		deploy          *appsv1api.Deployment
+		wantHostAliases []corev1api.HostAlias
+		wantDNSPolicy   corev1api.DNSPolicy
+		wantDNSConfig   *corev1api.PodDNSConfig
+	}{
+		{
+			name: "no host aliases or DNS settings",
+			deploy: &appsv1api.Deployment{
+				Spec: appsv1api.DeploymentSpec{
+					Template: corev1api.PodTemplateSpec{
+						Spec: corev1api.PodSpec{},
+					},
+				},
+			},
+		},
+		{
+			name: "host aliases and DNS settings",
+			deploy: &appsv1api.Deployment{
+				Spec: appsv1api.DeploymentSpec{
+					Template: corev1api.PodTemplateSpec{
+						Spec: corev1api.PodSpec{
+							HostAliases: []corev1api.HostAlias{
+								{
+									IP:        "10.0.0.10",
+									Hostnames: []string{"s3.example.com", "s3-alt.example.com"},
+								},
+							},
+							DNSPolicy: corev1api.DNSNone,
+							DNSConfig: &corev1api.PodDNSConfig{
+								Nameservers: []string{"172.30.0.10"},
+								Options: []corev1api.PodDNSConfigOption{
+									{Name: "ndots", Value: &ndots},
+								},
+							},
+						},
+					},
+				},
+			},
+			wantHostAliases: []corev1api.HostAlias{
+				{
+					IP:        "10.0.0.10",
+					Hostnames: []string{"s3.example.com", "s3-alt.example.com"},
+				},
+			},
+			wantDNSPolicy: corev1api.DNSNone,
+			wantDNSConfig: &corev1api.PodDNSConfig{
+				Nameservers: []string{"172.30.0.10"},
+				Options: []corev1api.PodDNSConfigOption{
+					{Name: "ndots", Value: &ndots},
+				},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.wantHostAliases, GetHostAliasesFromVeleroServer(test.deploy))
+			require.Equal(t, test.wantDNSPolicy, GetDNSPolicyFromVeleroServer(test.deploy))
+			require.Equal(t, test.wantDNSConfig, GetDNSConfigFromVeleroServer(test.deploy))
 		})
 	}
 }
