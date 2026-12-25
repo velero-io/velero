@@ -1,0 +1,1 @@
+Delete the snapshots of VolumeGroupSnapshot members of data mover backups from the storage and the cluster when the backup finishes
