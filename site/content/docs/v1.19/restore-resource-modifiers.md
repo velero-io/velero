@@ -8,19 +8,21 @@ Velero provides a generic ability to modify the resources during restore by spec
 
 **Creating resource Modifiers**
 
-Below is the two-step of using resource modifiers to modify the resources during restore.
-1. Creating resource modifiers configmap
+1. Save one of the resource modifier examples below as `resource-modifiers.yaml`. Create a ConfigMap in the Velero installation namespace.
 
-   You need to create one configmap in Velero install namespace from a YAML file that defined resource modifiers. The creating command would be like the below:
    ```bash
-   kubectl create cm <configmap-name> --from-file <yaml-file> -n velero
+   kubectl -n velero create configmap restore-modifiers --from-file=resource-modifiers.yaml
    ```
-2. Creating a restore reference to the defined resource policies
 
-   You can create a restore with the flag `--resource-modifier-configmap`, which will apply the defined resource modifiers to the current restore. The creating command would be like the below:
+2. Create a restore that references the ConfigMap and an existing backup. Replace `my-backup` with the name of a completed backup that contains the resources you want to modify.
+
    ```bash
-   velero restore create --resource-modifier-configmap <configmap-name>
+   velero -n velero restore create my-restore --from-backup my-backup \
+     --resource-modifier-configmap restore-modifiers --wait
+   velero -n velero restore describe my-restore
    ```
+
+   Check the restore result and inspect the restored resources in their destination namespace to confirm that the expected changes were applied. If Velero is installed in a different namespace, use that namespace for the ConfigMap and both Velero commands.
 
 **YAML template**
 
@@ -102,9 +104,12 @@ resourceModifierRules:
 
 **Note:** 
 - The design and approach is inspired from [kubectl patch command](https://github.com/kubernetes/kubectl/blob/0a61782351a027411b8b45b1443ec3dceddef421/pkg/cmd/patch/patch.go#L102C2-L104C1)
--  Update a container's image using a json patch with positional arrays
-kubectl patch pod valid-pod -type='json' -p='[{"op": "replace", "path": "/spec/containers/0/image", "value":"new image"}]'
-- Before creating the resource modifier yaml, you can try it out using kubectl patch command. The same commands should work as it is.
+- You can try a JSON Patch against an existing Pod to see the updated manifest before adding it to a resource modifier.
+
+  ```bash
+  kubectl patch pod valid-pod --type=json --dry-run=server -o yaml \
+    --patch='[{"op":"replace","path":"/spec/containers/0/image","value":"nginx:1.27"}]'
+  ```
 
 #### JSON Merge Patch
 You can modify a resource using JSON Merge Patch
@@ -165,7 +170,7 @@ Example of matches in conditions
 version: v1
 resourceModifierRules:
 - conditions:
-    groupResource: persistentvolumeclaims.storage.k8s.io
+    groupResource: persistentvolumeclaims
     matches:
     - path: "/spec/storageClassName"
       value: "premium"
@@ -179,7 +184,7 @@ resourceModifierRules:
         }
       }
 ```
-- The above configmap will apply the Merge Patch to all the PVCs in all namespaces with storageClassName premium and remove the annotation `foo` from the PVCs.
+- This rule removes the `foo` annotation from restored PVCs whose `spec.storageClassName` is `premium`. PVCs use the core API group, so the resource name is `persistentvolumeclaims`. After the restore, inspect a matching PVC in the destination namespace and check that `foo` is absent from `metadata.annotations`.
 - You can specify multiple rules in the `matches` list. The patch will be applied only if all the matches are satisfied.
 
 ### Wildcard Support for GroupResource
