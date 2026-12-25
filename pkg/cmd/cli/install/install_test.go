@@ -357,3 +357,66 @@ func TestExcludeNamespaceFromBackupFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateFlagErrorMessages(t *testing.T) {
+	// Options that pass every check before the ones under test:
+	// no default backup location and no volume snapshots skip the provider, bucket and plugins checks.
+	baseOptions := func() *Options {
+		o := NewInstallOptions()
+		o.NoDefaultBackupLocation = true
+		o.UseVolumeSnapshots = false
+		o.NoSecret = true
+		return o
+	}
+
+	tests := []struct {
+		name    string
+		setup   func(o *Options)
+		wantErr string
+	}{
+		{
+			name:    "bucket name starting with a dash",
+			setup:   func(o *Options) { o.BucketName = "-bucket" },
+			wantErr: "bucket names cannot begin with a dash. Bucket name was: -bucket",
+		},
+		{
+			name:    "bucket with no default backup location",
+			setup:   func(o *Options) { o.BucketName = "bucket" },
+			wantErr: "cannot use both --bucket and --no-default-backup-location at the same time",
+		},
+		{
+			name:    "prefix with no default backup location",
+			setup:   func(o *Options) { o.Prefix = "prefix" },
+			wantErr: "cannot use both --prefix and --no-default-backup-location at the same time",
+		},
+		{
+			name:    "backup location config with no default backup location",
+			setup:   func(o *Options) { require.NoError(t, o.BackupStorageConfig.Set("region=us-east-1")) },
+			wantErr: "cannot use both --backup-location-config and --no-default-backup-location at the same time",
+		},
+		{
+			name:    "neither secret file nor no-secret",
+			setup:   func(o *Options) { o.NoSecret = false },
+			wantErr: "one of --secret-file or --no-secret is required",
+		},
+		{
+			name:    "both secret file and no-secret",
+			setup:   func(o *Options) { o.SecretFile = "/tmp/secret" },
+			wantErr: "cannot use both --secret-file and --no-secret",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := baseOptions()
+			tc.setup(o)
+
+			c := makeValidateCmd()
+			c.SetContext(t.Context())
+
+			// These checks run before Validate uses the factory, so none is needed.
+			err := o.Validate(c, []string{}, nil)
+			require.EqualError(t, err, tc.wantErr)
+		})
+	}
+}
