@@ -23,6 +23,8 @@ We will update the public Slack channel's topic to indicate that you are the poi
 - `#velero-users` and `#velero-dev` public Slack channels in Kubernetes org
 - [all Velero-related repos][0] in GitHub (`velero`, `velero-plugin-for-[aws|gcp|microsoft-azure]`)
 
+This does not include the vSphere plugin or the community plugins. To find out where to get help with them, see [Providers][1].
+
 ### GitHub issue flow
 
 Generally speaking, new GitHub issues will fall into one of several categories. We use the following process for each:
@@ -41,3 +43,4 @@ Generally speaking, new GitHub issues will fall into one of several categories. 
     - If the reporter becomes unresponsive after multiple pings, close out the issue due to inactivity and comment that the user can always reach out again as needed
 
 [0]: https://github.com/velero-io?q=velero&type=&language=
+[1]: supported-providers.md
