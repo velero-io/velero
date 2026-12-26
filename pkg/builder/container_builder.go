@@ -67,9 +67,10 @@ func getName(image string, existingContainers []corev1api.Container) string {
 	}
 
 	start := 0
-	if slashCount > 1 || slashIndex == 0 {
+	if slashCount > 1 || slashIndex == 0 || (slashIndex > 0 && strings.Contains(image[:slashIndex], ":")) {
 		// always start after the first slash when there is a registry name
-		// or if the string starts with a slash.
+		// or if the string starts with a slash. A first component with a
+		// port ("localhost:5000/my-image") is always a registry name.
 		start = slashIndex + 1
 	}
 
@@ -81,8 +82,9 @@ func getName(image string, existingContainers []corev1api.Container) string {
 	if atIndex > 0 {
 		end = atIndex
 	} else {
+		// a colon before the last slash belongs to the registry port, not to a tag
 		colonIndex := strings.LastIndex(image, ":")
-		if colonIndex > 0 {
+		if colonIndex > 0 && colonIndex > strings.LastIndex(image, "/") {
 			end = colonIndex
 		}
 	}
