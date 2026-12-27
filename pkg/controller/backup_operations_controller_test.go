@@ -62,6 +62,7 @@ func mockBackupOperationsReconciler(fakeClient kbclient.Client, fakeClock *testc
 		NewFakeSingleObjectBackupStoreGetter(backupStore),
 		metrics.NewServerMetrics(),
 		itemoperationmap.NewBackupItemOperationsMap(),
+		NewBackupTracker(),
 	)
 	abor.clock = fakeClock
 	return abor
@@ -344,6 +345,93 @@ func TestWrapErrMsg(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			got := wrapErrMsg(test.inputErr, test.plugin)
 			assert.Equal(t, test.expect, got)
+		})
+	}
+}
+
+func TestBackupOperationsReconcileUpdatesTracker(t *testing.T) {
+	fakeClock := testclocks.NewFakeClock(time.Now())
+	metav1Now := metav1.NewTime(fakeClock.Now())
+
+	waitingBackup := func(name string) *velerov1api.Backup {
+		return builder.ForBackup(velerov1api.DefaultNamespace, name).
+			StorageLocation("default").
+			ItemOperationTimeout(60 * time.Minute).
+			ObjectMeta(builder.WithUID(name)).
+			Phase(velerov1api.BackupPhaseWaitingForPluginOperations).Result()
+	}
+
+	tests := []struct {
+		name           string
+		backup         *velerov1api.Backup
+		backupLocation *velerov1api.BackupStorageLocation
+		alreadyTracked bool
+		expectTracked  bool
+	}{
+		{
+			name:           "backup that was tracked before a restart is tracked again",
+			backup:         waitingBackup("backup-tracker-1"),
+			backupLocation: builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "default").Result(),
+			expectTracked:  true,
+		},
+		{
+			name:           "backup whose storage location is missing is no longer tracked",
+			backup:         waitingBackup("backup-tracker-2"),
+			alreadyTracked: true,
+			expectTracked:  false,
+		},
+		{
+			name:   "backup whose storage location is read-only is no longer tracked",
+			backup: waitingBackup("backup-tracker-3"),
+			backupLocation: builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "default").
+				AccessMode(velerov1api.BackupStorageLocationAccessModeReadOnly).Result(),
+			alreadyTracked: true,
+			expectTracked:  false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			initObjs := []runtime.Object{test.backup}
+			if test.backupLocation != nil {
+				initObjs = append(initObjs, test.backupLocation)
+			}
+			fakeClient := velerotest.NewFakeControllerRuntimeClient(t, initObjs...)
+			reconciler := mockBackupOperationsReconciler(fakeClient, fakeClock, defaultBackupOperationsFrequency)
+			tracker := NewBackupTracker()
+			reconciler.backupTracker = tracker
+			if test.alreadyTracked {
+				tracker.AddPostProcessing(test.backup.Namespace, test.backup.Name)
+			}
+
+			operation := &itemoperation.BackupOperation{
+				Spec: itemoperation.BackupOperationSpec{
+					BackupName:       test.backup.Name,
+					BackupUID:        string(test.backup.UID),
+					BackupItemAction: test.backup.Name,
+					ResourceIdentifier: velero.ResourceIdentifier{
+						GroupResource: kuberesource.Pods,
+						Namespace:     "ns-1",
+						Name:          "pod-1",
+					},
+					OperationID: test.backup.Name,
+				},
+				Status: itemoperation.OperationStatus{
+					Phase:   itemoperation.OperationPhaseNew,
+					Created: &metav1Now,
+				},
+			}
+			pluginManager.On("CleanupClients").Return(nil)
+			backupStore.On("GetBackupItemOperations", test.backup.Name).Return([]*itemoperation.BackupOperation{operation}, nil)
+			backupStore.On("PutBackupItemOperations", mock.Anything, mock.Anything).Return(nil)
+			backupStore.On("PutBackupMetadata", mock.Anything, mock.Anything).Return(nil)
+			bia.On("Name").Return("test")
+			bia.On("Progress", operation.Spec.OperationID, mock.Anything).Return(velero.OperationProgress{}, nil)
+			pluginManager.On("GetBackupItemActionV2", operation.Spec.BackupItemAction).Return(bia, nil)
+
+			_, _ = reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: test.backup.Namespace, Name: test.backup.Name}})
+
+			assert.Equal(t, test.expectTracked, tracker.Contains(test.backup.Namespace, test.backup.Name))
 		})
 	}
 }

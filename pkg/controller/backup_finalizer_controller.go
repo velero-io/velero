@@ -121,6 +121,9 @@ func (r *backupFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	switch backup.Status.Phase {
 	case velerov1api.BackupPhaseCompleted, velerov1api.BackupPhasePartiallyFailed, velerov1api.BackupPhaseFailed:
+		// A backup can reach a terminal phase without passing through this
+		// controller's finalizing path, so make sure it is no longer tracked.
+		r.backupTracker.Delete(backup.Namespace, backup.Name)
 		// Terminal status is persisted only after the finalized archive has been
 		// uploaded. Run group cleanup on this subsequent reconciliation so a
 		// cleanup failure/restart retries deletion, not archive generation using
@@ -140,6 +143,8 @@ func (r *backupFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	case velerov1api.BackupPhaseFinalizing, velerov1api.BackupPhaseFinalizingPartiallyFailed:
 		// only process backups finalizing after  plugin operations are complete
+		// Record it in case the tracker was emptied by a restart.
+		r.backupTracker.AddPostProcessing(backup.Namespace, backup.Name)
 	default:
 		log.Debug("Backup is not awaiting finalizing, skipping")
 		return ctrl.Result{}, nil
