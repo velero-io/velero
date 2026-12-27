@@ -126,7 +126,7 @@ func EnsureNamespaceExistsAndIsReady(ctx context.Context, namespace *corev1api.N
 		if ctx.Err() != nil {
 			return false, nsCreated, ctx.Err()
 		}
-		if terminatingNamespace {
+		if terminatingNamespace && errors.Is(err, context.DeadlineExceeded) {
 			// If the namespace is marked for deletion, and we timed out, adding it in tracker
 			resourceDeletionStatusTracker.Add(namespace.Kind, namespace.Name, namespace.Name)
 			return false, nsCreated, errors.Wrapf(err, "timed out waiting for terminating namespace %s to disappear before restoring", namespace.Name)
