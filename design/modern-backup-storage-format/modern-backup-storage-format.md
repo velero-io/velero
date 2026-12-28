@@ -669,7 +669,7 @@ Below diagram shows the overall workflow:
 │           │                    │                       │ Seal DEK_repo         │                         │                          │           │
 │           │                    │ Update request status │                       │                         │                          │           │
 │           │                    ◄───────────────────────│                       │                         │                          │           │
-│           │                    │                                  Read request status and BSL status                                │           │
+│           │                    │                                          Read request status            │                          │
 │           │                    ◄────────────────────────────────────────────────────────────────────────────────────────────────────│           │
 │           │                    │                                Request status with encrypted DEK_repo                              │           │
 │           │                    │───────────────────────────────────────────────────────────────────────────────────────────────────►            │
@@ -681,10 +681,6 @@ Below diagram shows the overall workflow:
 │           │                    │ GC on Pod deletion    │                       │                         │                          │           │
 └─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
-
-BSL status is probed in two steps. Failure of the check will trigger retries so won't fail the tasks:
-- At the beginning of the controllers reconciling a data mover CR, if the BSL is not in `available` state, the reconcile aborts and the next reconcile will retry
-- At the beginning of the data mover pods retrieving `DEK_repo` to connect to the backup repository, if the BSL is not in `available` state, the data mover execution will wait and retry until timeout
 
 ### Password Rotation
 
