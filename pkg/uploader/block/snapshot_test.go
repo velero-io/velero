@@ -601,17 +601,19 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "no tag from parent snapshot snap-notags",
+			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-notags"},
 		},
 		{
 			name:           "parent snapshot missing ChangeID tag — falls back to full",
 			parentSnapshot: "snap-nocid",
 			setupMocks: func(repo *udmrepomocks.BackupRepo) {
 				repo.On("GetSnapshot", mock.Anything, udmrepo.ID("snap-nocid")).
-					Return(udmrepo.Snapshot{ID: "snap-nocid", Tags: map[string]string{uploader.CBTVolumeIDTag: volumeID}}, nil)
+					Return(udmrepo.Snapshot{ID: "snap-nocid", Tags: map[string]string{uploader.CBTVolumeIDTag: volumeID, uploader.CBTSnapshotHandleTag: "handle-nocid"}}, nil)
 			},
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "no ChangeID tag from parent snapshot snap-nocid",
+			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-nocid", SourceSnapshotHandle: "handle-nocid"},
 		},
 		{
 			name:           "parent snapshot missing VolumeID tag — falls back to full",
@@ -623,6 +625,7 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "no VolumeID tag from parent snapshot snap-novid",
+			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-novid", SourceSnapshotID: "cid"},
 		},
 		{
 			name:           "parent snapshot VolumeID mismatch — falls back to full",
@@ -637,6 +640,7 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "volumeID different-vol from parent snapshot snap-vidmismatch is not expected as vol-123",
+			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-vidmismatch", SourceSnapshotID: "cid"},
 		},
 		{
 			name:           "loadObjectFromSnapshot fails — falls back to full",
@@ -650,6 +654,7 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "error loading object from parent snapshot snap-valid",
+			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-valid", SourceSnapshotID: "cid-abc"},
 		},
 		{
 			name:           "valid parent snapshot — returns parent info",

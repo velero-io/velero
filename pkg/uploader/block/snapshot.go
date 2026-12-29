@@ -201,25 +201,32 @@ func getParentBackupInfo(ctx context.Context, rep udmrepo.BackupRepo, forceFull 
 		previous = &snap
 	}
 
+	// The details of the parent are returned even when the parent cannot be used for an incremental backup
+	parent := uploader.ParentSnapshotInfo{
+		RepoSnapshotID:       string(previous.ID),
+		SourceSnapshotID:     previous.Tags[uploader.CBTChangeIDTag],
+		SourceSnapshotHandle: previous.Tags[uploader.CBTSnapshotHandleTag],
+	}
+
 	if previous.Tags == nil {
-		return parentBackupInfo{}, errors.Errorf("no tag from parent snapshot %s", previous.ID)
+		return parentBackupInfo{parent: parent}, errors.Errorf("no tag from parent snapshot %s", previous.ID)
 	}
 
 	if previous.Tags[uploader.CBTChangeIDTag] == "" {
-		return parentBackupInfo{}, errors.Errorf("no ChangeID tag from parent snapshot %s", previous.ID)
+		return parentBackupInfo{parent: parent}, errors.Errorf("no ChangeID tag from parent snapshot %s", previous.ID)
 	}
 
 	if previous.Tags[uploader.CBTVolumeIDTag] == "" {
-		return parentBackupInfo{}, errors.Errorf("no VolumeID tag from parent snapshot %s", previous.ID)
+		return parentBackupInfo{parent: parent}, errors.Errorf("no VolumeID tag from parent snapshot %s", previous.ID)
 	}
 
 	if previous.Tags[uploader.CBTVolumeIDTag] != volumeID {
-		return parentBackupInfo{}, errors.Errorf("volumeID %s from parent snapshot %s is not expected as %s", previous.Tags[uploader.CBTVolumeIDTag], previous.ID, volumeID)
+		return parentBackupInfo{parent: parent}, errors.Errorf("volumeID %s from parent snapshot %s is not expected as %s", previous.Tags[uploader.CBTVolumeIDTag], previous.ID, volumeID)
 	}
 
 	obj, err := loadObjectFromSnapshot(ctx, rep, previous)
 	if err != nil {
-		return parentBackupInfo{}, errors.Wrapf(err, "error loading object from parent snapshot %s", previous.ID)
+		return parentBackupInfo{parent: parent}, errors.Wrapf(err, "error loading object from parent snapshot %s", previous.ID)
 	}
 
 	log.Infof("Using parent snapshot %s, start time %v, end time %v, description %s", previous.ID, previous.StartTime, previous.EndTime, previous.Description)
@@ -228,11 +235,7 @@ func getParentBackupInfo(ctx context.Context, rep udmrepo.BackupRepo, forceFull 
 		parentObject: obj,
 		changeID:     previous.Tags[uploader.CBTChangeIDTag],
 		volumeID:     previous.Tags[uploader.CBTVolumeIDTag],
-		parent: uploader.ParentSnapshotInfo{
-			RepoSnapshotID:       string(previous.ID),
-			SourceSnapshotID:     previous.Tags[uploader.CBTChangeIDTag],
-			SourceSnapshotHandle: previous.Tags[uploader.CBTSnapshotHandleTag],
-		},
+		parent:       parent,
 	}, nil
 }
 
