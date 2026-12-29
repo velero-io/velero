@@ -28,6 +28,7 @@ import (
 	corev1api "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 	fcache "k8s.io/client-go/tools/cache/testing"
 
@@ -36,9 +37,23 @@ import (
 	"github.com/velero-io/velero/pkg/builder"
 )
 
+// podSource is the source of one pod. watched is true once a watch has started.
+type podSource struct {
+	*fcache.FakeControllerSource
+	watched atomic.Bool
+}
+
+func (s *podSource) Watch(options metav1.ListOptions) (watch.Interface, error) {
+	w, err := s.FakeControllerSource.Watch(options)
+	if err == nil {
+		s.watched.Store(true)
+	}
+	return w, err
+}
+
 // podSources serves each pod from its own source, so that a test can change
 // one pod without the hooks of the other pod noticing.
-type podSources map[string]*fcache.FakeControllerSource
+type podSources map[string]*podSource
 
 func (s podSources) NewListWatch(_ string, selector fields.Selector) cache.ListerWatcher {
 	name, _ := selector.RequiresExactMatch("metadata.name")
@@ -81,22 +96,27 @@ func TestRestoreExecHookFailureInAnotherPod(t *testing.T) {
 		return h
 	}
 
-	start := func(source *fcache.FakeControllerSource, pod *corev1api.Pod) {
+	start := func(_ *testing.T, source *podSource, pod *corev1api.Pod) {
 		pod.Status.ContainerStatuses[0].State = corev1api.ContainerState{Running: &corev1api.ContainerStateRunning{}}
 		source.Modify(pod)
 	}
-	remove := func(source *fcache.FakeControllerSource, pod *corev1api.Pod) { source.Delete(pod) }
-	complete := func(source *fcache.FakeControllerSource, pod *corev1api.Pod) {
+	remove := func(t *testing.T, source *podSource, pod *corev1api.Pod) {
+		t.Helper()
+		// The deletion is only noticed if the pod is already being watched.
+		require.Eventually(t, source.watched.Load, 5*time.Second, 5*time.Millisecond)
+		source.Delete(pod)
+	}
+	complete := func(_ *testing.T, source *podSource, pod *corev1api.Pod) {
 		pod.Status.Phase = corev1api.PodSucceeded
 		source.Modify(pod)
 	}
-	neverStart := func(*fcache.FakeControllerSource, *corev1api.Pod) {}
+	neverStart := func(*testing.T, *podSource, *corev1api.Pod) {}
 
 	tests := []struct {
 		name string
 		// hooks are the hooks of pod-a, and changePodA is what happens to it.
 		hooks      []velerov1api.RestoreResourceHook
-		changePodA func(*fcache.FakeControllerSource, *corev1api.Pod)
+		changePodA func(*testing.T, *podSource, *corev1api.Pod)
 		wantFailed int
 		wantPodB   bool
 	}{
@@ -129,7 +149,10 @@ func TestRestoreExecHookFailureInAnotherPod(t *testing.T) {
 			// pod-b has a hook of its own, which replaces the hooks of the restore.
 			podB.Annotations = map[string]string{"post.hook.restore.velero.io/command": "ok"}
 
-			sources := podSources{"pod-a": fcache.NewFakeControllerSource(), "pod-b": fcache.NewFakeControllerSource()}
+			sources := podSources{
+				"pod-a": {FakeControllerSource: fcache.NewFakeControllerSource()},
+				"pod-b": {FakeControllerSource: fcache.NewFakeControllerSource()},
+			}
 			executor := &fakeHookExecutor{}
 			tracker := hook.NewMultiHookTracker()
 			hwe, err := newHooksWaitExecutor(restore, &hook.DefaultWaitExecHookHandler{ListWatchFactory: sources, PodCommandExecutor: executor})
@@ -142,10 +165,8 @@ func TestRestoreExecHookFailureInAnotherPod(t *testing.T) {
 				require.NoError(t, err)
 				hwe.exec(hooks, pod, tracker, restore.Name)
 			}
-			// Let both watches see the pods, so that a deletion is noticed.
-			time.Sleep(20 * time.Millisecond)
 
-			tc.changePodA(sources["pod-a"], podA.DeepCopy())
+			tc.changePodA(t, sources["pod-a"], podA.DeepCopy())
 			require.Eventually(t, func() bool {
 				_, failed := tracker.Stat(restore.Name)
 				return failed >= tc.wantFailed
@@ -158,7 +179,7 @@ func TestRestoreExecHookFailureInAnotherPod(t *testing.T) {
 				require.Eventually(t, canceled, 5*time.Second, 5*time.Millisecond, "hooks of other pods were not canceled")
 			}
 
-			start(sources["pod-b"], podB.DeepCopy())
+			start(t, sources["pod-b"], podB.DeepCopy())
 			require.Eventually(t, func() bool { return tracker.IsComplete(restore.Name) }, 5*time.Second, 5*time.Millisecond)
 			assert.Equal(t, tc.wantPodB, executor.ranInPodB.Load())
 		})
