@@ -1,0 +1,1 @@
+Record the CSI snapshot handle, deletion secret and managed-by value in DataUpload spec.csiSnapshot
