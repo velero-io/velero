@@ -234,6 +234,7 @@ func CollectPodLogs(ctx context.Context, podGetter corev1client.CoreV1Interface,
 	if input, err := podLogReaderGetter(ctx, podGetter, pod, namespace, logOptions); err != nil {
 		logIndicator = fmt.Sprintf("No present log retrieved, err: %v\n", err)
 	} else {
+		defer input.Close()
 		if _, err := io.Copy(output, input); err != nil {
 			return errors.Wrap(err, "error to copy input")
 		}
