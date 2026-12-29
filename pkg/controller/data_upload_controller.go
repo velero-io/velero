@@ -493,18 +493,15 @@ func (r *DataUploadReconciler) OnDataUploadCompleted(ctx context.Context, namesp
 		return
 	}
 
-	// cleans up any objects generated during the snapshot expose
-	ep, ok := r.snapshotExposerList[du.Spec.SnapshotType]
-	if !ok {
-		log.WithError(fmt.Errorf("%v type of snapshot exposer is not exist", du.Spec.SnapshotType)).
-			Warn("Failed to clean up resources on completion")
-	} else {
-		var volumeSnapshotName string
-		if du.Spec.SnapshotType == velerov2alpha1api.SnapshotTypeCSI { // Other exposer should have another condition
-			volumeSnapshotName = du.Spec.CSISnapshot.VolumeSnapshot
-		}
-		ep.CleanUp(ctx, getOwnerObject(&du), volumeSnapshotName, du.Spec.SourceNamespace)
+	// With base snapshot retention, Completed and the record are written
+	// first, in one update, and the cleanup follows.
+	if shouldRetainSnapshot(&du) {
+		r.completeWithRetention(ctx, &du, result, log)
+		return
 	}
+
+	// cleans up any objects generated during the snapshot expose
+	r.cleanUpExposure(ctx, &du, log)
 
 	// Update status to Completed with path & snapshot ID.
 	if err := UpdateDataUploadWithRetry(ctx, r.client, types.NamespacedName{Namespace: du.Namespace, Name: du.Name}, log, func(du *velerov2alpha1api.DataUpload) bool {
@@ -512,19 +509,7 @@ func (r *DataUploadReconciler) OnDataUploadCompleted(ctx context.Context, namesp
 			return false
 		}
 
-		du.Status.Path = result.Backup.Source.ByPath
-		du.Status.Phase = velerov2alpha1api.DataUploadPhaseCompleted
-		du.Status.SnapshotID = result.Backup.SnapshotID
-		du.Status.IncrementalBytes = result.Backup.IncrementalBytes
-		du.Status.SourceSize = result.Backup.SourceSize
-		du.Status.FallbackFull = result.Backup.FallbackFull
-
-		du.Status.CompletionTimestamp = &metav1.Time{Time: r.Clock.Now()}
-		if result.Backup.EmptySnapshot {
-			du.Status.Message = "volume was empty so no data was upload"
-		}
-
-		delete(du.Labels, exposer.ExposeOnGoingLabel)
+		r.setDataUploadCompleted(du, result)
 
 		return true
 	}); err != nil {
@@ -533,6 +518,38 @@ func (r *DataUploadReconciler) OnDataUploadCompleted(ctx context.Context, namesp
 		log.Info("Data upload completed")
 		r.metrics.RegisterDataUploadSuccess(r.nodeName)
 	}
+}
+
+// cleanUpExposure cleans up the objects generated during the snapshot expose.
+func (r *DataUploadReconciler) cleanUpExposure(ctx context.Context, du *velerov2alpha1api.DataUpload, log logrus.FieldLogger) {
+	ep, ok := r.snapshotExposerList[du.Spec.SnapshotType]
+	if !ok {
+		log.WithError(fmt.Errorf("%v type of snapshot exposer is not exist", du.Spec.SnapshotType)).
+			Warn("Failed to clean up resources on completion")
+		return
+	}
+	var volumeSnapshotName string
+	if du.Spec.SnapshotType == velerov2alpha1api.SnapshotTypeCSI { // Other exposer should have another condition
+		volumeSnapshotName = du.Spec.CSISnapshot.VolumeSnapshot
+	}
+	ep.CleanUp(ctx, getOwnerObject(du), volumeSnapshotName, du.Spec.SourceNamespace)
+}
+
+// setDataUploadCompleted sets the Completed status with path & snapshot ID.
+func (r *DataUploadReconciler) setDataUploadCompleted(du *velerov2alpha1api.DataUpload, result datapath.Result) {
+	du.Status.Path = result.Backup.Source.ByPath
+	du.Status.Phase = velerov2alpha1api.DataUploadPhaseCompleted
+	du.Status.SnapshotID = result.Backup.SnapshotID
+	du.Status.IncrementalBytes = result.Backup.IncrementalBytes
+	du.Status.SourceSize = result.Backup.SourceSize
+	du.Status.FallbackFull = result.Backup.FallbackFull
+
+	du.Status.CompletionTimestamp = &metav1.Time{Time: r.Clock.Now()}
+	if result.Backup.EmptySnapshot {
+		du.Status.Message = "volume was empty so no data was upload"
+	}
+
+	delete(du.Labels, exposer.ExposeOnGoingLabel)
 }
 
 func (r *DataUploadReconciler) OnDataUploadFailed(ctx context.Context, namespace, duName string, err error) {

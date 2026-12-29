@@ -534,3 +534,30 @@ func (v *volumeHelperImpl) GetDataMoverFromActionParameters(obj runtime.Unstruct
 		groupResource.String(), metadata.GetNamespace()+"/"+metadata.GetName())
 	return ""
 }
+
+// GetRequireBaseSnapshotForDeltaFromActionParameters returns the
+// requireBaseSnapshotForDelta parameter of the matched volume policy action,
+// nil when no volume policy matches or the action does not set it, so the
+// caller can fall back to the CSI driver's guidance. The parameter value
+// itself is validated at policy load time, so a value that fails to read here
+// is logged and read as unset.
+func (v *volumeHelperImpl) GetRequireBaseSnapshotForDeltaFromActionParameters(obj runtime.Unstructured, groupResource schema.GroupResource) *bool {
+	name := groupResource.String()
+	if metadata, metaErr := meta.Accessor(obj); metaErr == nil {
+		name += ": " + metadata.GetNamespace() + "/" + metadata.GetName()
+	}
+
+	action, _, err := v.getPVAndMatchAction(obj, groupResource)
+	if err != nil || action == nil {
+		return nil
+	}
+	if _, set := action.Parameters[resourcepolicies.RequireBaseSnapshotForDeltaParameter]; !set {
+		return nil
+	}
+	requireBaseSnapshotForDelta, err := action.GetRequireBaseSnapshotForDelta()
+	if err != nil {
+		v.logger.WithError(err).Warnf("fail to get the requireBaseSnapshotForDelta parameter for %s, reading it as unset", name)
+		return nil
+	}
+	return &requireBaseSnapshotForDelta
+}

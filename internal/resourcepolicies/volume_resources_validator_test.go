@@ -18,6 +18,9 @@ package resourcepolicies
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
@@ -836,6 +839,205 @@ func TestValidateForRestore(t *testing.T) {
 					t.Fatalf("Expected error %v, but got error %v %v", tc.wantErr, err1, err2)
 				}
 			}
+		})
+	}
+}
+
+// TestActionValidateSnapshotParameterNames checks that an unknown parameter
+// name on the snapshot action does not fail validation in this release -- the
+// backup warns about it instead -- and that the other actions keep accepting
+// arbitrary parameters.
+func TestActionValidateSnapshotParameterNames(t *testing.T) {
+	testCases := []struct {
+		name   string
+		action *Action
+	}{
+		{
+			name: "snapshot action with all known parameters",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{
+				"dataMover":                   "velero-block",
+				"snapshotClass":               "rbd-class",
+				"requireBaseSnapshotForDelta": true,
+			}},
+		},
+		{
+			name:   "snapshot action with a typoed requireBaseSnapshotForDelta parameter",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotsForDelta": true}},
+		},
+		{
+			name:   "snapshot action with an unknown parameter",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{"csiSnapshotTimeout": "10m"}},
+		},
+		{
+			name:   "custom action keeps accepting arbitrary parameters",
+			action: &Action{Type: Custom, Parameters: map[string]any{"anything": "goes", "requireBaseSnapshotsForDelta": true}},
+		},
+		{
+			name:   "skip action keeps accepting arbitrary parameters",
+			action: &Action{Type: Skip, Parameters: map[string]any{"anything": "goes"}},
+		},
+		{
+			name:   "fs-backup action keeps accepting arbitrary parameters",
+			action: &Action{Type: FSBackup, Parameters: map[string]any{"anything": "goes"}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tc.action.validate())
+		})
+	}
+}
+
+// TestUnknownSnapshotActionParameters checks the names the backup warns
+// about: the parameter names of every snapshot action outside the closed list,
+// sorted and without duplicates, and none from other actions.
+func TestUnknownSnapshotActionParameters(t *testing.T) {
+	policies := &Policies{
+		version: "v1",
+		volumePolicies: []volPolicy{
+			{action: Action{Type: Snapshot, Parameters: map[string]any{"dataMover": "velero-block", "requireBaseSnapshotsForDelta": true}}},
+			{action: Action{Type: Snapshot, Parameters: map[string]any{"csiSnapshotTimeout": "10m", "requireBaseSnapshotsForDelta": true}}},
+			{action: Action{Type: Custom, Parameters: map[string]any{"pluginKey": "x"}}},
+			{action: Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": true}}},
+		},
+	}
+	require.NoError(t, policies.Validate())
+	assert.Equal(t, []string{"csiSnapshotTimeout", "requireBaseSnapshotsForDelta"}, policies.UnknownSnapshotActionParameters())
+
+	assert.Empty(t, (&Policies{version: "v1", volumePolicies: []volPolicy{{action: Action{Type: Snapshot, Parameters: map[string]any{"snapshotClass": "c"}}}}}).UnknownSnapshotActionParameters())
+	var none *Policies
+	assert.Empty(t, none.UnknownSnapshotActionParameters())
+	assert.Equal(t, []string{"dataMover", "requireBaseSnapshotForDelta", "snapshotClass"}, SnapshotActionParameterNames())
+}
+
+// TestActionValidateRequireBaseSnapshotForDelta checks the strict validation of the
+// requireBaseSnapshotForDelta parameter's value: a YAML boolean or exactly "true"/"false".
+func TestActionValidateRequireBaseSnapshotForDelta(t *testing.T) {
+	testCases := []struct {
+		name    string
+		action  *Action
+		wantErr string
+	}{
+		{
+			name:   "boolean true",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": true}},
+		},
+		{
+			name:   "boolean false",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": false}},
+		},
+		{
+			name:   "string true",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": "true"}},
+		},
+		{
+			name:   "string false",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": "false"}},
+		},
+		{
+			name:    "typoed value fails with the received and the allowed values",
+			action:  &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": "treu"}},
+			wantErr: `invalid "requireBaseSnapshotForDelta" value treu`,
+		},
+		{
+			name:    "yes is not accepted",
+			action:  &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": "yes"}},
+			wantErr: `invalid "requireBaseSnapshotForDelta" value yes`,
+		},
+		{
+			name:    "integer is not accepted",
+			action:  &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": 1}},
+			wantErr: `invalid "requireBaseSnapshotForDelta" value 1`,
+		},
+		{
+			name:    "requireBaseSnapshotForDelta on a non-snapshot action fails",
+			action:  &Action{Type: FSBackup, Parameters: map[string]any{"requireBaseSnapshotForDelta": true}},
+			wantErr: `is only supported for the "snapshot" action`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.action.validate()
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			// The accessor agrees with the validator on the valid values.
+			_, err = tc.action.GetRequireBaseSnapshotForDelta()
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestActionGetRequireBaseSnapshotForDelta checks the accessor for the requireBaseSnapshotForDelta
+// parameter, which the backup action uses to carry the retention decision on
+// the DataUpload.
+func TestActionGetRequireBaseSnapshotForDelta(t *testing.T) {
+	testCases := []struct {
+		name      string
+		action    *Action
+		expected  bool
+		expectErr bool
+	}{
+		{
+			name:      "nil action",
+			action:    nil,
+			expectErr: true,
+		},
+		{
+			name:     "snapshot action without parameters returns false",
+			action:   &Action{Type: Snapshot},
+			expected: false,
+		},
+		{
+			name:     "snapshot action without requireBaseSnapshotForDelta returns false",
+			action:   &Action{Type: Snapshot, Parameters: map[string]any{"dataMover": "velero-block"}},
+			expected: false,
+		},
+		{
+			name:     "boolean true",
+			action:   &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": true}},
+			expected: true,
+		},
+		{
+			name:     "boolean false",
+			action:   &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": false}},
+			expected: false,
+		},
+		{
+			name:     "string true",
+			action:   &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": "true"}},
+			expected: true,
+		},
+		{
+			name:     "string false",
+			action:   &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": "false"}},
+			expected: false,
+		},
+		{
+			name:      "non-snapshot action returns error",
+			action:    &Action{Type: FSBackup, Parameters: map[string]any{"requireBaseSnapshotForDelta": true}},
+			expectErr: true,
+		},
+		{
+			name:      "invalid value returns error",
+			action:    &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": "maybe"}},
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			requireBaseSnapshotForDelta, err := tc.action.GetRequireBaseSnapshotForDelta()
+			if tc.expectErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, requireBaseSnapshotForDelta)
 		})
 	}
 }

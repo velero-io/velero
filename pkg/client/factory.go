@@ -28,6 +28,7 @@ import (
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/cockroachdb/errors"
+	snapshotmetadataservicev1beta1 "github.com/kubernetes-csi/external-snapshot-metadata/client/apis/snapshotmetadataservice/v1beta1"
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/spf13/pflag"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -173,6 +174,9 @@ func (f *factory) KubebuilderClient() (kbclient.Client, error) {
 	if err := volumegroupsnapshotv1.AddToScheme(scheme); err != nil {
 		return nil, err
 	}
+	if err := snapshotmetadataservicev1beta1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
 	kubebuilderClient, err := kbclient.New(clientConfig, kbclient.Options{
 		Scheme: scheme,
 	})
@@ -210,6 +214,9 @@ func (f *factory) KubebuilderWatchClient() (kbclient.WithWatch, error) {
 		return nil, err
 	}
 	if err := volumegroupsnapshotv1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	if err := snapshotmetadataservicev1beta1.AddToScheme(scheme); err != nil {
 		return nil, err
 	}
 	kubebuilderWatchClient, err := kbclient.NewWithWatch(clientConfig, kbclient.Options{

@@ -28,6 +28,7 @@ require (
 	github.com/hashicorp/go-plugin v1.7.0
 	github.com/kopia/kopia v0.16.0
 	github.com/kubernetes-csi/external-snapshot-metadata v1.2.0
+	github.com/kubernetes-csi/external-snapshot-metadata/client v1.2.0
 	github.com/kubernetes-csi/external-snapshotter/client/v8 v8.7.0
 	github.com/netresearch/go-cron v0.15.0
 	github.com/onsi/ginkgo/v2 v2.28.3
@@ -154,7 +155,6 @@ require (
 	github.com/klauspost/reedsolomon v1.14.0 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
 	github.com/kr/text v0.2.0 // indirect
-	github.com/kubernetes-csi/external-snapshot-metadata/client v1.0.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/liggitt/tabwriter v0.0.0-20181228230101-89fcab3d43de // indirect
 	github.com/mattn/go-colorable v0.1.15 // indirect

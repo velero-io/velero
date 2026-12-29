@@ -40,6 +40,18 @@ type blockProvider struct {
 	bkRepo        udmrepo.BackupRepo
 	credGetter    *credentials.CredentialGetter
 	log           logrus.FieldLogger
+	// parentSnapshotHandle is the cbt-snapshot-handle tag of the parent
+	// repository snapshot of the last RunBackup.
+	parentSnapshotHandle string
+}
+
+// ParentSnapshotHandle returns the cbt-snapshot-handle tag of the parent
+// repository snapshot the last RunBackup was taken against: the CSI handle of
+// the base snapshot. It is empty for a first backup or a parent without the
+// tag. Only the block uploader records the handle, so this is not part of the
+// Provider interface.
+func (bp *blockProvider) ParentSnapshotHandle() string {
+	return bp.parentSnapshotHandle
 }
 
 // NewBlockUploaderProvider initialized with open or create a repository
@@ -133,6 +145,7 @@ func (bp *blockProvider) RunBackup(
 	}
 
 	snapshotInfo, _, err := blockBackupFunc(ctx, blkUploader, bp.bkRepo, path, realSource, cbtParam.Source, forceFull, parentSnapshot, cbtParam.Service, uploaderCfg, tags, log)
+	bp.parentSnapshotHandle = snapshotInfo.ParentSnapshotHandle
 
 	// errors.Is, not ==: the sentinel is wrapped twice on its way here, by
 	// block/uploader.go ("error backing up bdev %s") and again by

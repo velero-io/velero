@@ -935,3 +935,63 @@ func TestDescribeBackupItemOperation(t *testing.T) {
 	d.out.Flush()
 	assert.Equal(t, expected, d.buf.String())
 }
+
+// TestDescribeDataMovementRetainedHandle covers the line the retention design
+// adds to `velero backup describe --details`: the retained snapshot handle.
+func TestDescribeDataMovementRetainedHandle(t *testing.T) {
+	testcases := []struct {
+		name       string
+		volumeInfo *volume.BackupVolumeInfo
+		expect     string
+	}{
+		{
+			name: "a retained snapshot prints its handle",
+			volumeInfo: &volume.BackupVolumeInfo{
+				BackupMethod: volume.CSISnapshot, PVCNamespace: "ns", PVCName: "pvc", Result: volume.VolumeResultSucceeded,
+				SnapshotDataMoved: true, BackupType: velerov1api.BackupTypeIncremental,
+				SnapshotDataMovementInfo: &volume.BackupSnapshotDataMovementInfo{
+					DataMover: "velero-block", UploaderType: "kopia", OperationID: "op", Size: 10,
+					RetainedCSISnapshotHandle: "0001-handle",
+				},
+			},
+			expect: `  CSI Snapshots:
+    ns/pvc:
+      Data Movement:
+        Operation ID: op
+        Data Mover: velero-block
+        Backup Type: Incremental
+        Retained Snapshot Handle: 0001-handle
+        Uploader Type: kopia
+        Moved data Size (bytes): 10
+        Result: succeeded
+`,
+		},
+		{
+			name: "nothing retained prints no handle",
+			volumeInfo: &volume.BackupVolumeInfo{
+				BackupMethod: volume.CSISnapshot, PVCNamespace: "ns", PVCName: "pvc", Result: volume.VolumeResultSucceeded,
+				SnapshotDataMoved: true, BackupType: velerov1api.BackupTypeFull,
+				SnapshotDataMovementInfo: &volume.BackupSnapshotDataMovementInfo{DataMover: "velero-block", UploaderType: "kopia", OperationID: "op", Size: 10},
+			},
+			expect: `  CSI Snapshots:
+    ns/pvc:
+      Data Movement:
+        Operation ID: op
+        Data Mover: velero-block
+        Backup Type: Full
+        Uploader Type: kopia
+        Moved data Size (bytes): 10
+        Result: succeeded
+`,
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Describer{Prefix: "", out: &tabwriter.Writer{}, buf: &bytes.Buffer{}}
+			d.out.Init(d.buf, 0, 8, 2, ' ', 0)
+			describeCSISnapshots(d, true, []*volume.BackupVolumeInfo{tc.volumeInfo}, false)
+			d.out.Flush()
+			assert.Equal(t, tc.expect, d.buf.String())
+		})
+	}
+}

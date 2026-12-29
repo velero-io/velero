@@ -21,12 +21,22 @@ import (
 	"errors"
 	"testing"
 
+	snapshotmetadataservicev1beta1 "github.com/kubernetes-csi/external-snapshot-metadata/client/apis/snapshotmetadataservice/v1beta1"
 	"github.com/kubernetes-csi/external-snapshot-metadata/pkg/api"
 	"github.com/kubernetes-csi/external-snapshot-metadata/pkg/iterator"
 	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	velerotest "github.com/velero-io/velero/pkg/test"
 )
 
 func TestEmitterImplSnapshotMetadataIteratorRecord(t *testing.T) {
@@ -255,4 +265,94 @@ func TestServiceImplGetChangedBlocks(t *testing.T) {
 
 		require.ErrorIs(t, err, wantErr)
 	})
+}
+
+const smsTestDriver = "rbd.csi.ceph.com"
+
+// snapshotMetadataService builds the SnapshotMetadataService of the test
+// driver; a nil require leaves the field unset, as a CRD that predates it
+// stores the object.
+func snapshotMetadataService(require *bool) *snapshotmetadataservicev1beta1.SnapshotMetadataService {
+	return &snapshotmetadataservicev1beta1.SnapshotMetadataService{
+		ObjectMeta: metav1.ObjectMeta{Name: smsTestDriver},
+		Spec: snapshotmetadataservicev1beta1.SnapshotMetadataServiceSpec{
+			Address:                     "csi-snapshot-metadata.rook-ceph:6443",
+			Audience:                    "velero",
+			CACert:                      []byte("ca"),
+			RequireBaseSnapshotForDelta: require,
+		},
+	}
+}
+
+// TestDecideBaseSnapshotRetention proves the precedence: the driver's
+// declaration decides when set, true or false, and a volume policy parameter
+// with a different value is reported as ignored; without the declaration the
+// policy parameter decides; without either the snapshot is not retained.
+func TestDecideBaseSnapshotRetention(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		driver            *bool
+		policy            *bool
+		wantRetain        bool
+		wantSource        string
+		wantPolicyIgnored bool
+	}{
+		{name: "driver true, policy unset", driver: ptr.To(true), wantRetain: true, wantSource: RetentionDecidedByDriver},
+		{name: "driver true, policy true", driver: ptr.To(true), policy: ptr.To(true), wantRetain: true, wantSource: RetentionDecidedByDriver},
+		{name: "driver true, policy false", driver: ptr.To(true), policy: ptr.To(false), wantRetain: true, wantSource: RetentionDecidedByDriver, wantPolicyIgnored: true},
+		{name: "driver false, policy unset", driver: ptr.To(false), wantRetain: false, wantSource: RetentionDecidedByDriver},
+		{name: "driver false, policy false", driver: ptr.To(false), policy: ptr.To(false), wantRetain: false, wantSource: RetentionDecidedByDriver},
+		{name: "driver false, policy true", driver: ptr.To(false), policy: ptr.To(true), wantRetain: false, wantSource: RetentionDecidedByDriver, wantPolicyIgnored: true},
+		{name: "driver unset, policy true", policy: ptr.To(true), wantRetain: true, wantSource: RetentionDecidedByPolicy},
+		{name: "driver unset, policy false", policy: ptr.To(false), wantRetain: false, wantSource: RetentionDecidedByPolicy},
+		{name: "driver unset, policy unset", wantRetain: false, wantSource: RetentionDecidedByDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retain, source, policyIgnored := DecideBaseSnapshotRetention(tc.driver, tc.policy)
+			assert.Equal(t, tc.wantRetain, retain)
+			assert.Equal(t, tc.wantSource, source)
+			assert.Equal(t, tc.wantPolicyIgnored, policyIgnored)
+		})
+	}
+}
+
+// TestDriverRequiresBaseSnapshotForDelta proves the read of the driver's
+// guidance: the field when set, and no guidance -- nil -- when it is unset or
+// pruned by a CRD that predates it, when the driver has no
+// SnapshotMetadataService, when the cluster has no such CRD, or when the read
+// fails, which is logged.
+func TestDriverRequiresBaseSnapshotForDelta(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		objs     []runtime.Object
+		getErr   error
+		want     *bool
+		wantWarn bool
+	}{
+		{name: "field true", objs: []runtime.Object{snapshotMetadataService(ptr.To(true))}, want: ptr.To(true)},
+		{name: "field false", objs: []runtime.Object{snapshotMetadataService(ptr.To(false))}, want: ptr.To(false)},
+		{name: "field unset, or pruned by a CRD that predates it", objs: []runtime.Object{snapshotMetadataService(nil)}},
+		{name: "no SnapshotMetadataService for the driver"},
+		{name: "no SnapshotMetadataService CRD in the cluster", getErr: &meta.NoKindMatchError{GroupKind: snapshotmetadataservicev1beta1.SchemeGroupVersion.WithKind("SnapshotMetadataService").GroupKind()}},
+		{name: "the read fails", getErr: errors.New("forbidden"), wantWarn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c crclient.Client = velerotest.NewFakeControllerRuntimeClientBuilder(t).WithRuntimeObjects(tc.objs...).Build()
+			if tc.getErr != nil {
+				c = interceptor.NewClient(c.(crclient.WithWatch), interceptor.Funcs{
+					Get: func(context.Context, crclient.WithWatch, crclient.ObjectKey, crclient.Object, ...crclient.GetOption) error {
+						return tc.getErr
+					},
+				})
+			}
+			logger, hook := logrustest.NewNullLogger()
+
+			assert.Equal(t, tc.want, DriverRequiresBaseSnapshotForDelta(t.Context(), c, smsTestDriver, logger))
+			warned := false
+			for _, entry := range hook.AllEntries() {
+				warned = warned || entry.Level == logrus.WarnLevel
+			}
+			assert.Equal(t, tc.wantWarn, warned)
+		})
+	}
 }

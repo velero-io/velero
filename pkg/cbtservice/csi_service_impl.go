@@ -20,9 +20,13 @@ import (
 	"context"
 	"fmt"
 
+	snapshotmetadataservicev1beta1 "github.com/kubernetes-csi/external-snapshot-metadata/client/apis/snapshotmetadataservice/v1beta1"
 	"github.com/kubernetes-csi/external-snapshot-metadata/pkg/iterator"
 	"github.com/sirupsen/logrus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/rest"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var (
@@ -139,4 +143,52 @@ func (s *ServiceImpl) GetChangedBlocks(ctx context.Context, snapshot string, cha
 	}
 
 	return getSnapshotMetadata(ctx, args)
+}
+
+// DriverRequiresBaseSnapshotForDelta returns spec.requireBaseSnapshotForDelta
+// of the SnapshotMetadataService of the CSI driver, the cluster-scoped object
+// named after the driver: the driver's declaration of whether it needs the
+// base snapshot to compute a delta. It returns nil -- not set -- when the
+// driver does not set the field, when the installed CRD predates the field
+// (the API server prunes it), when the driver has no SnapshotMetadataService
+// or the cluster no CRD, and when the object cannot be read; a failed read is
+// logged as a warning and never fails the backup.
+func DriverRequiresBaseSnapshotForDelta(ctx context.Context, c crclient.Client, driver string, log logrus.FieldLogger) *bool {
+	if c == nil || driver == "" {
+		return nil
+	}
+	sms := &snapshotmetadataservicev1beta1.SnapshotMetadataService{}
+	if err := c.Get(ctx, crclient.ObjectKey{Name: driver}, sms); err != nil {
+		if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+			log.WithError(err).Warnf("Failed to read the SnapshotMetadataService of CSI driver %s, its requireBaseSnapshotForDelta is treated as not set", driver)
+		}
+		return nil
+	}
+	return sms.Spec.RequireBaseSnapshotForDelta
+}
+
+// Sources of the base snapshot retention decision, named in the backup log.
+const (
+	RetentionDecidedByDriver  = "the CSI driver's SnapshotMetadataService"
+	RetentionDecidedByPolicy  = "the volume policy"
+	RetentionDecidedByDefault = "the default"
+)
+
+// DecideBaseSnapshotRetention applies the precedence of the retention
+// decision. The driver's declaration, spec.requireBaseSnapshotForDelta of its
+// SnapshotMetadataService, decides when it is set, true or false: the driver
+// is the authority on how it computes a delta. Otherwise the
+// requireBaseSnapshotForDelta parameter of the volume policy decides, and
+// without it the snapshot is not retained, today's behavior. It returns the
+// decision, the source that made it, and whether the volume policy set a
+// different value that is ignored.
+func DecideBaseSnapshotRetention(driver, policy *bool) (retain bool, decidedBy string, policyIgnored bool) {
+	switch {
+	case driver != nil:
+		return *driver, RetentionDecidedByDriver, policy != nil && *policy != *driver
+	case policy != nil:
+		return *policy, RetentionDecidedByPolicy, false
+	default:
+		return false, RetentionDecidedByDefault, false
+	}
 }
