@@ -17,6 +17,7 @@ limitations under the License.
 package output
 
 import (
+	"context"
 	"reflect"
 	"testing"
 	"time"
@@ -24,12 +25,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1api "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
 	"github.com/velero-io/velero/internal/volume"
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
 	"github.com/velero-io/velero/pkg/builder"
+	velerotest "github.com/velero-io/velero/pkg/test"
 	"github.com/velero-io/velero/pkg/util/results"
 )
 
@@ -221,6 +224,46 @@ func TestDescribeBackupInSF(t *testing.T) {
 	}
 	DescribeBackupSpecInSF(sd, backupBuilder2.Result().Spec)
 	assert.True(t, reflect.DeepEqual(sd.output, expect2))
+}
+
+func TestDescribeBackupStatusInSFExpiration(t *testing.T) {
+	expiration := time.Date(2026, 1, 31, 10, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name       string
+		phase      velerov1api.BackupPhase
+		expiration *metav1.Time
+		expected   string
+	}{
+		{
+			name:     "queued backup has no expiration yet",
+			phase:    velerov1api.BackupPhaseQueued,
+			expected: "<nil>",
+		},
+		{
+			name:       "completed backup",
+			phase:      velerov1api.BackupPhaseCompleted,
+			expiration: &metav1.Time{Time: expiration},
+			expected:   expiration.String(),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backup := builder.ForBackup("test-ns", "test-backup").Phase(tc.phase).Result()
+			backup.Status.Expiration = tc.expiration
+
+			// No server answers the download requests here, so do not wait for them.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			sd := &StructuredDescriber{output: make(map[string]any), format: ""}
+			DescribeBackupStatusInSF(ctx, velerotest.NewFakeControllerRuntimeClient(t), sd, backup, false, false, "", "", "", nil)
+
+			status, ok := sd.output["status"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tc.expected, status["expiration"])
+		})
+	}
 }
 
 func TestDescribePodVolumeBackupsInSF(t *testing.T) {
