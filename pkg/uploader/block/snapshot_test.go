@@ -232,7 +232,7 @@ func TestSnapshotSource(t *testing.T) {
 		expectedSnapshotSize int64
 		expectedFallback     bool
 		snapshotHandle       string
-		expectedParent       uploader.ParentSnapshotInfo
+		expectedParentHandle string
 		cbtService           func(t *testing.T) cbtservice.Service
 	}{
 		{
@@ -378,7 +378,7 @@ func TestSnapshotSource(t *testing.T) {
 			expectedFallback:     true,
 		},
 		{
-			name:           "incremental backup returns the details of the parent",
+			name:           "incremental backup returns the snapshot handle of the parent",
 			forceFull:      ptr.To(false),
 			parentSnapshot: "snap-parent",
 			cbtService: func(t *testing.T) cbtservice.Service {
@@ -400,14 +400,10 @@ func TestSnapshotSource(t *testing.T) {
 			expectedSize:         128,
 			expectedSnapshotSize: 1024,
 			expectedFallback:     false,
-			expectedParent: uploader.ParentSnapshotInfo{
-				RepoSnapshotID:       "snap-parent",
-				SourceSnapshotID:     "cid-parent",
-				SourceSnapshotHandle: "handle-parent",
-			},
+			expectedParentHandle: "handle-parent",
 		},
 		{
-			name:           "full read fallback still returns the details of the parent",
+			name:           "full read fallback still returns the snapshot handle of the parent",
 			forceFull:      ptr.To(false),
 			parentSnapshot: "snap-parent",
 			setupMocks: func(blkup *mockUploader, repo *udmrepomocks.BackupRepo) {
@@ -424,11 +420,7 @@ func TestSnapshotSource(t *testing.T) {
 			expectedSize:         1024,
 			expectedSnapshotSize: 1024,
 			expectedFallback:     true,
-			expectedParent: uploader.ParentSnapshotInfo{
-				RepoSnapshotID:       "snap-parent",
-				SourceSnapshotID:     "cid-parent",
-				SourceSnapshotHandle: "handle-parent",
-			},
+			expectedParentHandle: "handle-parent",
 		},
 	}
 
@@ -453,7 +445,7 @@ func TestSnapshotSource(t *testing.T) {
 				forceFull = *tc.forceFull
 			}
 
-			snapID, size, snapshotSize, fallback, parent, err := snapshotSource(
+			snapID, size, snapshotSize, fallback, parentHandle, err := snapshotSource(
 				ctx, mockRepo, mockBlkup,
 				baseSource,
 				forceFull, tc.parentSnapshot,
@@ -471,7 +463,7 @@ func TestSnapshotSource(t *testing.T) {
 				assert.Equal(t, tc.expectedSize, size)
 				assert.Equal(t, tc.expectedSnapshotSize, snapshotSize)
 				assert.Equal(t, tc.expectedFallback, fallback)
-				assert.Equal(t, tc.expectedParent, parent)
+				assert.Equal(t, tc.expectedParentHandle, parentHandle)
 			}
 
 			mockBlkup.AssertExpectations(t)
@@ -566,7 +558,7 @@ func TestGetParentBackupInfo(t *testing.T) {
 		expectedParent udmrepo.ID
 		expectedCID    string
 		expectedVID    string
-		expectedInfo   uploader.ParentSnapshotInfo
+		expectedHandle string
 	}{
 		{
 			name:        "forceFull skips all parent lookup",
@@ -601,7 +593,6 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "no tag from parent snapshot snap-notags",
-			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-notags"},
 		},
 		{
 			name:           "parent snapshot missing ChangeID tag — falls back to full",
@@ -613,7 +604,7 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "no ChangeID tag from parent snapshot snap-nocid",
-			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-nocid", SourceSnapshotHandle: "handle-nocid"},
+			expectedHandle: "handle-nocid",
 		},
 		{
 			name:           "parent snapshot missing VolumeID tag — falls back to full",
@@ -625,7 +616,6 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "no VolumeID tag from parent snapshot snap-novid",
-			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-novid", SourceSnapshotID: "cid"},
 		},
 		{
 			name:           "parent snapshot VolumeID mismatch — falls back to full",
@@ -640,7 +630,6 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "volumeID different-vol from parent snapshot snap-vidmismatch is not expected as vol-123",
-			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-vidmismatch", SourceSnapshotID: "cid"},
 		},
 		{
 			name:           "loadObjectFromSnapshot fails — falls back to full",
@@ -654,7 +643,6 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "error loading object from parent snapshot snap-valid",
-			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-valid", SourceSnapshotID: "cid-abc"},
 		},
 		{
 			name:           "valid parent snapshot — returns parent info",
@@ -668,7 +656,6 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectedParent: "root-obj",
 			expectedCID:    "cid-abc",
 			expectedVID:    volumeID,
-			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-valid", SourceSnapshotID: "cid-abc"},
 		},
 		{
 			name:           "valid parent snapshot with snapshot handle tag — returns the handle",
@@ -690,7 +677,7 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectedParent: "root-obj",
 			expectedCID:    "cid-abc",
 			expectedVID:    volumeID,
-			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-handle", SourceSnapshotID: "cid-abc", SourceSnapshotHandle: "handle-abc"},
+			expectedHandle: "handle-abc",
 		},
 		{
 			name: "no parentSnapshot — ListSnapshot fails — falls back to full",
@@ -723,7 +710,6 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectedParent: "root-obj",
 			expectedCID:    "cid-abc",
 			expectedVID:    volumeID,
-			expectedInfo:   uploader.ParentSnapshotInfo{RepoSnapshotID: "snap-valid", SourceSnapshotID: "cid-abc"},
 		},
 	}
 
@@ -762,7 +748,7 @@ func TestGetParentBackupInfo(t *testing.T) {
 				assert.Equal(t, tc.expectedVID, info.volumeID)
 			}
 
-			assert.Equal(t, tc.expectedInfo, info.parent)
+			assert.Equal(t, tc.expectedHandle, info.parentHandle)
 		})
 	}
 }

@@ -94,21 +94,17 @@ func TestSnapshotSource(t *testing.T) {
 		ID:        "test",
 		RootEntry: &snapshot.DirEntry{},
 	}
-	parentManifest := &snapshot.Manifest{
-		ID: "parent",
-	}
 
 	testCases := []struct {
-		name           string
-		args           []mockArgs
-		uploaderCfg    map[string]string
-		notError       bool
-		expectedParent string
+		name        string
+		args        []mockArgs
+		uploaderCfg map[string]string
+		notError    bool
 	}{
 		{
 			name: "regular test",
 			args: []mockArgs{
-				{methodName: "LoadSnapshot", returns: []any{parentManifest, nil}},
+				{methodName: "LoadSnapshot", returns: []any{manifest, nil}},
 				{methodName: "SaveSnapshot", returns: []any{manifest.ID, nil}},
 				{methodName: "TreeForSource", returns: []any{nil, nil}},
 				{methodName: "ApplyRetentionPolicy", returns: []any{nil, nil}},
@@ -116,8 +112,7 @@ func TestSnapshotSource(t *testing.T) {
 				{methodName: "Upload", returns: []any{manifest, nil}},
 				{methodName: "Flush", returns: []any{nil}},
 			},
-			notError:       true,
-			expectedParent: "parent",
+			notError: true,
 		},
 		{
 			name: "failed to load snapshot, should fallback to full backup and not error",
@@ -172,8 +167,7 @@ func TestSnapshotSource(t *testing.T) {
 			uploaderCfg: map[string]string{
 				"ParallelFilesUpload": "10",
 			},
-			notError:       true,
-			expectedParent: "test",
+			notError: true,
 		},
 		{
 			name: "failed to upload snapshot",
@@ -207,11 +201,9 @@ func TestSnapshotSource(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := injectSnapshotFuncs()
 			MockFuncs(s, tc.args)
-			var parentSnapshotID string
-			_, _, _, parentSnapshotID, err = SnapshotSource(ctx, s.repoWriterMock, s.uploderMock, sourceInfo, rootDir, false, "/", nil, tc.uploaderCfg, &fakeProgressUpdater{}, log, "TestSnapshotSource")
+			_, _, _, err = SnapshotSource(ctx, s.repoWriterMock, s.uploderMock, sourceInfo, rootDir, false, "/", nil, tc.uploaderCfg, &fakeProgressUpdater{}, log, "TestSnapshotSource")
 			if tc.notError {
-				require.NoError(t, err)
-				assert.Equal(t, tc.expectedParent, parentSnapshotID)
+				assert.NoError(t, err)
 			} else {
 				assert.Error(t, err)
 			}
@@ -292,7 +284,7 @@ func TestSnapshotSourceIncomplete(t *testing.T) {
 			s.uploderMock.On("Upload", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Return(incomplete, nil).Once()
 
-			id, size, fallback, _, err := SnapshotSource(ctx, s.repoWriterMock, s.uploderMock,
+			id, size, fallback, err := SnapshotSource(ctx, s.repoWriterMock, s.uploderMock,
 				sourceInfo, rootDir, !tc.fallback, "parent", nil, nil,
 				&fakeProgressUpdater{}, logrus.New(), "test")
 

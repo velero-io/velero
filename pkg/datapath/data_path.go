@@ -198,7 +198,7 @@ func (dp *generalDataPath) StartBackup(source AccessPoint, uploaderConfig map[st
 			dp.wgDataPath.Done()
 		}()
 
-		snapshotID, emptySnapshot, totalBytes, incrementalBytes, sourceSize, fallback, parent, err := dp.uploaderProv.RunBackup(
+		snapshotID, emptySnapshot, totalBytes, incrementalBytes, sourceSize, fallback, parentSnapshotHandle, err := dp.uploaderProv.RunBackup(
 			dp.ctx,
 			source.ByPath,
 			backupParam.RealSource,
@@ -236,7 +236,7 @@ func (dp *generalDataPath) StartBackup(source AccessPoint, uploaderConfig map[st
 				IncrementalBytes:     ptr.To(incrementalBytes),
 				SourceSize:           sourceSize,
 				FallbackFull:         fallback,
-				ParentSnapshotHandle: parent.SourceSnapshotHandle,
+				ParentSnapshotHandle: parentSnapshotHandle,
 			}})
 		}
 	}()

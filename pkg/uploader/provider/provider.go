@@ -47,7 +47,8 @@ type CBTParam struct {
 type Provider interface {
 	// RunBackup which will do backup for one specific volume and return snapshotID, isSnapshotEmpty, error
 	// updater is used for updating backup progress which implement by third-party
-	// The returned ParentSnapshotInfo carries the details the uploader records for the parent of the backup
+	// The returned string before the error is the handle of the source snapshot of the parent of the backup,
+	// empty when the backup has no parent or the uploader does not record the handle
 	RunBackup(
 		ctx context.Context,
 		path string,
@@ -58,7 +59,7 @@ type Provider interface {
 		cbtParam CBTParam,
 		volMode uploader.PersistentVolumeMode,
 		uploaderCfg map[string]string,
-		updater uploader.ProgressUpdater) (string, bool, int64, int64, int64, bool, uploader.ParentSnapshotInfo, error)
+		updater uploader.ProgressUpdater) (string, bool, int64, int64, int64, bool, string, error)
 	// RunRestore which will do restore for one specific volume with given snapshot id and return error
 	// updater is used for updating backup progress which implement by third-party
 	RunRestore(

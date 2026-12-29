@@ -303,16 +303,12 @@ func TestBlockProviderRunBackup(t *testing.T) {
 			},
 		},
 		{
-			name:    "details of the parent are returned",
+			name:    "snapshot handle of the parent is returned",
 			path:    "/dev/sda",
 			updater: &FakeBackupProgressUpdater{},
 			mockBackupResult: uploader.SnapshotInfo{
-				ID: "snap-parent-details",
-				Parent: uploader.ParentSnapshotInfo{
-					RepoSnapshotID:       "parent-snapshot",
-					SourceSnapshotID:     "parent-change-id",
-					SourceSnapshotHandle: "parent-handle",
-				},
+				ID:                   "snap-parent-details",
+				ParentSnapshotHandle: "parent-handle",
 			},
 			expectedID: "snap-parent-details",
 		},
@@ -351,7 +347,7 @@ func TestBlockProviderRunBackup(t *testing.T) {
 				log:           logrus.New(),
 			}
 
-			snapshotID, isEmpty, size, incrSize, sourceSize, fallback, parent, err := bp.RunBackup(
+			snapshotID, isEmpty, size, incrSize, sourceSize, fallback, parentHandle, err := bp.RunBackup(
 				t.Context(),
 				tc.path,
 				tc.realSource,
@@ -369,7 +365,7 @@ func TestBlockProviderRunBackup(t *testing.T) {
 			assert.Equal(t, tc.expectedIncrSize, incrSize)
 			assert.Equal(t, tc.expectedSourceSize, sourceSize)
 			assert.Equal(t, tc.mockBackupResult.Fallback, fallback)
-			assert.Equal(t, tc.mockBackupResult.Parent, parent)
+			assert.Equal(t, tc.mockBackupResult.ParentSnapshotHandle, parentHandle)
 
 			if tc.expectError {
 				require.Error(t, err)

@@ -27,7 +27,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	velerotest "github.com/velero-io/velero/pkg/test"
-	"github.com/velero-io/velero/pkg/uploader"
 	"github.com/velero-io/velero/pkg/uploader/provider"
 	providerMock "github.com/velero-io/velero/pkg/uploader/provider/mocks"
 )
@@ -154,7 +153,7 @@ func TestAsyncBackup(t *testing.T) {
 			if test.result.Backup.IncrementalBytes != nil {
 				incrementalBytes = *test.result.Backup.IncrementalBytes
 			}
-			mockProvider.On("RunBackup", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(test.result.Backup.SnapshotID, test.result.Backup.EmptySnapshot, test.result.Backup.TotalBytes, incrementalBytes, test.result.Backup.SourceSize, test.result.Backup.FallbackFull, uploader.ParentSnapshotInfo{RepoSnapshotID: "fake-parent-snapshot", SourceSnapshotHandle: test.result.Backup.ParentSnapshotHandle}, test.err)
+			mockProvider.On("RunBackup", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(test.result.Backup.SnapshotID, test.result.Backup.EmptySnapshot, test.result.Backup.TotalBytes, incrementalBytes, test.result.Backup.SourceSize, test.result.Backup.FallbackFull, test.result.Backup.ParentSnapshotHandle, test.err)
 			mockProvider.On("Close", mock.Anything).Return(nil)
 			dp.uploaderProv = mockProvider
 			dp.initialized = true
