@@ -29,7 +29,7 @@ const (
 	CBTChangeIDTag       = "cbt-change-id"
 	CBTVolumeIDTag       = "cbt-volume-id"
 	// CBTSnapshotHandleTag is the tag the block uploader writes on its
-	// repository snapshot: the CSI handle of the snapshot being backed up.
+	// repository snapshot: the handle of the snapshot being backed up.
 	CBTSnapshotHandleTag = "cbt-snapshot-handle"
 )
 
@@ -70,7 +70,7 @@ type ParentSnapshotInfo struct {
 	// SourceSnapshotID is the identifier of the source snapshot of the parent, that is the change ID the parent was
 	// saved with, recorded by the block uploader only
 	SourceSnapshotID string
-	// SourceSnapshotHandle is the CSI handle of the source snapshot of the parent, recorded by the block uploader only
+	// SourceSnapshotHandle is the handle of the source snapshot of the parent, recorded by the block uploader only
 	SourceSnapshotHandle string
 }
 

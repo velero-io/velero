@@ -106,7 +106,7 @@ func NewBackupCommand(f client.Factory) *cobra.Command {
 	command.Flags().StringVar(&config.changeID, "change-id", config.changeID, "The change ID of the snapshot")
 	command.Flags().StringVar(&config.volumeID, "volume-id", config.volumeID, "The volume ID of the snapshot")
 	command.Flags().StringVar(&config.snapshotID, "snapshot-id", config.snapshotID, "The ID of the snapshot")
-	command.Flags().StringVar(&config.snapshotHandle, "snapshot-handle", config.snapshotHandle, "The CSI snapshot handle of the snapshot")
+	command.Flags().StringVar(&config.snapshotHandle, "snapshot-handle", config.snapshotHandle, "The handle of the snapshot")
 
 	_ = command.MarkFlagRequired("volume-path")
 	_ = command.MarkFlagRequired("volume-mode")

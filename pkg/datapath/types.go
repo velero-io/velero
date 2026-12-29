@@ -41,7 +41,7 @@ type BackupResult struct {
 	IncrementalBytes *int64 `json:"incrementalBytes,omitempty"`
 	SourceSize       int64  `json:"sourceSize,omitempty"`
 	FallbackFull     bool   `json:"fallbackFull,omitempty"`
-	// ParentSnapshotHandle is the CSI handle of the source snapshot of the parent backup,
+	// ParentSnapshotHandle is the handle of the source snapshot of the parent backup,
 	// empty when the backup has no parent or the uploader has not recorded the handle for the parent.
 	ParentSnapshotHandle string `json:"parentSnapshotHandle,omitempty"`
 }
