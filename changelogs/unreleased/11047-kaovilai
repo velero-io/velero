@@ -1,0 +1,1 @@
+Block uploader records the CSI snapshot handle as a repository snapshot tag, and uploaders return the parent's details after a backup
