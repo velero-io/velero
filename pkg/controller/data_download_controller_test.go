@@ -1,5 +1,5 @@
 /*
-Copyright The Velero Contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -1493,7 +1493,7 @@ func TestDataDownloadSetupExposeParam(t *testing.T) {
 			)
 
 			// Act
-			got, err := r.setupExposeParam(baseDataDownload)
+			got, err := r.setupExposeParam(t.Context(), baseDataDownload)
 
 			// Assert no error
 			require.NoError(t, err)
@@ -1556,4 +1556,14 @@ func TestDataDownloadCancelConcurrency(t *testing.T) {
 	v, ok := r.cancelledDataDownload.Load(dd.Name)
 	assert.True(t, ok)
 	assert.Equal(t, firstTime, v.(time.Time), "The initially recorded timestamp should be preserved")
+}
+
+func TestDataDownloadSetupExposeParam_ContextPropagation(t *testing.T) {
+	dd := dataDownloadBuilder().Result()
+
+	requireDataMoverExposeUsesContext(t, dd.Namespace, func(ctx context.Context, kubeClient kubernetes.Interface) {
+		r := &DataDownloadReconciler{kubeClient: kubeClient, logger: velerotest.NewLogger()}
+		_, err := r.setupExposeParam(ctx, dd)
+		require.NoError(t, err)
+	})
 }
