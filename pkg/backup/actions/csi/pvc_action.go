@@ -647,7 +647,7 @@ func setCSISnapshotHandle(csiSnapshot *velerov2alpha1.CSISnapshotSpec, vsc *snap
 	csiSnapshot.ManagedByLabelValue = vsc.Labels[kubeutil.VolumeSnapshotContentManagedByLabel]
 
 	if name := vsc.Annotations[kubeutil.VolumeSnapshotContentDeletionSecretNameAnnotation]; name != "" {
-		csiSnapshot.DeletionSecretRef = &corev1api.SecretReference{
+		csiSnapshot.SnapshotterSecretRef = &corev1api.SecretReference{
 			Name:      name,
 			Namespace: vsc.Annotations[kubeutil.VolumeSnapshotContentDeletionSecretNamespaceAnnotation],
 		}

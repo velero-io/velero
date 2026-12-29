@@ -2519,7 +2519,7 @@ func TestNewDataUpload(t *testing.T) {
 }
 
 func TestNewDataUploadCSISnapshotHandle(t *testing.T) {
-	deletionSecretAnnotations := map[string]string{
+	snapshotterSecretAnnotations := map[string]string{
 		kubeutil.VolumeSnapshotContentDeletionSecretNameAnnotation:      "snap-secret",
 		kubeutil.VolumeSnapshotContentDeletionSecretNamespaceAnnotation: "storage-ns",
 	}
@@ -2536,7 +2536,7 @@ func TestNewDataUploadCSISnapshotHandle(t *testing.T) {
 	}{
 		{
 			name:              "handle, deletion secret and managed-by are recorded",
-			vscAnnotations:    deletionSecretAnnotations,
+			vscAnnotations:    snapshotterSecretAnnotations,
 			vscLabels:         map[string]string{kubeutil.VolumeSnapshotContentManagedByLabel: "node-1"},
 			vscStatus:         &snapshotv1api.VolumeSnapshotContentStatus{SnapshotHandle: ptr.To("handle-1")},
 			expectedHandle:    "handle-1",
@@ -2550,17 +2550,17 @@ func TestNewDataUploadCSISnapshotHandle(t *testing.T) {
 		},
 		{
 			name:           "nothing is recorded when the content has no handle",
-			vscAnnotations: deletionSecretAnnotations,
+			vscAnnotations: snapshotterSecretAnnotations,
 			vscStatus:      &snapshotv1api.VolumeSnapshotContentStatus{},
 		},
 		{
 			name:           "nothing is recorded when the content has no status",
-			vscAnnotations: deletionSecretAnnotations,
+			vscAnnotations: snapshotterSecretAnnotations,
 		},
 		{
 			name:           "nothing is recorded for a VolumeGroupSnapshot member",
 			vsStatus:       &snapshotv1api.VolumeSnapshotStatus{VolumeGroupSnapshotName: ptr.To("vgs-1")},
-			vscAnnotations: deletionSecretAnnotations,
+			vscAnnotations: snapshotterSecretAnnotations,
 			vscLabels:      map[string]string{kubeutil.VolumeSnapshotContentManagedByLabel: "node-1"},
 			vscStatus:      &snapshotv1api.VolumeSnapshotContentStatus{SnapshotHandle: ptr.To("handle-1")},
 		},
@@ -2591,7 +2591,7 @@ func TestNewDataUploadCSISnapshotHandle(t *testing.T) {
 
 			assert.Equal(t, "test-driver", du.Spec.CSISnapshot.Driver)
 			assert.Equal(t, tc.expectedHandle, du.Spec.CSISnapshot.SnapshotHandle)
-			assert.Equal(t, tc.expectedSecretRef, du.Spec.CSISnapshot.DeletionSecretRef)
+			assert.Equal(t, tc.expectedSecretRef, du.Spec.CSISnapshot.SnapshotterSecretRef)
 			assert.Equal(t, tc.expectedManagedBy, du.Spec.CSISnapshot.ManagedByLabelValue)
 		})
 	}

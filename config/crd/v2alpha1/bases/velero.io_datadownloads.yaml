@@ -108,20 +108,6 @@ spec:
                     description: CleanUp indicates request to clean up the volume
                       snapshot after the backup/restore is completed.
                     type: boolean
-                  deletionSecretRef:
-                    description: DeletionSecretRef is the secret the CSI driver needs
-                      to delete the snapshot
-                    properties:
-                      name:
-                        description: name is unique within a namespace to reference
-                          a secret resource.
-                        type: string
-                      namespace:
-                        description: namespace defines the space within which the
-                          secret name must be unique.
-                        type: string
-                    type: object
-                    x-kubernetes-map-type: atomic
                   driver:
                     description: Driver is the driver used by the VolumeSnapshotContent
                     type: string
@@ -138,6 +124,20 @@ spec:
                     description: SnapshotHandle is the CSI handle of the snapshot
                       to be backed up
                     type: string
+                  snapshotterSecretRef:
+                    description: SnapshotterSecretRef is the secret the CSI driver
+                      uses for operations on the snapshot
+                    properties:
+                      name:
+                        description: name is unique within a namespace to reference
+                          a secret resource.
+                        type: string
+                      namespace:
+                        description: namespace defines the space within which the
+                          secret name must be unique.
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
                   storageClass:
                     description: StorageClass is the name of the storage class of
                       the PVC that the volume snapshot is created from

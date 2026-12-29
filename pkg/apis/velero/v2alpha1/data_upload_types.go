@@ -103,9 +103,9 @@ type CSISnapshotSpec struct {
 	// +optional
 	SnapshotHandle string `json:"snapshotHandle,omitempty"`
 
-	// DeletionSecretRef is the secret the CSI driver needs to delete the snapshot
+	// SnapshotterSecretRef is the secret the CSI driver uses for operations on the snapshot
 	// +optional
-	DeletionSecretRef *corev1api.SecretReference `json:"deletionSecretRef,omitempty"`
+	SnapshotterSecretRef *corev1api.SecretReference `json:"snapshotterSecretRef,omitempty"`
 
 	// ManagedByLabelValue is the value of the snapshot.storage.kubernetes.io/managed-by
 	// label of the VolumeSnapshotContent, when set
