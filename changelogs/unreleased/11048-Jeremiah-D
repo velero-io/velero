@@ -1,0 +1,1 @@
+Reject non-positive --item-block-worker-count instead of hanging backups
