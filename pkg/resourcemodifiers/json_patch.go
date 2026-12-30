@@ -26,7 +26,7 @@ func (p *JSONPatch) ToString() string {
 		// Quotes, backslashes or newlines can make this an invalid JSON string,
 		// for example when the value is a config file. Encode the value as it is then.
 		if !json.Valid([]byte(value)) {
-			encoded, _ := json.Marshal(p.Value) // marshaling a string cannot fail
+			encoded, _ := json.Marshal(p.Value) //nolint:errchkjson // marshaling a string cannot fail
 			value = string(encoded)
 		}
 	}
