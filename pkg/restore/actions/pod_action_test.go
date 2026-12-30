@@ -74,14 +74,14 @@ func TestPodActionExecute(t *testing.T) {
 			},
 		},
 		{
-			name: "volumes matching prefix <service account name>-token- should be deleted",
+			name: "volumes of the auto created service account token should be deleted",
 			obj: corev1api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
 				Spec: corev1api.PodSpec{
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-x7k2p"},
 					},
 				},
 			},
@@ -96,20 +96,20 @@ func TestPodActionExecute(t *testing.T) {
 			},
 		},
 		{
-			name: "container volumeMounts matching prefix <service account name>-token- should be deleted",
+			name: "container volumeMounts of the auto created service account token should be deleted",
 			obj: corev1api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
 				Spec: corev1api.PodSpec{
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-x7k2p"},
 					},
 					Containers: []corev1api.Container{
 						{
 							VolumeMounts: []corev1api.VolumeMount{
 								{Name: "foo"},
-								{Name: "foo-token-foo"},
+								{Name: "foo-token-x7k2p"},
 							},
 						},
 					},
@@ -133,20 +133,20 @@ func TestPodActionExecute(t *testing.T) {
 			},
 		},
 		{
-			name: "initContainer volumeMounts matching prefix <service account name>-token- should be deleted",
+			name: "initContainer volumeMounts of the auto created service account token should be deleted",
 			obj: corev1api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
 				Spec: corev1api.PodSpec{
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-x7k2p"},
 					},
 					InitContainers: []corev1api.Container{
 						{
 							VolumeMounts: []corev1api.VolumeMount{
 								{Name: "foo"},
-								{Name: "foo-token-foo"},
+								{Name: "foo-token-x7k2p"},
 							},
 						},
 					},
@@ -170,21 +170,21 @@ func TestPodActionExecute(t *testing.T) {
 			},
 		},
 		{
-			name: "ephemeralContainer volumeMounts matching prefix <service account name>-token- should be deleted",
+			name: "ephemeralContainer volumeMounts of the auto created service account token should be deleted",
 			obj: corev1api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
 				Spec: corev1api.PodSpec{
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-x7k2p"},
 					},
 					EphemeralContainers: []corev1api.EphemeralContainer{
 						{
 							EphemeralContainerCommon: corev1api.EphemeralContainerCommon{
 								VolumeMounts: []corev1api.VolumeMount{
 									{Name: "foo"},
-									{Name: "foo-token-foo"},
+									{Name: "foo-token-x7k2p"},
 								},
 							},
 						},
@@ -207,6 +207,73 @@ func TestPodActionExecute(t *testing.T) {
 							},
 						},
 					},
+				},
+			},
+		},
+		{
+			name: "volumes and volumeMounts that only share the prefix of an auto created token should be kept",
+			obj: corev1api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
+				Spec: corev1api.PodSpec{
+					ServiceAccountName: "foo",
+					Volumes: []corev1api.Volume{
+						{Name: "foo-token-ci"},
+					},
+					Containers: []corev1api.Container{
+						{VolumeMounts: []corev1api.VolumeMount{{Name: "foo-token-ci"}}},
+					},
+					InitContainers: []corev1api.Container{
+						{VolumeMounts: []corev1api.VolumeMount{{Name: "foo-token-ci"}}},
+					},
+					EphemeralContainers: []corev1api.EphemeralContainer{
+						{EphemeralContainerCommon: corev1api.EphemeralContainerCommon{
+							VolumeMounts: []corev1api.VolumeMount{{Name: "foo-token-ci"}},
+						}},
+					},
+				},
+			},
+			expectedRes: corev1api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
+				Spec: corev1api.PodSpec{
+					ServiceAccountName: "foo",
+					Volumes: []corev1api.Volume{
+						{Name: "foo-token-ci"},
+					},
+					Containers: []corev1api.Container{
+						{VolumeMounts: []corev1api.VolumeMount{{Name: "foo-token-ci"}}},
+					},
+					InitContainers: []corev1api.Container{
+						{VolumeMounts: []corev1api.VolumeMount{{Name: "foo-token-ci"}}},
+					},
+					EphemeralContainers: []corev1api.EphemeralContainer{
+						{EphemeralContainerCommon: corev1api.EphemeralContainerCommon{
+							VolumeMounts: []corev1api.VolumeMount{{Name: "foo-token-ci"}},
+						}},
+					},
+				},
+			},
+		},
+		{
+			name: "manually created token that Kubernetes mounted as the service account token should be deleted",
+			obj: corev1api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
+				Spec: corev1api.PodSpec{
+					ServiceAccountName: "foo",
+					Volumes: []corev1api.Volume{
+						{Name: "foo-token-ci"},
+					},
+					Containers: []corev1api.Container{
+						{VolumeMounts: []corev1api.VolumeMount{
+							{Name: "foo-token-ci", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount"},
+						}},
+					},
+				},
+			},
+			expectedRes: corev1api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
+				Spec: corev1api.PodSpec{
+					ServiceAccountName: "foo",
+					Containers:         []corev1api.Container{{}},
 				},
 			},
 		},
@@ -218,7 +285,7 @@ func TestPodActionExecute(t *testing.T) {
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-x7k2p"},
 					},
 				},
 			},
@@ -241,7 +308,7 @@ func TestPodActionExecute(t *testing.T) {
 					PriorityClassName:  "testPriorityClass",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-x7k2p"},
 					},
 				},
 			},

@@ -45,6 +45,31 @@ func TestNamespaceAndName(t *testing.T) {
 	//TODO
 }
 
+func TestIsAutoCreatedTokenName(t *testing.T) {
+	tests := []struct {
+		name           string
+		serviceAccount string
+		secret         string
+		expected       bool
+	}{
+		{name: "generated suffix", serviceAccount: "app", secret: "app-token-x7k2p", expected: true},
+		{name: "another service account", serviceAccount: "app", secret: "web-token-x7k2p"},
+		{name: "service account name that is only a prefix", serviceAccount: "app", secret: "app-web-token-x7k2p"},
+		{name: "no suffix", serviceAccount: "app", secret: "app-token-"},
+		{name: "short suffix", serviceAccount: "app", secret: "app-token-ci"},
+		{name: "long suffix", serviceAccount: "app", secret: "app-token-x7k2pp"},
+		{name: "five character word", serviceAccount: "app", secret: "app-token-admin"},
+		{name: "five characters with other digits", serviceAccount: "app", secret: "app-token-stg01"},
+		{name: "extra segment after generated suffix", serviceAccount: "app", secret: "app-token-x7k2p-ci"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, IsAutoCreatedTokenName(tc.serviceAccount, tc.secret))
+		})
+	}
+}
+
 func TestEnsureNamespaceExistsAndIsReady(t *testing.T) {
 	tests := []struct {
 		name                          string

@@ -17,6 +17,7 @@ limitations under the License.
 package actions
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -24,10 +25,15 @@ import (
 	corev1api "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/velero-io/velero/pkg/kuberesource"
 	"github.com/velero-io/velero/pkg/plugin/velero"
+	"github.com/velero-io/velero/pkg/util/kube"
 )
+
+// serviceAccountTokenMountPath is where Kubernetes mounts the token of the pod's service account.
+const serviceAccountTokenMountPath = "/var/run/secrets/kubernetes.io/serviceaccount" //nolint:gosec // This is a path, not a credential.
 
 type PodAction struct {
 	logger logrus.FieldLogger
@@ -52,19 +58,20 @@ func (a *PodAction) Execute(input *velero.RestoreItemActionExecuteInput) (*veler
 	pod.Spec.NodeName = ""
 	pod.Spec.Priority = nil
 
-	serviceAccountTokenPrefix := pod.Spec.ServiceAccountName + "-token-"
-
+	tokenVolumes := sets.New[string]()
 	var preservedVolumes []corev1api.Volume
 	for _, vol := range pod.Spec.Volumes {
-		if !strings.HasPrefix(vol.Name, serviceAccountTokenPrefix) {
+		if isServiceAccountTokenVolume(pod, vol.Name) {
+			tokenVolumes.Insert(vol.Name)
+		} else {
 			preservedVolumes = append(preservedVolumes, vol)
 		}
 	}
 	pod.Spec.Volumes = preservedVolumes
 
-	pod.Spec.Containers = filterContainerVolumeMounts(pod.Spec.Containers, serviceAccountTokenPrefix)
-	pod.Spec.InitContainers = filterContainerVolumeMounts(pod.Spec.InitContainers, serviceAccountTokenPrefix)
-	pod.Spec.EphemeralContainers = filterEphemeralContainerVolumeMounts(pod.Spec.EphemeralContainers, serviceAccountTokenPrefix)
+	pod.Spec.Containers = filterContainerVolumeMounts(pod.Spec.Containers, tokenVolumes)
+	pod.Spec.InitContainers = filterContainerVolumeMounts(pod.Spec.InitContainers, tokenVolumes)
+	pod.Spec.EphemeralContainers = filterEphemeralContainerVolumeMounts(pod.Spec.EphemeralContainers, tokenVolumes)
 
 	res, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pod)
 	if err != nil {
@@ -79,26 +86,46 @@ func (a *PodAction) Execute(input *velero.RestoreItemActionExecuteInput) (*veler
 	return restoreExecuteOutput, nil
 }
 
-func filterVolumeMounts(mounts []corev1api.VolumeMount, prefix string) []corev1api.VolumeMount {
+// isServiceAccountTokenVolume returns whether Kubernetes added the volume to the pod to mount the token
+// of its service account. The volume is named after the token secret, which may be a manually created one,
+// so also check whether it is mounted where Kubernetes mounts the token.
+func isServiceAccountTokenVolume(pod *corev1api.Pod, volumeName string) bool {
+	if kube.IsAutoCreatedTokenName(pod.Spec.ServiceAccountName, volumeName) {
+		return true
+	}
+	if !strings.HasPrefix(volumeName, pod.Spec.ServiceAccountName+"-token-") {
+		return false
+	}
+	for _, container := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
+		for _, mount := range container.VolumeMounts {
+			if mount.Name == volumeName && mount.MountPath == serviceAccountTokenMountPath {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterVolumeMounts(mounts []corev1api.VolumeMount, tokenVolumes sets.Set[string]) []corev1api.VolumeMount {
 	var preserved []corev1api.VolumeMount
 	for _, mount := range mounts {
-		if !strings.HasPrefix(mount.Name, prefix) {
+		if !tokenVolumes.Has(mount.Name) {
 			preserved = append(preserved, mount)
 		}
 	}
 	return preserved
 }
 
-func filterContainerVolumeMounts(containers []corev1api.Container, prefix string) []corev1api.Container {
+func filterContainerVolumeMounts(containers []corev1api.Container, tokenVolumes sets.Set[string]) []corev1api.Container {
 	for i, container := range containers {
-		containers[i].VolumeMounts = filterVolumeMounts(container.VolumeMounts, prefix)
+		containers[i].VolumeMounts = filterVolumeMounts(container.VolumeMounts, tokenVolumes)
 	}
 	return containers
 }
 
-func filterEphemeralContainerVolumeMounts(containers []corev1api.EphemeralContainer, prefix string) []corev1api.EphemeralContainer {
+func filterEphemeralContainerVolumeMounts(containers []corev1api.EphemeralContainer, tokenVolumes sets.Set[string]) []corev1api.EphemeralContainer {
 	for i, container := range containers {
-		containers[i].VolumeMounts = filterVolumeMounts(container.VolumeMounts, prefix)
+		containers[i].VolumeMounts = filterVolumeMounts(container.VolumeMounts, tokenVolumes)
 	}
 	return containers
 }

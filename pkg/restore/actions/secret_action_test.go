@@ -52,7 +52,7 @@ func TestSecretActionExecute(t *testing.T) {
 			input: &corev1api.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "foo",
-					Name:      "default-token-sfafa",
+					Name:      "default-token-x7k2p",
 				},
 				Type: corev1api.SecretTypeOpaque,
 			},
@@ -60,7 +60,7 @@ func TestSecretActionExecute(t *testing.T) {
 			output: &corev1api.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "foo",
-					Name:      "default-token-sfafa",
+					Name:      "default-token-x7k2p",
 				},
 				Type: corev1api.SecretTypeOpaque,
 			},
@@ -70,7 +70,7 @@ func TestSecretActionExecute(t *testing.T) {
 			input: &corev1api.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "foo",
-					Name:      "default-token-sfafa",
+					Name:      "default-token-x7k2p",
 				},
 				Type: corev1api.SecretTypeServiceAccountToken,
 			},
@@ -105,6 +105,45 @@ func TestSecretActionExecute(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "foo",
 					Name:      "my-token",
+					Annotations: map[string]string{
+						"key": "value",
+					},
+				},
+				Type: corev1api.SecretTypeServiceAccountToken,
+				Data: map[string][]byte{
+					"key": []byte("value"),
+				},
+			},
+		},
+		{
+			name: "not auto created service account token with the prefix of an auto created one",
+			input: &corev1api.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "foo",
+					Name:      "default-token-ci",
+					Annotations: map[string]string{
+						"kubernetes.io/service-account.uid": "uid",
+						"key":                               "value",
+					},
+				},
+				Type: corev1api.SecretTypeServiceAccountToken,
+				Data: map[string][]byte{
+					"token":  []byte("token"),
+					"ca.crt": []byte("ca"),
+					"key":    []byte("value"),
+				},
+			},
+			serviceAccount: &corev1api.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "foo",
+					Name:      "default",
+				},
+			},
+			skipped: false,
+			output: &corev1api.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "foo",
+					Name:      "default-token-ci",
 					Annotations: map[string]string{
 						"key": "value",
 					},

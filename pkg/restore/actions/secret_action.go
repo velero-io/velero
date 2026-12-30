@@ -18,8 +18,6 @@ package actions
 
 import (
 	"context"
-	"fmt"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
@@ -79,8 +77,8 @@ func (s *SecretAction) Execute(input *velero.RestoreItemActionExecuteInput) (*ve
 		return nil, errors.Wrap(err, "unable to list the service accounts")
 	}
 	for _, sa := range list.Items {
-		if strings.HasPrefix(secret.Name, fmt.Sprintf("%s-token-", sa.Name)) {
-			log.Debug("auto created service account token secret found - excluding this secret")
+		if kube.IsAutoCreatedTokenName(sa.Name, secret.Name) {
+			log.Info("auto created service account token secret found - excluding this secret")
 			return &velero.RestoreItemActionExecuteOutput{
 				UpdatedItem: input.Item,
 				SkipRestore: true,

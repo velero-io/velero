@@ -56,18 +56,23 @@ func TestServiceAccountActionExecute(t *testing.T) {
 		},
 		{
 			name:     "match - first",
-			secrets:  []string{"bar-token-a1b2c", "a", "baz"},
+			secrets:  []string{"bar-token-x7k2p", "a", "baz"},
 			expected: []string{"a", "baz"},
 		},
 		{
 			name:     "match - middle",
-			secrets:  []string{"a", "bar-token-a1b2c", "baz"},
+			secrets:  []string{"a", "bar-token-x7k2p", "baz"},
 			expected: []string{"a", "baz"},
 		},
 		{
 			name:     "match - end",
-			secrets:  []string{"a", "baz", "bar-token-a1b2c"},
+			secrets:  []string{"a", "baz", "bar-token-x7k2p"},
 			expected: []string{"a", "baz"},
+		},
+		{
+			name:     "manually created token with the same prefix is kept",
+			secrets:  []string{"bar-token-ci", "bar-token-x7k2p", "bar-token-admin"},
+			expected: []string{"bar-token-ci", "bar-token-admin"},
 		},
 	}
 
