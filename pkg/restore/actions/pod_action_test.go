@@ -278,6 +278,42 @@ func TestPodActionExecute(t *testing.T) {
 			},
 		},
 		{
+			// Kubernetes does not mount the token in ephemeral containers, so the user added this volume.
+			name: "manually created token mounted only by an ephemeral container should be kept",
+			obj: corev1api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
+				Spec: corev1api.PodSpec{
+					ServiceAccountName: "foo",
+					Volumes: []corev1api.Volume{
+						{Name: "foo-token-ci"},
+					},
+					EphemeralContainers: []corev1api.EphemeralContainer{
+						{EphemeralContainerCommon: corev1api.EphemeralContainerCommon{
+							VolumeMounts: []corev1api.VolumeMount{
+								{Name: "foo-token-ci", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount"},
+							},
+						}},
+					},
+				},
+			},
+			expectedRes: corev1api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
+				Spec: corev1api.PodSpec{
+					ServiceAccountName: "foo",
+					Volumes: []corev1api.Volume{
+						{Name: "foo-token-ci"},
+					},
+					EphemeralContainers: []corev1api.EphemeralContainer{
+						{EphemeralContainerCommon: corev1api.EphemeralContainerCommon{
+							VolumeMounts: []corev1api.VolumeMount{
+								{Name: "foo-token-ci", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount"},
+							},
+						}},
+					},
+				},
+			},
+		},
+		{
 			name: "containers and initContainers with no volume mounts should not error",
 			obj: corev1api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
