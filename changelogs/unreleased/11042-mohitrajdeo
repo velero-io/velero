@@ -1,0 +1,1 @@
+Deep-copy volumeTopology in ToSystemAffinity before appending requirements to avoid mutating the caller's slice
