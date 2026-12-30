@@ -366,17 +366,18 @@ The data flow for volume backup/restore is not changed. Merely, in Format 1.x, t
 Below is the spec of RSD:
 ```go
 type StorageDescriptor struct {
-	// FormatVersion records the storage format and is preserved on routine RSD updates.
-	FormatVersion     string               `json:"formatVersion"`
-	BSLID             string               `json:"bslID"`
-	Encryption        []EncryptionEnvelope `json:"encryption"`
-   KeyFingerprint    string               `json:"keyFingerprint"`   
-	HeaderChecksum    string               `json:"headerChecksum"`
+	FormatVersion  string               `json:"formatVersion"`
+	BSLID          string               `json:"bslID"`
+	ActiveID       string               `json:"activeID"`
+	Encryption     []EncryptionEnvelope `json:"encryption"`
+	HeaderChecksum string               `json:"headerChecksum"`
 }
 
 type EncryptionEnvelope struct {
-    WrappedKey       string `json:"wrappedKey"`
-    Salt             string `json:"salt"`
+	ID             string `json:"id"`
+	WrappedKey     string `json:"wrappedKey"`
+	KeyFingerprint string `json:"keyFingerprint"`
+	Salt           string `json:"salt"`
 }
 ```
 
