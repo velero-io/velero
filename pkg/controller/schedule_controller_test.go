@@ -163,6 +163,12 @@ func TestReconcileOfSchedule(t *testing.T) {
 			expectedLastSkipped: "2017-01-01 12:00:00",
 		},
 		{
+			name:          "schedule that never fires does not trigger a backup",
+			schedule:      newScheduleBuilder(velerov1.SchedulePhaseNew).CronSchedule("0 0 31 2 *").Result(),
+			fakeClockTime: "2017-01-01 12:00:00",
+			expectedPhase: string(velerov1.SchedulePhaseEnabled),
+		},
+		{
 			name:          "schedule already has backup in New state.",
 			schedule:      newScheduleBuilder(velerov1.SchedulePhaseEnabled).CronSchedule("@every 5m").LastBackupTime("2000-01-01 00:00:00").Result(),
 			expectedPhase: string(velerov1.SchedulePhaseEnabled),
@@ -396,6 +402,22 @@ func TestGetNextRunTime(t *testing.T) {
 			assert.Equal(t, test.expectedDue, due)
 			// ignore diffs of under a second. the cron library does some rounding.
 			assert.WithinDuration(t, expectedNextRunTime, nextRunTime, time.Second)
+		})
+	}
+}
+
+func TestGetNextRunTimeNeverFires(t *testing.T) {
+	now := time.Date(2017, 8, 10, 12, 27, 0, 0, time.UTC)
+
+	for _, spec := range []string{"0 0 31 2 *", "0 0 31 4,6,9,11 *", "@manual"} {
+		t.Run(spec, func(t *testing.T) {
+			s := builder.ForSchedule("velero", "schedule-1").CronSchedule(spec).LastBackupTime("2017-08-01 00:00:00").Result()
+			cronSchedule, errs := parseCronSchedule(s, velerotest.NewLogger())
+			require.Empty(t, errs)
+
+			due, nextRunTime := getNextRunTime(s, cronSchedule, now)
+			assert.False(t, due)
+			assert.True(t, nextRunTime.IsZero())
 		})
 	}
 }

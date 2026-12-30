@@ -316,6 +316,11 @@ func getNextRunTime(schedule *velerov1.Schedule, cronSchedule cron.Schedule, asO
 
 	nextRunTime := cronSchedule.Next(lastBackupTime)
 
+	// Next returns the zero time when the schedule never fires, e.g. "0 0 31 2 *" or "@manual".
+	if nextRunTime.IsZero() {
+		return false, nextRunTime
+	}
+
 	return asOf.After(nextRunTime), nextRunTime
 }
 
