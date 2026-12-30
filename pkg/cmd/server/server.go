@@ -185,6 +185,10 @@ func newServer(f client.Factory, config *config.Config, logger *logrus.Logger) (
 		return nil, errors.New("client-page-size must not be negative")
 	}
 
+	if config.ItemBlockWorkerCount <= 0 {
+		return nil, errors.New("item-block-worker-count must be positive")
+	}
+
 	kubeClient, err := f.KubeClient()
 	if err != nil {
 		return nil, err
