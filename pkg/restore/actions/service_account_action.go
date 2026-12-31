@@ -17,8 +17,6 @@ limitations under the License.
 package actions
 
 import (
-	"strings"
-
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
@@ -55,13 +53,12 @@ func (a *ServiceAccountAction) Execute(input *velero.RestoreItemActionExecuteInp
 	log := a.logger.WithField("serviceaccount", kube.NamespaceAndName(&serviceAccount))
 
 	log.Debug("Checking secrets")
-	check := serviceAccount.Name + "-token-"
 	for i := len(serviceAccount.Secrets) - 1; i >= 0; i-- {
 		secret := &serviceAccount.Secrets[i]
-		log.Debugf("Checking if secret %s matches %s", secret.Name, check)
+		log.Debugf("Checking if secret %s is an auto created token", secret.Name)
 
-		if strings.HasPrefix(secret.Name, check) {
-			// Copy all secrets *except* -token-
+		if kube.IsAutoCreatedTokenName(serviceAccount.Name, secret.Name) {
+			// Copy all secrets *except* the auto created token
 			log.Debug("Match found - excluding this secret")
 			serviceAccount.Secrets = append(serviceAccount.Secrets[:i], serviceAccount.Secrets[i+1:]...)
 			break

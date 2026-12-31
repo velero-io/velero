@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -61,7 +62,18 @@ const (
 // The value contains the name of the node that handles the snapshot for the volume local to that node.
 const VolumeSnapshotContentManagedByLabel = "snapshot.storage.kubernetes.io/managed-by"
 
+// autoCreatedTokenSuffix matches the random suffix of generated names: five characters from the
+// alphabet of k8s.io/apimachinery/pkg/util/rand.
+var autoCreatedTokenSuffix = regexp.MustCompile(`^[bcdfghjklmnpqrstvwxz2456789]{5}$`)
+
 var ErrorPodVolumeIsNotPVC = errors.New("pod volume is not a PVC")
+
+// IsAutoCreatedTokenName returns whether name is one that Kubernetes generates for the token secret of
+// the service account: <service account name>-token-<random suffix>.
+func IsAutoCreatedTokenName(serviceAccountName, name string) bool {
+	suffix, found := strings.CutPrefix(name, serviceAccountName+"-token-")
+	return found && autoCreatedTokenSuffix.MatchString(suffix)
+}
 
 // NamespaceAndName returns a string in the format <namespace>/<name>
 func NamespaceAndName(objMeta metav1.Object) string {
