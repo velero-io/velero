@@ -577,6 +577,10 @@ func (o *Options) Validate(c *cobra.Command, args []string, f client.Factory) er
 		return errors.New("--pod-volume-operation-timeout must be non-negative")
 	}
 
+	if o.ItemBlockWorkerCount < 0 {
+		return errors.New("--item-block-worker-count must not be negative")
+	}
+
 	crClient, err := f.KubebuilderClient()
 	if err != nil {
 		return fmt.Errorf("fail to create go-client %w", err)

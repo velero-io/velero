@@ -47,6 +47,10 @@ func (p *ItemBlockWorkerPool) GetInputChannel() chan ItemBlockInput {
 }
 
 func StartItemBlockWorkerPool(ctx context.Context, workers int, log logrus.FieldLogger) *ItemBlockWorkerPool {
+	// A pool with no workers would never process ItemBlocks and backups
+	// would block forever waiting for results, so always run at least one.
+	workers = max(workers, 1)
+
 	// Buffer will hold up to 10 ItemBlocks waiting for processing
 	inputChannel := make(chan ItemBlockInput, max(workers, 10))
 

@@ -269,6 +269,25 @@ func Test_newServer(t *testing.T) {
 	require.Error(t, err)
 }
 
+func Test_newServerItemBlockWorkerCount(t *testing.T) {
+	for _, count := range []int{0, -1} {
+		factory := &mocks.Factory{}
+		factory.On("SetClientQPS", mock.Anything).Return().
+			On("SetClientBurst", mock.Anything).Return().
+			On("KubeClient").Return(nil, errors.New("kube client error"))
+
+		_, err := newServer(factory, &config.Config{
+			UploaderType:         uploader.KopiaType,
+			ClientQPS:            1,
+			ClientBurst:          1,
+			ClientPageSize:       100,
+			ItemBlockWorkerCount: count,
+		}, logrus.New())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "item-block-worker-count must be positive")
+	}
+}
+
 func Test_namespaceExists(t *testing.T) {
 	client := kubefake.NewSimpleClientset(&corev1api.Namespace{
 		ObjectMeta: metav1.ObjectMeta{

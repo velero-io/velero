@@ -18,6 +18,7 @@ package install
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -356,4 +357,22 @@ func TestExcludeNamespaceFromBackupFlag(t *testing.T) {
 			assert.Equal(t, tc.expected, veleroOptions.ExcludeNamespaceFromBackup)
 		})
 	}
+}
+
+func TestValidateItemBlockWorkerCount(t *testing.T) {
+	o := NewInstallOptions()
+	o.NoDefaultBackupLocation = true
+	o.UseVolumeSnapshots = false
+	o.NoSecret = true
+	o.ItemBlockWorkerCount = -1
+
+	f := &factorymocks.Factory{}
+	f.On("KubebuilderClient").Return(nil, errors.New("client error"))
+
+	c := makeValidateCmd()
+	c.SetContext(context.Background())
+
+	err := o.Validate(c, []string{}, f)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--item-block-worker-count must not be negative")
 }
