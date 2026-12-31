@@ -1,0 +1,1 @@
+Keep the versions list in site/config.yaml valid YAML when generating Velero documentation on Linux.
