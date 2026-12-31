@@ -58,6 +58,7 @@ type backupOperationsReconciler struct {
 	newPluginManager  func(logger logrus.FieldLogger) clientmgmt.Manager
 	backupStoreGetter persistence.ObjectBackupStoreGetter
 	metrics           *metrics.ServerMetrics
+	backupTracker     BackupTracker
 }
 
 func NewBackupOperationsReconciler(
@@ -68,6 +69,7 @@ func NewBackupOperationsReconciler(
 	backupStoreGetter persistence.ObjectBackupStoreGetter,
 	metrics *metrics.ServerMetrics,
 	itemOperationsMap *itemoperationmap.BackupItemOperationsMap,
+	backupTracker BackupTracker,
 ) *backupOperationsReconciler {
 	abor := &backupOperationsReconciler{
 		Client:            client,
@@ -78,6 +80,7 @@ func NewBackupOperationsReconciler(
 		newPluginManager:  newPluginManager,
 		backupStoreGetter: backupStoreGetter,
 		metrics:           metrics,
+		backupTracker:     backupTracker,
 	}
 	if abor.frequency <= 0 {
 		abor.frequency = defaultBackupOperationsFrequency
@@ -135,6 +138,11 @@ func (c *backupOperationsReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
+	// The tracker is in memory and starts empty after a restart, and only the
+	// backup controller adds to it, so record the backup here too or it would
+	// be missing from the tracker until it finishes.
+	c.backupTracker.AddPostProcessing(backup.Namespace, backup.Name)
+
 	loc := &velerov1api.BackupStorageLocation{}
 	if err := c.Get(ctx, client.ObjectKey{
 		Namespace: req.Namespace,
@@ -147,6 +155,7 @@ func (c *backupOperationsReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			log.Warnf("Cannot check progress on Backup operations because backup storage location %s could not be retrieved: %s; marking backup PartiallyFailed", backup.Spec.StorageLocation, err.Error())
 			backup.Status.Phase = velerov1api.BackupPhasePartiallyFailed
 		}
+		c.backupTracker.Delete(backup.Namespace, backup.Name)
 		err2 := c.updateBackupAndOperationsJSON(ctx, original, backup, nil, &itemoperationmap.OperationsForBackup{ErrsSinceUpdate: []string{err.Error()}}, false, false)
 		if err2 != nil {
 			log.WithError(err2).Error("error updating Backup")
@@ -157,6 +166,7 @@ func (c *backupOperationsReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if loc.Spec.AccessMode == velerov1api.BackupStorageLocationAccessModeReadOnly {
 		log.Infof("Cannot check progress on Backup operations because backup storage location %s is currently in read-only mode; marking backup PartiallyFailed", loc.Name)
 		backup.Status.Phase = velerov1api.BackupPhasePartiallyFailed
+		c.backupTracker.Delete(backup.Namespace, backup.Name)
 
 		err := c.updateBackupAndOperationsJSON(ctx, original, backup, nil, &itemoperationmap.OperationsForBackup{ErrsSinceUpdate: []string{"BSL is read-only"}}, false, false)
 		if err != nil {

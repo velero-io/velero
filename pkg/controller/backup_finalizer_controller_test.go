@@ -77,6 +77,7 @@ func TestBackupFinalizerReconcileRunsTerminalVGSCleanup(t *testing.T) {
 		client:         client,
 		globalCRClient: velerotest.NewFakeControllerRuntimeClient(t, backup),
 		log:            logrus.New(),
+		backupTracker:  NewBackupTracker(),
 	}
 
 	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{
@@ -127,6 +128,7 @@ func TestBackupFinalizerReconcileCleansVGSAfterFailedBackup(t *testing.T) {
 		client:         client,
 		globalCRClient: globalClient,
 		log:            logrus.New(),
+		backupTracker:  NewBackupTracker(),
 	}
 
 	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{
@@ -498,4 +500,20 @@ func TestBackupFinalizerReconcile_PutBackupContentsFail(t *testing.T) {
 				"CompletionTimestamp should not be set when PutBackupContents fails")
 		})
 	}
+}
+
+func TestBackupFinalizerReconcileUntracksTerminalBackup(t *testing.T) {
+	backup := builder.ForBackup(velerov1api.DefaultNamespace, "backup-1").
+		Phase(velerov1api.BackupPhasePartiallyFailed).Result()
+	client := velerotest.NewFakeControllerRuntimeClient(t, backup)
+	reconciler, _ := mockBackupFinalizerReconciler(client, client, testclocks.NewFakeClock(time.Now()))
+	tracker := NewBackupTracker()
+	reconciler.backupTracker = tracker
+	// The operations controller can move a backup straight to PartiallyFailed,
+	// which leaves it tracked unless something removes it.
+	tracker.AddPostProcessing(backup.Namespace, backup.Name)
+
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: backup.Namespace, Name: backup.Name}})
+	require.NoError(t, err)
+	assert.False(t, tracker.Contains(backup.Namespace, backup.Name))
 }
