@@ -1,5 +1,5 @@
 /*
-Copyright 2020 the Velero contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -178,6 +178,8 @@ func (e *DefaultWaitExecHookHandler) HandleHooks(
 						cancel()
 						return
 					}
+					// The hook is already recorded as failed, so move on to the next one.
+					continue
 				}
 				eh := &velerov1api.ExecHook{
 					Container: hook.Hook.Container,
