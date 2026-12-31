@@ -172,9 +172,9 @@ type CSISnapshotSpec struct {
     // +optional
     SnapshotHandle string `json:"snapshotHandle,omitempty"`
 
-    // DeletionSecretRef is the secret the CSI driver needs to delete the snapshot
+    // SnapshotterSecretRef is the secret the CSI driver uses for operations on the snapshot
     // +optional
-    DeletionSecretRef *corev1api.SecretReference `json:"deletionSecretRef,omitempty"`
+    SnapshotterSecretRef *corev1api.SecretReference `json:"snapshotterSecretRef,omitempty"`
 
     // ManagedByLabelValue is the value of the snapshot.storage.kubernetes.io/managed-by
     // label of the VolumeSnapshotContent, when set
@@ -452,7 +452,7 @@ The design adds no events.
 
 | kind | key | on | meaning |
 |---|---|---|---|
-| spec fields | `spec.csiSnapshot.snapshotHandle`, `deletionSecretRef`, `managedByLabelValue` | DataUpload | the snapshot's handle and what its deletion needs; written by the backup action at creation, read by the exposer and by the DataUpload delete item action ([retaining the snapshot](#retaining-the-snapshot)) |
+| spec fields | `spec.csiSnapshot.snapshotHandle`, `snapshotterSecretRef`, `managedByLabelValue` | DataUpload | the snapshot's handle and what its deletion needs; written by the backup action at creation, read by the exposer and by the DataUpload delete item action ([retaining the snapshot](#retaining-the-snapshot)) |
 | configuration | `backupPVC.<storage class>.requireBaseSnapshotForDelta` | node-agent configuration | the manual setting, read by the exposer when the driver declares nothing ([configuration](#configuration)) |
 | interface method | `SnapshotExposer.OnCompleted` | pkg/exposer | the exposer's step at completion, called by the DataUpload controller before `CleanUp` |
 | repository snapshot tag | `cbt-snapshot-handle` | block data mover repository snapshot | the CSI handle of the backup's snapshot, written by the block uploader ([releasing the base at completion](#releasing-the-base-at-completion)) |

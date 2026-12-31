@@ -102,10 +102,33 @@ spec:
                   driver:
                     description: Driver is the driver used by the VolumeSnapshotContent
                     type: string
+                  managedByLabelValue:
+                    description: |-
+                      ManagedByLabelValue is the value of the snapshot.storage.kubernetes.io/managed-by
+                      label of the VolumeSnapshotContent, when set
+                    type: string
                   snapshotClass:
                     description: SnapshotClass is the name of the snapshot class that
                       the volume snapshot is created with
                     type: string
+                  snapshotHandle:
+                    description: SnapshotHandle is the CSI handle of the snapshot
+                      to be backed up
+                    type: string
+                  snapshotterSecretRef:
+                    description: SnapshotterSecretRef is the secret the CSI driver
+                      uses for operations on the snapshot
+                    properties:
+                      name:
+                        description: name is unique within a namespace to reference
+                          a secret resource.
+                        type: string
+                      namespace:
+                        description: namespace defines the space within which the
+                          secret name must be unique.
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
                   storageClass:
                     description: StorageClass is the name of the storage class of
                       the PVC that the volume snapshot is created from

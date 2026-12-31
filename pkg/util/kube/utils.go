@@ -61,6 +61,14 @@ const (
 // The value contains the name of the node that handles the snapshot for the volume local to that node.
 const VolumeSnapshotContentManagedByLabel = "snapshot.storage.kubernetes.io/managed-by"
 
+// VolumeSnapshotContentDeletionSecretNameAnnotation and VolumeSnapshotContentDeletionSecretNamespaceAnnotation
+// are applied by the snapshot controller to the VolumeSnapshotContent object.
+// They name the secret the CSI driver needs to delete the snapshot.
+const (
+	VolumeSnapshotContentDeletionSecretNameAnnotation      = "snapshot.storage.kubernetes.io/deletion-secret-name"      // #nosec G101
+	VolumeSnapshotContentDeletionSecretNamespaceAnnotation = "snapshot.storage.kubernetes.io/deletion-secret-namespace" // #nosec G101
+)
+
 var ErrorPodVolumeIsNotPVC = errors.New("pod volume is not a PVC")
 
 // NamespaceAndName returns a string in the format <namespace>/<name>
