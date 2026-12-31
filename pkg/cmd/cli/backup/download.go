@@ -80,7 +80,7 @@ func NewDownloadOptions() *DownloadOptions {
 
 func (o *DownloadOptions) BindFlags(flags *pflag.FlagSet) {
 	flags.StringVarP(&o.Output, "output", "o", o.Output, "Path to output file. Defaults to <NAME>-data.tar.gz in the current directory.")
-	flags.BoolVar(&o.Force, "force", o.Force, "Forces the download and will overwrite file if it exists already.")
+	flags.BoolVar(&o.Force, "force", o.Force, "Forces the download and will overwrite an existing regular file. Directories, symlinks, and special files are rejected.")
 	flags.DurationVar(&o.Timeout, "timeout", o.Timeout, "Maximum time to wait to process download request.")
 	flags.BoolVar(&o.InsecureSkipTLSVerify, "insecure-skip-tls-verify", o.InsecureSkipTLSVerify, "If true, the object store's TLS certificate will not be checked for validity. This is insecure and susceptible to man-in-the-middle attacks. Not recommended for production.")
 	flags.StringVar(&o.caCertFile, "cacert", o.caCertFile, "Path to a certificate bundle to use when verifying TLS connections. If not specified, the CA certificate from the BackupStorageLocation will be used if available.")
@@ -137,6 +137,13 @@ func (o *DownloadOptions) Run(c *cobra.Command, f client.Factory) error {
 
 	var backupDest *os.File
 	if o.Force {
+		destination, statErr := os.Lstat(o.Output)
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return statErr
+		}
+		if statErr == nil && !destination.Mode().IsRegular() {
+			return errors.Errorf("cannot overwrite non-regular output path %q", o.Output)
+		}
 		// Keep an existing archive intact until its replacement is complete.
 		backupDest, err = os.CreateTemp(filepath.Dir(o.Output), ".velero-download-*")
 	} else {

@@ -57,6 +57,8 @@ func testDownloadPreservesDestination(t *testing.T, subprocess bool) {
 		{"forced interrupted response", true, true, "partial", false},
 		{"forced successful replacement", true, true, "success", true},
 		{"new failed download", false, false, "http-error", false},
+		{"new forced failed download", true, false, "http-error", false},
+		{"new forced successful download", true, false, "success", true},
 		{"existing file without force", false, true, "success", false},
 		{"new successful download", false, false, "success", true},
 	} {
@@ -77,7 +79,7 @@ func testDownloadPreservesDestination(t *testing.T, subprocess bool) {
 				t.Logf("%s", logs)
 				err = commandErr
 			} else {
-				err = runDownloadOutput(t, output, test.response, test.force)
+				err = runDownloadOutput(t, output, test.response, test.force, nil)
 			}
 			if test.success {
 				require.NoError(t, err)
@@ -110,14 +112,14 @@ func TestDownloadOutputHelper(t *testing.T) {
 	if output == "" {
 		t.Skip("subprocess helper")
 	}
-	if err := runDownloadOutput(t, output, os.Getenv("VELERO_DOWNLOAD_TEST_RESPONSE"), os.Getenv("VELERO_DOWNLOAD_TEST_FORCE") == "true"); err != nil {
+	if err := runDownloadOutput(t, output, os.Getenv("VELERO_DOWNLOAD_TEST_RESPONSE"), os.Getenv("VELERO_DOWNLOAD_TEST_FORCE") == "true", nil); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
 // Exercise the same download path in process so package coverage includes it.
-func runDownloadOutput(t *testing.T, output, response string, force bool) error {
+func runDownloadOutput(t *testing.T, output, response string, force bool, requests *int) error {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		switch response {
@@ -135,6 +137,9 @@ func runDownloadOutput(t *testing.T, output, response string, force bool) error 
 		WithObjects(builder.ForBackup("velero", "backup").Result()).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, client kbclient.WithWatch, obj kbclient.Object, opts ...kbclient.CreateOption) error {
+				if requests != nil {
+					*requests++
+				}
 				request := obj.(*velerov1.DownloadRequest)
 				request.Status.DownloadURL = server.URL
 				return client.Create(ctx, request, opts...)
@@ -149,4 +154,51 @@ func runDownloadOutput(t *testing.T, output, response string, force bool) error 
 	options.Timeout = time.Second
 	require.NoError(t, options.Complete([]string{"backup"}))
 	return options.Run(&cobra.Command{}, factory)
+}
+
+func TestForcedDownloadRejectsNonRegularDestination(t *testing.T) {
+	for _, kind := range []string{"directory", "symlink", "dangling symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			directory := t.TempDir()
+			output := filepath.Join(directory, "backup.tar.gz")
+			target := filepath.Join(directory, "target")
+			switch kind {
+			case "directory":
+				require.NoError(t, os.Mkdir(output, 0700))
+			case "symlink":
+				require.NoError(t, os.WriteFile(target, []byte("previous archive"), 0600))
+				fallthrough
+			case "dangling symlink":
+				if err := os.Symlink(target, output); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			}
+			assertDownloadRejectsOutput(t, output)
+			if kind == "symlink" {
+				content, err := os.ReadFile(target)
+				require.NoError(t, err)
+				require.Equal(t, "previous archive", string(content))
+			}
+			if kind != "directory" {
+				link, err := os.Readlink(output)
+				require.NoError(t, err)
+				require.Equal(t, target, link)
+			}
+		})
+	}
+}
+
+func assertDownloadRejectsOutput(t *testing.T, output string) {
+	t.Helper()
+	before, err := os.Lstat(output)
+	require.NoError(t, err)
+	requests := 0
+	require.Error(t, runDownloadOutput(t, output, "success", true, &requests))
+	require.Zero(t, requests, "invalid destinations must fail before requesting a download")
+	after, err := os.Lstat(output)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after), "destination must remain unchanged")
+	temporary, err := filepath.Glob(filepath.Join(filepath.Dir(output), ".velero-download-*"))
+	require.NoError(t, err)
+	require.Empty(t, temporary, "temporary download file leaked")
 }
