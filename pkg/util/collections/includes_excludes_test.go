@@ -1055,7 +1055,9 @@ func TestShouldExcluded(t *testing.T) {
 
 			var ie IncludesExcludesInterface
 			if tc.filterType == "global" {
-				ie = GetGlobalResourceIncludesExcludes(setupDiscoveryClientWithResources(tc.apiResources), logger, tc.clusterIncludes, tc.clusterExcludes, tc.includeClusterResources, *NewNamespaceIncludesExcludes())
+				var err error
+				ie, err = GetGlobalResourceIncludesExcludes(setupDiscoveryClientWithResources(tc.apiResources), logger, tc.clusterIncludes, tc.clusterExcludes, tc.includeClusterResources, *NewNamespaceIncludesExcludes())
+				require.NoError(t, err)
 			} else if tc.filterType == "scope" {
 				ie = GetScopeResourceIncludesExcludes(setupDiscoveryClientWithResources(tc.apiResources), logger, []string{}, []string{}, tc.clusterIncludes, tc.clusterExcludes, *NewNamespaceIncludesExcludes())
 			}
@@ -1514,4 +1516,148 @@ func TestNamespaceIncludesExcludesIncludeEverythingWithExcludedByLabel(t *testin
 			assert.Equal(t, tc.want, nie.IncludeEverything())
 		})
 	}
+}
+
+func TestGenerateIncludesExcludes(t *testing.T) {
+	mapFunc := func(item string) string {
+		if item == "skip" {
+			return ""
+		}
+		return item + ".mapped"
+	}
+
+	tests := []struct {
+		name         string
+		includes     []string
+		excludes     []string
+		wantIncludes []string
+		wantExcludes []string
+		wantErr      string
+	}{
+		{
+			name:         "maps includes and excludes and omits empty mapped keys",
+			includes:     []string{"pods", "skip"},
+			excludes:     []string{"secrets", "skip"},
+			wantIncludes: []string{"pods.mapped"},
+			wantExcludes: []string{"secrets.mapped"},
+		},
+		{
+			name:         "wildcard include is preserved and partial glob exclude is allowed",
+			includes:     []string{"*"},
+			excludes:     []string{"*.bar"},
+			wantIncludes: []string{"*"},
+			wantExcludes: []string{"*.bar.mapped"},
+		},
+		{
+			name:     "wildcard '*' in excludes returns error",
+			includes: []string{"pods"},
+			excludes: []string{"*"},
+			wantErr:  "excludes list cannot contain '*'",
+		},
+		{
+			name:     "wildcard '*' among multiple excludes returns error",
+			includes: []string{"*"},
+			excludes: []string{"pods", "*"},
+			wantErr:  "excludes list cannot contain '*'",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := generateIncludesExcludes(tc.includes, tc.excludes, mapFunc)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wantIncludes, got.GetIncludes())
+			assert.Equal(t, tc.wantExcludes, got.GetExcludes())
+		})
+	}
+}
+
+func TestGetResourceIncludesExcludes(t *testing.T) {
+	apiResources := []*test.APIResource{
+		test.Pods(),
+		test.Deployments(),
+		test.Secrets(),
+	}
+
+	tests := []struct {
+		name         string
+		includes     []string
+		excludes     []string
+		wantIncludes []string
+		wantExcludes []string
+		wantErr      string
+	}{
+		{
+			name:         "resolves known resources and keeps unresolvable items",
+			includes:     []string{"deployments.apps", "unresolvable"},
+			excludes:     []string{"secrets"},
+			wantIncludes: []string{"deployments.apps", "unresolvable"},
+			wantExcludes: []string{"secrets"},
+		},
+		{
+			name:         "partial glob pattern in excludes succeeds",
+			includes:     []string{"*"},
+			excludes:     []string{"*.apps"},
+			wantIncludes: []string{"*"},
+			wantExcludes: []string{"*.apps"},
+		},
+		{
+			name:     "wildcard '*' in excludes returns error",
+			includes: []string{"pods"},
+			excludes: []string{"*"},
+			wantErr:  "excludes list cannot contain '*'",
+		},
+		{
+			name:     "wildcard '*' alongside other excludes returns error",
+			excludes: []string{"pods", "*"},
+			wantErr:  "excludes list cannot contain '*'",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			helper := setupDiscoveryClientWithResources(apiResources)
+			got, err := GetResourceIncludesExcludes(helper, tc.includes, tc.excludes)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wantIncludes, got.GetIncludes())
+			assert.Equal(t, tc.wantExcludes, got.GetExcludes())
+		})
+	}
+}
+
+func TestGetGlobalResourceIncludesExcludes(t *testing.T) {
+	apiResources := []*test.APIResource{
+		test.Pods(),
+		test.PVs(),
+	}
+	logger := logrus.StandardLogger()
+
+	t.Run("valid includes and excludes returns GlobalIncludesExcludes", func(t *testing.T) {
+		helper := setupDiscoveryClientWithResources(apiResources)
+		got, err := GetGlobalResourceIncludesExcludes(helper, logger, []string{"*"}, []string{"pods"}, nil, *NewNamespaceIncludesExcludes())
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.False(t, got.ShouldInclude("pods"))
+	})
+
+	t.Run("wildcard '*' in excludes returns error", func(t *testing.T) {
+		helper := setupDiscoveryClientWithResources(apiResources)
+		got, err := GetGlobalResourceIncludesExcludes(helper, logger, []string{"pods"}, []string{"*"}, nil, *NewNamespaceIncludesExcludes())
+		require.EqualError(t, err, "excludes list cannot contain '*'")
+		assert.Nil(t, got)
+	})
 }

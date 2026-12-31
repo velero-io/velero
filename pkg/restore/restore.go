@@ -217,21 +217,27 @@ func (kr *kubernetesRestorer) RestoreWithResolvers(
 	}
 
 	// Get resource includes-excludes.
-	resourceIncludesExcludes := collections.GetResourceIncludesExcludes(
+	resourceIncludesExcludes, err := collections.GetResourceIncludesExcludes(
 		kr.discoveryHelper,
 		req.Restore.Spec.IncludedResources,
 		req.Restore.Spec.ExcludedResources,
 	)
+	if err != nil {
+		return results.Result{}, results.Result{Velero: []string{err.Error()}}
+	}
 
 	// Get resource status includes-excludes. Defaults to excluding all resources
 	var restoreStatusIncludesExcludes *collections.IncludesExcludes
 
 	if req.Restore.Spec.RestoreStatus != nil {
-		restoreStatusIncludesExcludes = collections.GetResourceIncludesExcludes(
+		restoreStatusIncludesExcludes, err = collections.GetResourceIncludesExcludes(
 			kr.discoveryHelper,
 			req.Restore.Spec.RestoreStatus.IncludedResources,
 			req.Restore.Spec.RestoreStatus.ExcludedResources,
 		)
+		if err != nil {
+			return results.Result{}, results.Result{Velero: []string{err.Error()}}
+		}
 	}
 
 	// Get namespace includes-excludes.

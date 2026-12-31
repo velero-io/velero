@@ -237,11 +237,16 @@ func getResourceHooks(hookSpecs []velerov1api.BackupResourceHookSpec, discoveryH
 }
 
 func getResourceHook(hookSpec velerov1api.BackupResourceHookSpec, discoveryHelper discovery.Helper) (hook.ResourceHook, error) {
+	resources, err := collections.GetResourceIncludesExcludes(discoveryHelper, hookSpec.IncludedResources, hookSpec.ExcludedResources)
+	if err != nil {
+		return hook.ResourceHook{}, errors.Wrapf(err, "error getting resource includes/excludes for hook %q", hookSpec.Name)
+	}
+
 	h := hook.ResourceHook{
 		Name: hookSpec.Name,
 		Selector: hook.ResourceHookSelector{
 			Namespaces: collections.NewIncludesExcludes().Includes(hookSpec.IncludedNamespaces...).Excludes(hookSpec.ExcludedNamespaces...),
-			Resources:  collections.GetResourceIncludesExcludes(discoveryHelper, hookSpec.IncludedResources, hookSpec.ExcludedResources),
+			Resources:  resources,
 		},
 		Pre:  hookSpec.PreHooks,
 		Post: hookSpec.PostHooks,
@@ -342,11 +347,16 @@ func (kb *kubernetesBackupper) BackupWithResolvers(
 	}
 
 	if collections.UseOldResourceFilters(backupRequest.Spec) {
-		backupRequest.ResourceIncludesExcludes = collections.GetGlobalResourceIncludesExcludes(kb.discoveryHelper, log,
+		grie, err := collections.GetGlobalResourceIncludesExcludes(kb.discoveryHelper, log,
 			backupRequest.Spec.IncludedResources,
 			backupRequest.Spec.ExcludedResources,
 			backupRequest.Spec.IncludeClusterResources,
 			*backupRequest.NamespaceIncludesExcludes)
+		if err != nil {
+			log.WithError(err).Error("error getting resource includes/excludes")
+			return err
+		}
+		backupRequest.ResourceIncludesExcludes = grie
 	} else {
 		srie := collections.GetScopeResourceIncludesExcludes(kb.discoveryHelper, log,
 			backupRequest.Spec.IncludedNamespaceScopedResources,
