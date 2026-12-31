@@ -36,6 +36,7 @@ import (
 
 	veleroV1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/label"
 )
 
 // ErrNotFound is exported for external packages to check for when a file is
@@ -87,7 +88,7 @@ func getDownloadURL(
 		return "", err
 	}
 
-	reqName := fmt.Sprintf("%s-%s", name, uuid.String())
+	reqName := fmt.Sprintf("%s-%s", label.GetValidName(name), uuid.String())
 	created := builder.ForDownloadRequest(namespace, reqName).Target(kind, name).Result()
 
 	if err := kbClient.Create(ctx, created, &kbclient.CreateOptions{}); err != nil {
