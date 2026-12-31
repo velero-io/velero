@@ -1,0 +1,1 @@
+Stop backup and restore create --wait with an error when the operation is deleted before completion.
