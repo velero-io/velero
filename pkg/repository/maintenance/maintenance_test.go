@@ -1999,6 +1999,108 @@ func TestBuildJobWithPriorityClassName(t *testing.T) {
 	}
 }
 
+func TestBuildJobWithNetworkSettings(t *testing.T) {
+	testCases := []struct {
+		name        string
+		hostAliases []corev1api.HostAlias
+		dnsPolicy   corev1api.DNSPolicy
+		dnsConfig   *corev1api.PodDNSConfig
+	}{
+		{
+			name: "no host aliases or DNS settings on the Velero server",
+		},
+		{
+			name: "host aliases only",
+			hostAliases: []corev1api.HostAlias{
+				{
+					IP:        "10.0.0.10",
+					Hostnames: []string{"s3.example.com", "s3-alt.example.com"},
+				},
+				{
+					IP:        "fd00::10",
+					Hostnames: []string{"s3-v6.example.com"},
+				},
+			},
+		},
+		{
+			name:      "DNS settings only",
+			dnsPolicy: corev1api.DNSNone,
+			dnsConfig: &corev1api.PodDNSConfig{
+				Nameservers: []string{"172.30.0.10"},
+				Searches:    []string{"velero.svc.cluster.local"},
+			},
+		},
+		{
+			name: "host aliases and DNS settings",
+			hostAliases: []corev1api.HostAlias{
+				{
+					IP:        "10.0.0.10",
+					Hostnames: []string{"s3.example.com"},
+				},
+			},
+			dnsPolicy: corev1api.DNSClusterFirst,
+			dnsConfig: &corev1api.PodDNSConfig{
+				Options: []corev1api.PodDNSConfigOption{
+					{
+						Name:  "ndots",
+						Value: func() *string { v := "2"; return &v }(),
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			localScheme := runtime.NewScheme()
+			require.NoError(t, velerov1api.AddToScheme(localScheme))
+			require.NoError(t, appsv1api.AddToScheme(localScheme))
+			require.NoError(t, batchv1api.AddToScheme(localScheme))
+
+			deployment := &appsv1api.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "velero",
+					Namespace: "velero",
+				},
+				Spec: appsv1api.DeploymentSpec{
+					Template: corev1api.PodTemplateSpec{
+						Spec: corev1api.PodSpec{
+							Containers: []corev1api.Container{
+								{
+									Name:  "velero",
+									Image: "velero/velero:latest",
+								},
+							},
+							HostAliases: tc.hostAliases,
+							DNSPolicy:   tc.dnsPolicy,
+							DNSConfig:   tc.dnsConfig,
+						},
+					},
+				},
+			}
+			client := fake.NewClientBuilder().WithScheme(localScheme).WithObjects(deployment).Build()
+
+			repo := &velerov1api.BackupRepository{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-repo",
+					Namespace: "velero",
+				},
+				Spec: velerov1api.BackupRepositorySpec{
+					VolumeNamespace:       "velero",
+					BackupStorageLocation: "default",
+				},
+			}
+
+			job, err := buildJob(client, t.Context(), repo, "default", nil, logrus.InfoLevel, logging.NewFormatFlag(), logrus.New())
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.hostAliases, job.Spec.Template.Spec.HostAliases)
+			assert.Equal(t, tc.dnsPolicy, job.Spec.Template.Spec.DNSPolicy)
+			assert.Equal(t, tc.dnsConfig, job.Spec.Template.Spec.DNSConfig)
+		})
+	}
+}
+
 func TestBuildTolerationsForMaintenanceJob(t *testing.T) {
 	windowsToleration := corev1api.Toleration{
 		Key:      "os",

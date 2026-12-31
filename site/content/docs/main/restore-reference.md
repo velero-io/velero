@@ -75,6 +75,7 @@ By default, Velero will restore resources in the following order:
 * Custom Resource Definitions
 * Namespaces
 * StorageClasses
+* VolumeAttributesClasses
 * VolumeSnapshotClass
 * VolumeSnapshotContents
 * VolumeSnapshots
@@ -106,7 +107,7 @@ It's recommended that you use the default order for your restores. You are able 
 ```shell
 velero server \
 --restore-resource-priorities=customresourcedefinitions,namespaces,storageclasses,\
-volumesnapshotclass.snapshot.storage.k8s.io,volumesnapshotcontents.snapshot.storage.k8s.io,\
+volumeattributesclasses.storage.k8s.io,volumesnapshotclass.snapshot.storage.k8s.io,volumesnapshotcontents.snapshot.storage.k8s.io,\
 volumesnapshots.snapshot.storage.k8s.io,datauploads.velero.io,persistentvolumes,\
 persistentvolumeclaims,clusterroles,roles,serviceaccounts,clusterrolebindings,rolebindings,\
 secrets,configmaps,limitranges,priorityclasses,pods,replicasets.apps,\

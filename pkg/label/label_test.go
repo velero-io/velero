@@ -17,9 +17,13 @@ limitations under the License.
 package label
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	klabels "k8s.io/apimachinery/pkg/labels"
+
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 )
 
 func TestGetValidLabelName(t *testing.T) {
@@ -77,6 +81,19 @@ func TestReturnNameOrHash(t *testing.T) {
 func TestNewSelectorForBackup(t *testing.T) {
 	selector := NewSelectorForBackup("my-backup")
 	assert.Equal(t, "velero.io/backup-name=my-backup", selector.String())
+}
+
+func TestNewLabelsForRestore(t *testing.T) {
+	longName := "restore-" + strings.Repeat("a", 58)
+
+	restoreLabels := NewLabelsForRestore(longName)
+	assert.Equal(t, GetValidName(longName), restoreLabels[velerov1api.RestoreNameLabel])
+	assert.True(t, NewSelectorForRestore(longName).Matches(klabels.Set(restoreLabels)))
+}
+
+func TestNewSelectorForRestore(t *testing.T) {
+	selector := NewSelectorForRestore("my-restore")
+	assert.Equal(t, "velero.io/restore-name=my-restore", selector.String())
 }
 
 func TestNewListOptionsForBackup(t *testing.T) {

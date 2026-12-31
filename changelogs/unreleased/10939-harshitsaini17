@@ -1,0 +1,1 @@
+Reject negative --parallel-files-upload and --parallel-blocks-upload in velero backup create. Before, a negative value was silently ignored and the backup was created with the default.

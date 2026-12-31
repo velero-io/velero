@@ -94,6 +94,21 @@ func GetImagePullSecretsFromVeleroServer(deployment *appsv1api.Deployment) []cor
 	return deployment.Spec.Template.Spec.ImagePullSecrets
 }
 
+// GetHostAliasesFromVeleroServer get the host aliases from the Velero server deployment
+func GetHostAliasesFromVeleroServer(deployment *appsv1api.Deployment) []corev1api.HostAlias {
+	return deployment.Spec.Template.Spec.HostAliases
+}
+
+// GetDNSPolicyFromVeleroServer get the DNS policy from the Velero server deployment
+func GetDNSPolicyFromVeleroServer(deployment *appsv1api.Deployment) corev1api.DNSPolicy {
+	return deployment.Spec.Template.Spec.DNSPolicy
+}
+
+// GetDNSConfigFromVeleroServer get the DNS config from the Velero server deployment
+func GetDNSConfigFromVeleroServer(deployment *appsv1api.Deployment) *corev1api.PodDNSConfig {
+	return deployment.Spec.Template.Spec.DNSConfig
+}
+
 // getVeleroServerImage get the image of the Velero server deployment
 func GetVeleroServerImage(deployment *appsv1api.Deployment) string {
 	return deployment.Spec.Template.Spec.Containers[0].Image

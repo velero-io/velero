@@ -240,6 +240,14 @@ func (o *CreateOptions) Validate(c *cobra.Command, args []string, f client.Facto
 			"They cannot be used together")
 	}
 
+	if o.ParallelFilesUpload < 0 {
+		return fmt.Errorf("parallel-files-upload cannot be negative")
+	}
+
+	if o.ParallelBlocksUpload < 0 {
+		return fmt.Errorf("parallel-blocks-upload cannot be negative")
+	}
+
 	if o.StorageLocation != "" {
 		location := &velerov1api.BackupStorageLocation{}
 		if err := o.client.Get(context.Background(), kbclient.ObjectKey{

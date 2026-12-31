@@ -1,5 +1,5 @@
 /*
-Copyright The Velero Contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -282,7 +282,7 @@ func (r *DataDownloadReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 		log.Info("Data download is accepted")
 
-		exposeParam, err := r.setupExposeParam(dd)
+		exposeParam, err := r.setupExposeParam(ctx, dd)
 		if err != nil {
 			return r.errorOut(ctx, dd, err, "failed to set exposer parameters", log)
 		}
@@ -693,7 +693,7 @@ func (r *DataDownloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 func (r *DataDownloadReconciler) findSnapshotRestoreForPod(ctx context.Context, podObj client.Object) []reconcile.Request {
 	pod := podObj.(*corev1api.Pod)
-	dd, err := findDataDownloadByPod(r.client, *pod)
+	dd, err := findDataDownloadByPod(ctx, r.client, *pod)
 
 	log := r.logger.WithField("pod", pod.Name)
 	if err != nil {
@@ -713,7 +713,7 @@ func (r *DataDownloadReconciler) findSnapshotRestoreForPod(ctx context.Context, 
 
 	if pod.Status.Phase == corev1api.PodRunning {
 		log.Info("Preparing data download")
-		if err = UpdateDataDownloadWithRetry(context.Background(), r.client, types.NamespacedName{Namespace: dd.Namespace, Name: dd.Name}, log,
+		if err = UpdateDataDownloadWithRetry(ctx, r.client, types.NamespacedName{Namespace: dd.Namespace, Name: dd.Name}, log,
 			func(dd *velerov2alpha1api.DataDownload) bool {
 				if isDataDownloadInFinalState(dd) {
 					log.Warnf("datadownload %s is terminated, abort setting it to prepared", dd.Name)
@@ -727,7 +727,7 @@ func (r *DataDownloadReconciler) findSnapshotRestoreForPod(ctx context.Context, 
 			return []reconcile.Request{}
 		}
 	} else if unrecoverable, reason := kube.IsPodUnrecoverable(pod, log); unrecoverable {
-		err := UpdateDataDownloadWithRetry(context.Background(), r.client, types.NamespacedName{Namespace: dd.Namespace, Name: dd.Name}, r.logger.WithField("datadownload", dd.Name),
+		err := UpdateDataDownloadWithRetry(ctx, r.client, types.NamespacedName{Namespace: dd.Namespace, Name: dd.Name}, r.logger.WithField("datadownload", dd.Name),
 			func(dataDownload *velerov2alpha1api.DataDownload) bool {
 				if dataDownload.Spec.Cancel {
 					return false
@@ -897,7 +897,7 @@ func (r *DataDownloadReconciler) closeDataPath(ctx context.Context, ddName strin
 	r.dataPathMgr.RemoveAsyncBR(ddName)
 }
 
-func (r *DataDownloadReconciler) setupExposeParam(dd *velerov2alpha1api.DataDownload) (exposer.GenericRestoreExposeParam, error) {
+func (r *DataDownloadReconciler) setupExposeParam(ctx context.Context, dd *velerov2alpha1api.DataDownload) (exposer.GenericRestoreExposeParam, error) {
 	log := r.logger.WithField("datadownload", dd.Name)
 
 	nodeOS := string(dd.Spec.NodeOS)
@@ -906,7 +906,7 @@ func (r *DataDownloadReconciler) setupExposeParam(dd *velerov2alpha1api.DataDown
 		nodeOS = kube.NodeOSLinux
 	}
 
-	if err := kube.HasNodeWithOS(context.Background(), nodeOS, r.kubeClient.CoreV1()); err != nil {
+	if err := kube.HasNodeWithOS(ctx, nodeOS, r.kubeClient.CoreV1()); err != nil {
 		return exposer.GenericRestoreExposeParam{}, errors.Wrapf(err, "no appropriate node to run datadownload %s/%s", dd.Namespace, dd.Name)
 	}
 
@@ -917,7 +917,7 @@ func (r *DataDownloadReconciler) setupExposeParam(dd *velerov2alpha1api.DataDown
 		}
 	} else {
 		for _, k := range util.ThirdPartyLabels {
-			if v, err := nodeagent.GetLabelValue(context.Background(), r.kubeClient, dd.Namespace, k, nodeOS); err != nil {
+			if v, err := nodeagent.GetLabelValue(ctx, r.kubeClient, dd.Namespace, k, nodeOS); err != nil {
 				if err != nodeagent.ErrNodeAgentLabelNotFound {
 					log.WithError(err).Warnf("Failed to check node-agent label, skip adding host pod label %s", k)
 				}
@@ -934,7 +934,7 @@ func (r *DataDownloadReconciler) setupExposeParam(dd *velerov2alpha1api.DataDown
 		}
 	} else {
 		for _, k := range util.ThirdPartyAnnotations {
-			if v, err := nodeagent.GetAnnotationValue(context.Background(), r.kubeClient, dd.Namespace, k, nodeOS); err != nil {
+			if v, err := nodeagent.GetAnnotationValue(ctx, r.kubeClient, dd.Namespace, k, nodeOS); err != nil {
 				if err != nodeagent.ErrNodeAgentAnnotationNotFound {
 					log.WithError(err).Warnf("Failed to check node-agent annotation, skip adding host pod annotation %s", k)
 				}
@@ -944,7 +944,7 @@ func (r *DataDownloadReconciler) setupExposeParam(dd *velerov2alpha1api.DataDown
 		}
 	}
 
-	hostingPodTolerations, err := nodeagent.GetTolerations(context.Background(), r.kubeClient, dd.Namespace, nodeOS, r.tolerations)
+	hostingPodTolerations, err := nodeagent.GetTolerations(ctx, r.kubeClient, dd.Namespace, nodeOS, r.tolerations)
 	if err != nil {
 		log.WithError(err).Warn("Failed to get node-agent daemonset tolerations, hosting pod will only get configured tolerations")
 	}
@@ -996,10 +996,10 @@ func getDataDownloadOwnerObject(dd *velerov2alpha1api.DataDownload) corev1api.Ob
 	}
 }
 
-func findDataDownloadByPod(client client.Client, pod corev1api.Pod) (*velerov2alpha1api.DataDownload, error) {
+func findDataDownloadByPod(ctx context.Context, client client.Client, pod corev1api.Pod) (*velerov2alpha1api.DataDownload, error) {
 	if label, exist := pod.Labels[velerov1api.DataDownloadLabel]; exist {
 		dd := &velerov2alpha1api.DataDownload{}
-		err := client.Get(context.Background(), types.NamespacedName{
+		err := client.Get(ctx, types.NamespacedName{
 			Namespace: pod.Namespace,
 			Name:      label,
 		}, dd)

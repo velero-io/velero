@@ -40,6 +40,16 @@ type LoadAffinity struct {
 	StorageClass string `json:"storageClass"`
 }
 
+// String returns the configured node selector and storage class so that
+// slices of load affinities can be logged as values instead of pointer addresses.
+func (a *LoadAffinity) String() string {
+	if a == nil {
+		return "<nil>"
+	}
+
+	return fmt.Sprintf("{nodeSelector: %+v, storageClass: %q}", a.NodeSelector, a.StorageClass)
+}
+
 type PodResources struct {
 	CPURequest              string `json:"cpuRequest,omitempty"`
 	CPULimit                string `json:"cpuLimit,omitempty"`
@@ -224,6 +234,7 @@ func CollectPodLogs(ctx context.Context, podGetter corev1client.CoreV1Interface,
 	if input, err := podLogReaderGetter(ctx, podGetter, pod, namespace, logOptions); err != nil {
 		logIndicator = fmt.Sprintf("No present log retrieved, err: %v\n", err)
 	} else {
+		defer input.Close()
 		if _, err := io.Copy(output, input); err != nil {
 			return errors.Wrap(err, "error to copy input")
 		}

@@ -69,6 +69,12 @@ func (b *PersistentVolumeClaimBuilder) StorageClass(name string) *PersistentVolu
 	return b
 }
 
+// VolumeAttributesClass sets the PersistentVolumeClaim's VolumeAttributesClass name.
+func (b *PersistentVolumeClaimBuilder) VolumeAttributesClass(name string) *PersistentVolumeClaimBuilder {
+	b.object.Spec.VolumeAttributesClassName = &name
+	return b
+}
+
 // Phase sets the PersistentVolumeClaim's status Phase.
 func (b *PersistentVolumeClaimBuilder) Phase(phase corev1api.PersistentVolumeClaimPhase) *PersistentVolumeClaimBuilder {
 	b.object.Status.Phase = phase

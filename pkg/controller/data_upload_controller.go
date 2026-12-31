@@ -1,5 +1,5 @@
 /*
-Copyright The Velero Contributors.
+Copyright the Velero contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -287,7 +287,7 @@ func (r *DataUploadReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 		log.Info("Data upload is accepted")
 
-		exposeParam, err := r.setupExposeParam(du)
+		exposeParam, err := r.setupExposeParam(ctx, du)
 		if err != nil {
 			return r.errorOut(ctx, du, err, "failed to set exposer parameters", log)
 		}
@@ -720,7 +720,7 @@ func (r *DataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 func (r *DataUploadReconciler) findDataUploadForPod(ctx context.Context, podObj client.Object) []reconcile.Request {
 	pod := podObj.(*corev1api.Pod)
-	du, err := findDataUploadByPod(r.client, *pod)
+	du, err := findDataUploadByPod(ctx, r.client, *pod)
 	log := r.logger.WithFields(logrus.Fields{
 		"Backup pod": pod.Name,
 	})
@@ -742,7 +742,7 @@ func (r *DataUploadReconciler) findDataUploadForPod(ctx context.Context, podObj 
 
 	if pod.Status.Phase == corev1api.PodRunning {
 		log.Info("Preparing dataupload")
-		if err = UpdateDataUploadWithRetry(context.Background(), r.client, types.NamespacedName{Namespace: du.Namespace, Name: du.Name}, log,
+		if err = UpdateDataUploadWithRetry(ctx, r.client, types.NamespacedName{Namespace: du.Namespace, Name: du.Name}, log,
 			func(du *velerov2alpha1api.DataUpload) bool {
 				if isDataUploadInFinalState(du) {
 					log.Warnf("dataupload %s is terminated, abort setting it to prepared", du.Name)
@@ -756,7 +756,7 @@ func (r *DataUploadReconciler) findDataUploadForPod(ctx context.Context, podObj 
 			return []reconcile.Request{}
 		}
 	} else if unrecoverable, reason := kube.IsPodUnrecoverable(pod, log); unrecoverable { // let the abnormal backup pod failed early
-		err := UpdateDataUploadWithRetry(context.Background(), r.client, types.NamespacedName{Namespace: du.Namespace, Name: du.Name}, r.logger.WithField("dataupload", du.Name),
+		err := UpdateDataUploadWithRetry(ctx, r.client, types.NamespacedName{Namespace: du.Namespace, Name: du.Name}, r.logger.WithField("dataupload", du.Name),
 			func(dataUpload *velerov2alpha1api.DataUpload) bool {
 				if dataUpload.Spec.Cancel {
 					return false
@@ -943,12 +943,12 @@ func (r *DataUploadReconciler) closeDataPath(ctx context.Context, duName string)
 	r.dataPathMgr.RemoveAsyncBR(duName)
 }
 
-func (r *DataUploadReconciler) setupExposeParam(du *velerov2alpha1api.DataUpload) (any, error) {
+func (r *DataUploadReconciler) setupExposeParam(ctx context.Context, du *velerov2alpha1api.DataUpload) (any, error) {
 	log := r.logger.WithField("dataupload", du.Name)
 
 	if du.Spec.SnapshotType == velerov2alpha1api.SnapshotTypeCSI {
 		pvc := &corev1api.PersistentVolumeClaim{}
-		err := r.client.Get(context.Background(), types.NamespacedName{
+		err := r.client.Get(ctx, types.NamespacedName{
 			Namespace: du.Spec.SourceNamespace,
 			Name:      du.Spec.SourcePVC,
 		}, pvc)
@@ -958,7 +958,7 @@ func (r *DataUploadReconciler) setupExposeParam(du *velerov2alpha1api.DataUpload
 		}
 
 		pv := &corev1api.PersistentVolume{}
-		if err := r.client.Get(context.Background(), types.NamespacedName{
+		if err := r.client.Get(ctx, types.NamespacedName{
 			Name: pvc.Spec.VolumeName,
 		}, pv); err != nil {
 			return nil, errors.Wrapf(err, "failed to get source PV %s", pvc.Spec.VolumeName)
@@ -971,7 +971,7 @@ func (r *DataUploadReconciler) setupExposeParam(du *velerov2alpha1api.DataUpload
 			nodeOS = kube.GetPVCAttachingNodeOS(pvc, r.kubeClient.CoreV1(), r.kubeClient.StorageV1(), log)
 		}
 
-		if err := kube.HasNodeWithOS(context.Background(), nodeOS, r.kubeClient.CoreV1()); err != nil {
+		if err := kube.HasNodeWithOS(ctx, nodeOS, r.kubeClient.CoreV1()); err != nil {
 			return nil, errors.Wrapf(err, "no appropriate node to run data upload for PVC %s/%s", du.Spec.SourceNamespace, du.Spec.SourcePVC)
 		}
 
@@ -987,7 +987,7 @@ func (r *DataUploadReconciler) setupExposeParam(du *velerov2alpha1api.DataUpload
 			}
 		} else {
 			for _, k := range util.ThirdPartyLabels {
-				if v, err := nodeagent.GetLabelValue(context.Background(), r.kubeClient, du.Namespace, k, nodeOS); err != nil {
+				if v, err := nodeagent.GetLabelValue(ctx, r.kubeClient, du.Namespace, k, nodeOS); err != nil {
 					if err != nodeagent.ErrNodeAgentLabelNotFound {
 						log.WithError(err).Warnf("Failed to check node-agent label, skip adding host pod label %s", k)
 					}
@@ -1004,7 +1004,7 @@ func (r *DataUploadReconciler) setupExposeParam(du *velerov2alpha1api.DataUpload
 			}
 		} else {
 			for _, k := range util.ThirdPartyAnnotations {
-				if v, err := nodeagent.GetAnnotationValue(context.Background(), r.kubeClient, du.Namespace, k, nodeOS); err != nil {
+				if v, err := nodeagent.GetAnnotationValue(ctx, r.kubeClient, du.Namespace, k, nodeOS); err != nil {
 					if err != nodeagent.ErrNodeAgentAnnotationNotFound {
 						log.WithError(err).Warnf("Failed to check node-agent annotation, skip adding host pod annotation %s", k)
 					}
@@ -1014,7 +1014,7 @@ func (r *DataUploadReconciler) setupExposeParam(du *velerov2alpha1api.DataUpload
 			}
 		}
 
-		hostingPodTolerations, err := nodeagent.GetTolerations(context.Background(), r.kubeClient, du.Namespace, nodeOS, r.tolerations)
+		hostingPodTolerations, err := nodeagent.GetTolerations(ctx, r.kubeClient, du.Namespace, nodeOS, r.tolerations)
 		if err != nil {
 			log.WithError(err).Warn("Failed to get node-agent daemonset tolerations, hosting pod will only get configured tolerations")
 		}
@@ -1065,10 +1065,10 @@ func getOwnerObject(du *velerov2alpha1api.DataUpload) corev1api.ObjectReference 
 	}
 }
 
-func findDataUploadByPod(client client.Client, pod corev1api.Pod) (*velerov2alpha1api.DataUpload, error) {
+func findDataUploadByPod(ctx context.Context, client client.Client, pod corev1api.Pod) (*velerov2alpha1api.DataUpload, error) {
 	if label, exist := pod.Labels[velerov1api.DataUploadLabel]; exist {
 		du := &velerov2alpha1api.DataUpload{}
-		err := client.Get(context.Background(), types.NamespacedName{
+		err := client.Get(ctx, types.NamespacedName{
 			Namespace: pod.Namespace,
 			Name:      label,
 		}, du)

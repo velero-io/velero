@@ -162,6 +162,54 @@ func TestCreateOptions_ValidateBackupType(t *testing.T) {
 	})
 }
 
+func TestCreateOptions_ValidateParallelUploads(t *testing.T) {
+	// Zero means "use the default", so only negative values must be rejected.
+	tests := []struct {
+		name                 string
+		parallelFilesUpload  int
+		parallelBlocksUpload int
+		expectedErr          string
+	}{
+		{
+			name: "defaults are allowed",
+		},
+		{
+			name:                 "positive values are allowed",
+			parallelFilesUpload:  4,
+			parallelBlocksUpload: 8,
+		},
+		{
+			name:                "negative parallel-files-upload is rejected",
+			parallelFilesUpload: -1,
+			expectedErr:         "parallel-files-upload cannot be negative",
+		},
+		{
+			name:                 "negative parallel-blocks-upload is rejected",
+			parallelBlocksUpload: -1,
+			expectedErr:          "parallel-blocks-upload cannot be negative",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := &factorymocks.Factory{}
+			cmd := NewCreateCommand(f, "")
+
+			o := NewCreateOptions()
+			o.Name = "backup-1"
+			o.ParallelFilesUpload = test.parallelFilesUpload
+			o.ParallelBlocksUpload = test.parallelBlocksUpload
+
+			err := o.Validate(cmd, []string{"backup-1"}, f)
+			if test.expectedErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, test.expectedErr)
+		})
+	}
+}
+
 func TestCreateOptions_BuildBackupFromSchedule(t *testing.T) {
 	o := NewCreateOptions()
 	o.FromSchedule = "test"

@@ -19,11 +19,13 @@ package csi
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	volumegroupsnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,6 +35,7 @@ import (
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/builder"
 	factorymocks "github.com/velero-io/velero/pkg/client/mocks"
+	"github.com/velero-io/velero/pkg/label"
 	"github.com/velero-io/velero/pkg/plugin/velero"
 	velerotest "github.com/velero-io/velero/pkg/test"
 	"github.com/velero-io/velero/pkg/util"
@@ -231,6 +234,43 @@ func TestVSExecute(t *testing.T) {
 	}
 }
 
+// TestVSExecuteReadsGroupMemberHandlesFromItem covers an older backup, for which
+// the restorer fills in the group member handles on the item only, so that the
+// item from the backup reaches every restore action unchanged.
+func TestVSExecuteReadsGroupMemberHandlesFromItem(t *testing.T) {
+	fromBackup := builder.ForVolumeSnapshot("ns", "vs-1").
+		ObjectMeta(builder.WithAnnotationsMap(map[string]string{
+			velerov1api.VolumeGroupSnapshotHandleAnnotation: "group-1",
+			velerov1api.VolumeSnapshotHandleAnnotation:      "snap-a",
+			velerov1api.DriverNameAnnotation:                "hostpath.csi.k8s.io",
+		})).
+		Status().
+		BoundVolumeSnapshotContentName("vsc-1").
+		Result()
+	item := fromBackup.DeepCopy()
+	item.Annotations[velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation] = `["snap-a","snap-b"]`
+
+	toUnstructured := func(vs *snapshotv1api.VolumeSnapshot) *unstructured.Unstructured {
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(vs)
+		require.NoError(t, err)
+		return &unstructured.Unstructured{Object: obj}
+	}
+
+	crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t)
+	p := volumeSnapshotRestoreItemAction{log: logrus.StandardLogger(), crClient: crClient}
+
+	_, err := p.Execute(&velero.RestoreItemActionExecuteInput{
+		Item:           toUnstructured(item),
+		ItemFromBackup: toUnstructured(fromBackup),
+		Restore:        builder.ForRestore("velero", "restore").ObjectMeta(builder.WithUID("restore-uid")).Result(),
+	})
+	require.NoError(t, err)
+
+	vgsc, err := csiutil.GetVGSC(t.Context(), crClient, util.GenerateSha256FromRestoreUIDAndVsName("restore-uid", "group-1"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"snap-a", "snap-b"}, vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles)
+}
+
 func TestVSAppliesTo(t *testing.T) {
 	p := volumeSnapshotRestoreItemAction{
 		log: logrus.StandardLogger(),
@@ -270,14 +310,18 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 	testVGSHandle := "vgs-handle-123"
 	testSnapshotHandle := "snap-handle-456"
 
+	longRestoreName := "restore-" + strings.Repeat("c", 58) // 66 characters
+
 	tests := []struct {
-		name           string
-		vs             *snapshotv1api.VolumeSnapshot
-		restore        *velerov1api.Restore
-		existingVGSC   *volumegroupsnapshotv1.VolumeGroupSnapshotContent
-		expectVGSC     bool
-		expectErr      bool
-		expectedHandle string
+		name                 string
+		vs                   *snapshotv1api.VolumeSnapshot
+		restore              *velerov1api.Restore
+		existingVGSC         *volumegroupsnapshotv1.VolumeGroupSnapshotContent
+		expectVGSC           bool
+		expectErr            bool
+		expectedHandles      []string
+		expectedWarning      string
+		expectedRestoreLabel string
 	}{
 		{
 			name: "VS without VolumeGroupSnapshotHandle annotation - no VGSC created",
@@ -340,13 +384,113 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 					},
 				},
 			},
-			restore:        builder.ForRestore("velero", "restore").ObjectMeta(builder.WithUID("restore-uid")).Result(),
-			expectVGSC:     true,
-			expectErr:      false,
-			expectedHandle: testSnapshotHandle,
+			restore:         builder.ForRestore("velero", "restore").ObjectMeta(builder.WithUID("restore-uid")).Result(),
+			expectVGSC:      true,
+			expectErr:       false,
+			expectedHandles: []string{testSnapshotHandle},
+			// A backup taken before the group members were recorded.
+			expectedWarning: "no group member snapshot handles",
 		},
 		{
-			name: "VGSC already exists - should add snapshot handle",
+			// Label values are limited to 63 characters.
+			name: "restore with a long name - VGSC created with a valid restore name label",
+			vs: &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-vs",
+					Namespace: "test-ns",
+					Annotations: map[string]string{
+						velerov1api.VolumeGroupSnapshotHandleAnnotation:        testVGSHandle,
+						velerov1api.VolumeSnapshotHandleAnnotation:             testSnapshotHandle,
+						velerov1api.DriverNameAnnotation:                       testDriver,
+						velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation: `["snap-handle-456"]`,
+					},
+				},
+			},
+			restore:         builder.ForRestore("velero", "restore-"+strings.Repeat("a", 70)).ObjectMeta(builder.WithUID("restore-uid")).Result(),
+			expectVGSC:      true,
+			expectErr:       false,
+			expectedHandles: []string{testSnapshotHandle},
+		},
+		{
+			// The driver checks the stub against every snapshot of the group.
+			name: "VS with group member handles - VGSC lists every member",
+			vs: &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-vs",
+					Namespace: "test-ns",
+					Annotations: map[string]string{
+						velerov1api.VolumeGroupSnapshotHandleAnnotation:        testVGSHandle,
+						velerov1api.VolumeSnapshotHandleAnnotation:             testSnapshotHandle,
+						velerov1api.DriverNameAnnotation:                       testDriver,
+						velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation: `["snap-handle-456","snap-handle-789"]`,
+					},
+				},
+			},
+			restore:         builder.ForRestore("velero", "restore").ObjectMeta(builder.WithUID("restore-uid")).Result(),
+			expectVGSC:      true,
+			expectErr:       false,
+			expectedHandles: []string{testSnapshotHandle, "snap-handle-789"},
+		},
+		{
+			name: "VS whose own handle is missing from the group member handles - VGSC lists it too",
+			vs: &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-vs",
+					Namespace: "test-ns",
+					Annotations: map[string]string{
+						velerov1api.VolumeGroupSnapshotHandleAnnotation:        testVGSHandle,
+						velerov1api.VolumeSnapshotHandleAnnotation:             testSnapshotHandle,
+						velerov1api.DriverNameAnnotation:                       testDriver,
+						velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation: `["snap-handle-789"]`,
+					},
+				},
+			},
+			restore:         builder.ForRestore("velero", "restore").ObjectMeta(builder.WithUID("restore-uid")).Result(),
+			expectVGSC:      true,
+			expectErr:       false,
+			expectedHandles: []string{"snap-handle-789", testSnapshotHandle},
+		},
+		{
+			name: "VS with unreadable group member handles - VGSC lists only this snapshot",
+			vs: &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-vs",
+					Namespace: "test-ns",
+					Annotations: map[string]string{
+						velerov1api.VolumeGroupSnapshotHandleAnnotation:        testVGSHandle,
+						velerov1api.VolumeSnapshotHandleAnnotation:             testSnapshotHandle,
+						velerov1api.DriverNameAnnotation:                       testDriver,
+						velerov1api.VolumeGroupSnapshotMemberHandlesAnnotation: "not-json",
+					},
+				},
+			},
+			restore:         builder.ForRestore("velero", "restore").ObjectMeta(builder.WithUID("restore-uid")).Result(),
+			expectVGSC:      true,
+			expectErr:       false,
+			expectedHandles: []string{testSnapshotHandle},
+		},
+		{
+			name: "VS with all required annotations and long restore name - VGSC label is sanitized",
+			vs: &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-vs-long-name",
+					Namespace: "test-ns",
+					Annotations: map[string]string{
+						velerov1api.VolumeGroupSnapshotHandleAnnotation: testVGSHandle,
+						velerov1api.VolumeSnapshotHandleAnnotation:      testSnapshotHandle,
+						velerov1api.DriverNameAnnotation:                testDriver,
+					},
+				},
+			},
+			restore:              builder.ForRestore("velero", longRestoreName).ObjectMeta(builder.WithUID("restore-uid-long")).Result(),
+			expectVGSC:           true,
+			expectErr:            false,
+			expectedHandles:      []string{testSnapshotHandle},
+			expectedRestoreLabel: label.GetValidName(longRestoreName),
+		},
+		{
+			// The snapshot handles of a VGSC are immutable, so the stub is used as is.
+			name: "VGSC already exists - left unchanged",
 			vs: &snapshotv1api.VolumeSnapshot{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-vs-2",
@@ -374,9 +518,9 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 					},
 				},
 			},
-			expectVGSC:     true,
-			expectErr:      false,
-			expectedHandle: "snap-handle-789",
+			expectVGSC:      true,
+			expectErr:       false,
+			expectedHandles: []string{testSnapshotHandle},
 		},
 	}
 
@@ -388,12 +532,22 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 			}
 			crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t, seed...)
 
+			logger, logHook := logtest.NewNullLogger()
 			p := &volumeSnapshotRestoreItemAction{
-				log:      logrus.StandardLogger(),
+				log:      logger,
 				crClient: crClient,
 			}
 
-			err := p.ensureStubVGSCExists(context.Background(), tc.vs, tc.restore)
+			err := p.ensureStubVGSCExists(context.Background(), tc.vs, tc.vs, tc.restore)
+			if tc.expectedWarning != "" {
+				var warnings []string
+				for _, entry := range logHook.AllEntries() {
+					if entry.Level == logrus.WarnLevel {
+						warnings = append(warnings, entry.Message)
+					}
+				}
+				require.Contains(t, strings.Join(warnings, "\n"), tc.expectedWarning)
+			}
 
 			if tc.expectErr {
 				require.Error(t, err)
@@ -408,93 +562,20 @@ func TestEnsureStubVGSCExists(t *testing.T) {
 			if tc.expectVGSC {
 				require.NoError(t, getErr)
 				require.NotNil(t, vgsc.Spec.Source.GroupSnapshotHandles)
-				require.Contains(t, vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles, tc.expectedHandle)
+				require.Equal(t, tc.expectedHandles, vgsc.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles)
+				if tc.existingVGSC == nil {
+					require.Equal(t, label.GetValidName(tc.restore.Name), vgsc.Labels[velerov1api.RestoreNameLabel])
+				}
+				if tc.expectedRestoreLabel != "" {
+					assert.Equal(t, tc.expectedRestoreLabel, vgsc.Labels[velerov1api.RestoreNameLabel])
+					assert.LessOrEqual(t, len(vgsc.Labels[velerov1api.RestoreNameLabel]), 63)
+				}
 			} else {
 				// If no VGSC expected, it's okay if Get returns not found or if vgscName is empty
 				if tc.vs.Annotations[velerov1api.VolumeGroupSnapshotHandleAnnotation] != "" {
 					require.Error(t, getErr)
 				}
 			}
-		})
-	}
-}
-
-func TestAddSnapshotHandleToVGSC(t *testing.T) {
-	testDriver := "rbd.csi.ceph.com"
-	testVGSHandle := "vgs-handle-123"
-
-	tests := []struct {
-		name                    string
-		existingHandles         []string
-		nilGroupSnapshotHandles bool
-		newHandle               string
-		expectedHandles         []string
-	}{
-		{
-			name:            "Add new handle to empty list",
-			existingHandles: []string{},
-			newHandle:       "snap-1",
-			expectedHandles: []string{"snap-1"},
-		},
-		{
-			name:            "Add new handle to existing list",
-			existingHandles: []string{"snap-1"},
-			newHandle:       "snap-2",
-			expectedHandles: []string{"snap-1", "snap-2"},
-		},
-		{
-			name:            "Handle already exists - no change",
-			existingHandles: []string{"snap-1", "snap-2"},
-			newHandle:       "snap-1",
-			expectedHandles: []string{"snap-1", "snap-2"},
-		},
-		{
-			name:                    "Nil GroupSnapshotHandles - should initialize and add",
-			nilGroupSnapshotHandles: true,
-			newHandle:               "snap-1",
-			expectedHandles:         []string{"snap-1"},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var source volumegroupsnapshotv1.VolumeGroupSnapshotContentSource
-			if tc.nilGroupSnapshotHandles {
-				source = volumegroupsnapshotv1.VolumeGroupSnapshotContentSource{}
-			} else {
-				source = volumegroupsnapshotv1.VolumeGroupSnapshotContentSource{
-					GroupSnapshotHandles: &volumegroupsnapshotv1.GroupSnapshotHandles{
-						VolumeGroupSnapshotHandle: testVGSHandle,
-						VolumeSnapshotHandles:     tc.existingHandles,
-					},
-				}
-			}
-
-			existingVGSC := &volumegroupsnapshotv1.VolumeGroupSnapshotContent{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-vgsc",
-				},
-				Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
-					Driver:         testDriver,
-					DeletionPolicy: snapshotv1api.VolumeSnapshotContentRetain,
-					Source:         source,
-				},
-			}
-
-			crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t, existingVGSC)
-
-			p := &volumeSnapshotRestoreItemAction{
-				log:      logrus.StandardLogger(),
-				crClient: crClient,
-			}
-
-			err := p.addSnapshotHandleToVGSC(context.Background(), existingVGSC, tc.newHandle)
-			require.NoError(t, err)
-
-			// Verify the VGSC has expected handles
-			updatedVGSC, err := csiutil.GetVGSC(context.Background(), crClient, "test-vgsc")
-			require.NoError(t, err)
-			require.ElementsMatch(t, tc.expectedHandles, updatedVGSC.Spec.Source.GroupSnapshotHandles.VolumeSnapshotHandles)
 		})
 	}
 }

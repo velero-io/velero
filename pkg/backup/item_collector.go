@@ -870,15 +870,14 @@ func (r *itemCollector) collectNamespaces(
 	}
 
 	unstructuredList, err := resourceClient.List(metav1.ListOptions{})
+	if err != nil {
+		log.WithError(errors.WithStack(err)).Error("error list namespaces")
+		return nil, errors.WithStack(err)
+	}
 
 	activeNamespacesHashSet := make(map[string]bool)
 	for _, namespace := range unstructuredList.Items {
 		activeNamespacesHashSet[namespace.GetName()] = true
-	}
-
-	if err != nil {
-		log.WithError(errors.WithStack(err)).Error("error list namespaces")
-		return nil, errors.WithStack(err)
 	}
 
 	// Change to look at the struct includes/excludes

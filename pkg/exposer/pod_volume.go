@@ -534,6 +534,7 @@ func (e *podVolumeExposer) createHostingPod(
 			Tolerations:                   toleration,
 			DNSPolicy:                     podInfo.dnsPolicy,
 			DNSConfig:                     podInfo.dnsConfig,
+			HostAliases:                   podInfo.hostAliases,
 			ImagePullSecrets:              podInfo.imagePullSecrets,
 		},
 	}

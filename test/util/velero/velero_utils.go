@@ -662,7 +662,11 @@ func VeleroCreateBackupLocation(ctx context.Context,
 	// one needs the same CA bundle. `velero install --cacert` already stored it
 	// in the default BSL, so take it from there instead of asking for the path
 	// a second time.
-	caCert, err := cacert.GetCACertFromBSL(ctx, client, veleroNamespace, common.DefaultBSLName)
+	defaultBSL := &velerov1api.BackupStorageLocation{}
+	if err := client.Get(ctx, kbclient.ObjectKey{Namespace: veleroNamespace, Name: common.DefaultBSLName}, defaultBSL); err != nil {
+		return err
+	}
+	caCert, err := cacert.GetCACertFromBSL(ctx, client, defaultBSL)
 	if err != nil {
 		return err
 	}
@@ -1072,7 +1076,11 @@ func DeleteBackup(ctx context.Context, backupName string, velerocfg *VeleroConfi
 
 	args = []string{"--namespace", velerocfg.VeleroNamespace, "backup", "get", backupName}
 
-	err = wait.PollUntilContextTimeout(context.Background(), 5*time.Second, time.Minute, true,
+	// Wait for the backup to actually go. The budget has to cover the snapshot
+	// deletion behind it, which is the slow part; the deletion cases currently
+	// run in 12 to 13 minutes against a 30 minute job timeout, so five minutes
+	// here still leaves room.
+	err = wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 5*time.Minute, true,
 		func(context.Context) (bool, error) {
 			cmd = exec.CommandContext(ctx, veleroCLI, args...)
 			fmt.Printf("Try to get backup with cmd: %s \n", cmd.String())
@@ -1085,34 +1093,54 @@ func DeleteBackup(ctx context.Context, backupName string, velerocfg *VeleroConfi
 				return false, errors.Wrapf(err, "Fail to perform get backup, stdout=%s, stderr=%s", stdout, stderr)
 			}
 
-			var status string
-			var drList []string
-			drList, err = KubectlGetAllDeleteBackupRequest(context.Background(), backupName, velerocfg.VeleroNamespace)
+			drList, err := KubectlGetAllDeleteBackupRequest(context.Background(), backupName, velerocfg.VeleroNamespace)
+			if err != nil {
+				return false, errors.Wrapf(err, "fail to list DeleteBackupRequests for backup %s", backupName)
+			}
 			if len(drList) > 1 {
 				return false, errors.New(fmt.Sprintf("Count of DeleteBackupRequest %d is not expected", len(drList)))
 			}
 
 			// Record DeleteBackupRequest status for debugging
 			for _, dr := range drList {
-				status, err = KubectlGetDeleteBackupRequestStatus(context.Background(), dr, velerocfg.VeleroNamespace)
+				status, err := KubectlGetDeleteBackupRequestStatus(context.Background(), dr, velerocfg.VeleroNamespace)
+				if err != nil {
+					fmt.Printf("Failed to read DeleteBackupRequest %s status: %v\n", dr, err)
+					continue
+				}
 				fmt.Printf("DeleteBackupRequest status: %s\n", status)
 			}
 
-			return true, nil
+			// Getting the backup succeeded, so it is still there. Keep waiting
+			// rather than reporting success: with immediate=true the first tick
+			// runs straight after the delete command, when the backup has almost
+			// always not gone yet.
+			return false, nil
 		})
+	if err != nil {
+		return errors.Wrapf(err, "backup %s was still present after the delete request", backupName)
+	}
 
-	// Waiting for completion of handling deleteBackupRequest CR
+	// Waiting for completion of handling deleteBackupRequest CR.
+	//
+	// This also gives the provider time to remove the snapshots: callers check
+	// those immediately afterwards with a one-shot assertion that has no wait of
+	// its own, so replacing this with a poll on the DeleteBackupRequest count
+	// alone makes the snapshot check run too early. Removing it needs
+	// checkSnapshotsOnKind to poll first.
 	time.Sleep(1 * time.Minute)
 
 	// Verify deleteBackupRequest are all gone because they are handled successfully
-	var drList []string
-	drList, err = KubectlGetAllDeleteBackupRequest(context.Background(), backupName, velerocfg.VeleroNamespace)
+	drList, err := KubectlGetAllDeleteBackupRequest(context.Background(), backupName, velerocfg.VeleroNamespace)
+	if err != nil {
+		return errors.Wrapf(err, "fail to list DeleteBackupRequests for backup %s", backupName)
+	}
 	if len(drList) > 1 {
 		// Log deleteBackupRequest details for debug
 		for _, dr := range drList {
-			details, err := KubectlGetDeleteBackupRequestDetails(context.Background(), dr, velerocfg.VeleroNamespace)
-			if err != nil {
-				return errors.Wrapf(err, "fail to get DeleteBackupRequest %s details", dr)
+			details, detailsErr := KubectlGetDeleteBackupRequestDetails(context.Background(), dr, velerocfg.VeleroNamespace)
+			if detailsErr != nil {
+				return errors.Wrapf(detailsErr, "fail to get DeleteBackupRequest %s details", dr)
 			}
 			fmt.Printf("Failed DeleteBackupRequest details: %s", details)
 		}

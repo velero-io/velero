@@ -17,6 +17,7 @@ limitations under the License.
 package backup
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -307,6 +308,45 @@ func TestItemCollectorBackupNamespaces(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestItemCollectorBackupNamespacesListError checks that a failure to list the
+// namespaces is returned instead of dereferencing the nil list.
+func TestItemCollectorBackupNamespacesListError(t *testing.T) {
+	dc := &test.FakeDynamicClient{}
+	dc.On("List", mock.Anything).Return((*unstructured.UnstructuredList)(nil), errors.New("list namespaces failed"))
+
+	factory := &test.FakeDynamicFactory{}
+	factory.On(
+		"ClientForGroupVersionResource",
+		mock.Anything,
+		mock.Anything,
+		mock.Anything,
+	).Return(dc, nil)
+
+	r := itemCollector{
+		backupRequest: &Request{
+			Backup:                    builder.ForBackup("velero", "backup").Result(),
+			NamespaceIncludesExcludes: collections.NewNamespaceIncludesExcludes().Includes("*"),
+		},
+		dynamicFactory:  factory,
+		discoveryHelper: test.NewFakeDiscoveryHelper(true, nil),
+		dir:             t.TempDir(),
+	}
+
+	items, err := r.collectNamespaces(
+		metav1.APIResource{
+			Name:       "Namespace",
+			Kind:       "Namespace",
+			Namespaced: false,
+		},
+		kuberesource.Namespaces.WithVersion("").GroupVersion(),
+		kuberesource.Namespaces,
+		kuberesource.Namespaces.WithVersion(""),
+		logrus.StandardLogger(),
+	)
+	require.ErrorContains(t, err, "list namespaces failed")
+	require.Nil(t, items)
 }
 
 // TestNamespacedFilterMap_GlobalExclusionPrecedence verifies the precedence rule:
