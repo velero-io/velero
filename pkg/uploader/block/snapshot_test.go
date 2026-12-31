@@ -211,6 +211,16 @@ func TestBackup(t *testing.T) {
 func TestSnapshotSource(t *testing.T) {
 	baseSource := sourceInfo{realSource: "/test/vol", size: 1024}
 
+	parentSnap := udmrepo.Snapshot{
+		ID:         "snap-parent",
+		RootObject: udmrepo.ObjectMetadata{ID: "parent-root"},
+		Tags: map[string]string{
+			uploader.CBTChangeIDTag:       "cid-parent",
+			uploader.CBTVolumeIDTag:       "vid-1",
+			uploader.CBTSnapshotHandleTag: "handle-parent",
+		},
+	}
+
 	testCases := []struct {
 		name                 string
 		forceFull            *bool
@@ -221,6 +231,8 @@ func TestSnapshotSource(t *testing.T) {
 		expectedSize         int64
 		expectedSnapshotSize int64
 		expectedFallback     bool
+		snapshotHandle       string
+		expectedParentHandle string
 		cbtService           func(t *testing.T) cbtservice.Service
 	}{
 		{
@@ -273,14 +285,33 @@ func TestSnapshotSource(t *testing.T) {
 				blkup.On("Backup", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 					Return(udmrepo.Snapshot{TotalSize: 4096}, int64(256), nil)
 				repo.On("SaveSnapshot", mock.Anything, mock.MatchedBy(func(snap udmrepo.Snapshot) bool {
+					_, hasHandle := snap.Tags[uploader.CBTSnapshotHandleTag]
 					return snap.Tags[uploader.CBTChangeIDTag] == "cid-1" &&
 						snap.Tags[uploader.CBTVolumeIDTag] == "vid-1" &&
 						snap.Tags["custom"] == "val" &&
+						!hasHandle &&
 						snap.Description == "Block Uploader"
 				})).Return(udmrepo.ID("snap-tags"), nil)
 				repo.On("Flush", mock.Anything).Return(nil)
 			},
 			expectedSnapID:       "snap-tags",
+			expectedSize:         256,
+			expectedSnapshotSize: 4096,
+			expectedFallback:     false,
+		},
+		{
+			name:           "snapshot handle from cbtSource is recorded as a tag",
+			snapshotHandle: "handle-1",
+			setupMocks: func(blkup *mockUploader, repo *udmrepomocks.BackupRepo) {
+				blkup.On("Backup", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+					Return(udmrepo.Snapshot{TotalSize: 4096}, int64(256), nil)
+				repo.On("SaveSnapshot", mock.Anything, mock.MatchedBy(func(snap udmrepo.Snapshot) bool {
+					return snap.Tags[uploader.CBTSnapshotHandleTag] == "handle-1" &&
+						snap.Tags[uploader.CBTChangeIDTag] == "cid-1"
+				})).Return(udmrepo.ID("snap-handle"), nil)
+				repo.On("Flush", mock.Anything).Return(nil)
+			},
+			expectedSnapID:       "snap-handle",
 			expectedSize:         256,
 			expectedSnapshotSize: 4096,
 			expectedFallback:     false,
@@ -346,6 +377,51 @@ func TestSnapshotSource(t *testing.T) {
 			expectedSnapshotSize: 1024,
 			expectedFallback:     true,
 		},
+		{
+			name:           "incremental backup returns the snapshot handle of the parent",
+			forceFull:      ptr.To(false),
+			parentSnapshot: "snap-parent",
+			cbtService: func(t *testing.T) cbtservice.Service {
+				t.Helper()
+				m := cbtservicemocks.NewService(t)
+				m.On("GetChangedBlocks", mock.Anything, "snap-1", "cid-parent", mock.Anything).Return(nil)
+				return m
+			},
+			setupMocks: func(blkup *mockUploader, repo *udmrepomocks.BackupRepo) {
+				repo.On("GetSnapshot", mock.Anything, udmrepo.ID("snap-parent")).Return(parentSnap, nil)
+				repo.On("ReadMetadata", mock.Anything, udmrepo.ID("parent-root")).
+					Return(&udmrepo.Metadata{SubObjects: []udmrepo.ObjectMetadata{{ID: "parent-obj"}}}, nil)
+				blkup.On("Backup", mock.Anything, udmrepo.ID("parent-obj"), mock.Anything, mock.Anything).
+					Return(udmrepo.Snapshot{TotalSize: 1024}, int64(128), nil)
+				repo.On("SaveSnapshot", mock.Anything, mock.Anything).Return(udmrepo.ID("snap-inc"), nil)
+				repo.On("Flush", mock.Anything).Return(nil)
+			},
+			expectedSnapID:       "snap-inc",
+			expectedSize:         128,
+			expectedSnapshotSize: 1024,
+			expectedFallback:     false,
+			expectedParentHandle: "handle-parent",
+		},
+		{
+			name:           "full read fallback still returns the snapshot handle of the parent",
+			forceFull:      ptr.To(false),
+			parentSnapshot: "snap-parent",
+			setupMocks: func(blkup *mockUploader, repo *udmrepomocks.BackupRepo) {
+				repo.On("GetSnapshot", mock.Anything, udmrepo.ID("snap-parent")).Return(parentSnap, nil)
+				repo.On("ReadMetadata", mock.Anything, udmrepo.ID("parent-root")).
+					Return(&udmrepo.Metadata{SubObjects: []udmrepo.ObjectMetadata{{ID: "parent-obj"}}}, nil)
+				// Should be called with parentObject as empty because of fallback
+				blkup.On("Backup", mock.Anything, udmrepo.ID(""), mock.Anything, mock.Anything).
+					Return(udmrepo.Snapshot{TotalSize: 1024}, int64(1024), nil)
+				repo.On("SaveSnapshot", mock.Anything, mock.Anything).Return(udmrepo.ID("snap-parent-fallback"), nil)
+				repo.On("Flush", mock.Anything).Return(nil)
+			},
+			expectedSnapID:       "snap-parent-fallback",
+			expectedSize:         1024,
+			expectedSnapshotSize: 1024,
+			expectedFallback:     true,
+			expectedParentHandle: "handle-parent",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -356,7 +432,7 @@ func TestSnapshotSource(t *testing.T) {
 
 			tc.setupMocks(mockBlkup, mockRepo)
 
-			cbtSrc := cbtservice.SourceInfo{Snapshot: "snap-1", ChangeID: "cid-1", VolumeID: "vid-1"}
+			cbtSrc := cbtservice.SourceInfo{Snapshot: "snap-1", ChangeID: "cid-1", VolumeID: "vid-1", SnapshotHandle: tc.snapshotHandle}
 			snapshotTags := map[string]string{"custom": "val"}
 
 			var cbtSvc cbtservice.Service
@@ -369,7 +445,7 @@ func TestSnapshotSource(t *testing.T) {
 				forceFull = *tc.forceFull
 			}
 
-			snapID, size, snapshotSize, fallback, err := snapshotSource(
+			snapID, size, snapshotSize, fallback, parentHandle, err := snapshotSource(
 				ctx, mockRepo, mockBlkup,
 				baseSource,
 				forceFull, tc.parentSnapshot,
@@ -387,6 +463,7 @@ func TestSnapshotSource(t *testing.T) {
 				assert.Equal(t, tc.expectedSize, size)
 				assert.Equal(t, tc.expectedSnapshotSize, snapshotSize)
 				assert.Equal(t, tc.expectedFallback, fallback)
+				assert.Equal(t, tc.expectedParentHandle, parentHandle)
 			}
 
 			mockBlkup.AssertExpectations(t)
@@ -481,6 +558,7 @@ func TestGetParentBackupInfo(t *testing.T) {
 		expectedParent udmrepo.ID
 		expectedCID    string
 		expectedVID    string
+		expectedHandle string
 	}{
 		{
 			name:        "forceFull skips all parent lookup",
@@ -521,11 +599,12 @@ func TestGetParentBackupInfo(t *testing.T) {
 			parentSnapshot: "snap-nocid",
 			setupMocks: func(repo *udmrepomocks.BackupRepo) {
 				repo.On("GetSnapshot", mock.Anything, udmrepo.ID("snap-nocid")).
-					Return(udmrepo.Snapshot{ID: "snap-nocid", Tags: map[string]string{uploader.CBTVolumeIDTag: volumeID}}, nil)
+					Return(udmrepo.Snapshot{ID: "snap-nocid", Tags: map[string]string{uploader.CBTVolumeIDTag: volumeID, uploader.CBTSnapshotHandleTag: "handle-nocid"}}, nil)
 			},
 			expectEmpty:    true,
 			expectErr:      true,
 			expectedErrStr: "no ChangeID tag from parent snapshot snap-nocid",
+			expectedHandle: "handle-nocid",
 		},
 		{
 			name:           "parent snapshot missing VolumeID tag — falls back to full",
@@ -577,6 +656,28 @@ func TestGetParentBackupInfo(t *testing.T) {
 			expectedParent: "root-obj",
 			expectedCID:    "cid-abc",
 			expectedVID:    volumeID,
+		},
+		{
+			name:           "valid parent snapshot with snapshot handle tag — returns the handle",
+			parentSnapshot: "snap-handle",
+			setupMocks: func(repo *udmrepomocks.BackupRepo) {
+				repo.On("GetSnapshot", mock.Anything, udmrepo.ID("snap-handle")).
+					Return(udmrepo.Snapshot{
+						ID:         "snap-handle",
+						RootObject: udmrepo.ObjectMetadata{ID: "root-obj"},
+						Tags: map[string]string{
+							uploader.CBTChangeIDTag:       "cid-abc",
+							uploader.CBTVolumeIDTag:       volumeID,
+							uploader.CBTSnapshotHandleTag: "handle-abc",
+						},
+					}, nil)
+				repo.On("ReadMetadata", mock.Anything, udmrepo.ID("root-obj")).
+					Return(&udmrepo.Metadata{SubObjects: []udmrepo.ObjectMetadata{{ID: "root-obj"}}}, nil)
+			},
+			expectedParent: "root-obj",
+			expectedCID:    "cid-abc",
+			expectedVID:    volumeID,
+			expectedHandle: "handle-abc",
 		},
 		{
 			name: "no parentSnapshot — ListSnapshot fails — falls back to full",
@@ -646,6 +747,8 @@ func TestGetParentBackupInfo(t *testing.T) {
 				assert.Equal(t, tc.expectedCID, info.changeID)
 				assert.Equal(t, tc.expectedVID, info.volumeID)
 			}
+
+			assert.Equal(t, tc.expectedHandle, info.parentHandle)
 		})
 	}
 }

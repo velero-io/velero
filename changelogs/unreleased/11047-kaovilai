@@ -1,0 +1,1 @@
+Block uploader records the snapshot handle as a repository snapshot tag, and returns the parent's snapshot handle after a backup

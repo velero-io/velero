@@ -118,6 +118,31 @@ func TestAsyncBackup(t *testing.T) {
 			},
 			path: "fake-path",
 		},
+		{
+			name: "async backup complete with the snapshot handle of the parent",
+			callbacks: Callbacks{
+				OnFailed:    nil,
+				OnCancelled: nil,
+				OnCompleted: func(ctx context.Context, namespace string, job string, result Result) {
+					asyncResult = result
+					asyncErr = nil
+					finish <- struct{}{}
+				},
+			},
+			result: Result{
+				Backup: BackupResult{
+					SnapshotID:           "fake-snapshot",
+					EmptySnapshot:        false,
+					Source:               AccessPoint{ByPath: "fake-path"},
+					TotalBytes:           2000,
+					IncrementalBytes:     ptr.To(int64(200)),
+					SourceSize:           2000,
+					FallbackFull:         true,
+					ParentSnapshotHandle: "fake-parent-handle",
+				},
+			},
+			path: "fake-path",
+		},
 	}
 
 	for _, test := range tests {
@@ -128,7 +153,7 @@ func TestAsyncBackup(t *testing.T) {
 			if test.result.Backup.IncrementalBytes != nil {
 				incrementalBytes = *test.result.Backup.IncrementalBytes
 			}
-			mockProvider.On("RunBackup", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(test.result.Backup.SnapshotID, test.result.Backup.EmptySnapshot, test.result.Backup.TotalBytes, incrementalBytes, test.result.Backup.SourceSize, test.result.Backup.FallbackFull, test.err)
+			mockProvider.On("RunBackup", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(test.result.Backup.SnapshotID, test.result.Backup.EmptySnapshot, test.result.Backup.TotalBytes, incrementalBytes, test.result.Backup.SourceSize, test.result.Backup.FallbackFull, test.result.Backup.ParentSnapshotHandle, test.err)
 			mockProvider.On("Close", mock.Anything).Return(nil)
 			dp.uploaderProv = mockProvider
 			dp.initialized = true

@@ -28,6 +28,9 @@ const (
 	SnapshotUploaderTag  = "snapshot-uploader"
 	CBTChangeIDTag       = "cbt-change-id"
 	CBTVolumeIDTag       = "cbt-volume-id"
+	// CBTSnapshotHandleTag is the tag the block uploader writes on its
+	// repository snapshot: the handle of the snapshot being backed up.
+	CBTSnapshotHandleTag = "cbt-snapshot-handle"
 )
 
 type PersistentVolumeMode string
@@ -56,6 +59,9 @@ type SnapshotInfo struct {
 	IncrementalSize int64
 	SourceSize      int64
 	Fallback        bool
+	// ParentSnapshotHandle is the handle of the source snapshot of the parent of the backup.
+	// It is empty when the backup has no parent or the uploader does not record the handle.
+	ParentSnapshotHandle string
 }
 
 // Progress which defined two variables to record progress
