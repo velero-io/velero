@@ -115,6 +115,45 @@ func TestSecretActionExecute(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "manually created service account token with -token- prefix",
+			input: &corev1api.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "foo",
+					Name:      "default-token-ci",
+					Annotations: map[string]string{
+						"kubernetes.io/service-account.name": "default",
+						"kubernetes.io/service-account.uid":  "uid",
+					},
+				},
+				Type: corev1api.SecretTypeServiceAccountToken,
+				Data: map[string][]byte{
+					"token":  []byte("token"),
+					"ca.crt": []byte("ca"),
+					"extra":  []byte("keep"),
+				},
+			},
+			serviceAccount: &corev1api.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "foo",
+					Name:      "default",
+				},
+			},
+			skipped: false,
+			output: &corev1api.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "foo",
+					Name:      "default-token-ci",
+					Annotations: map[string]string{
+						"kubernetes.io/service-account.name": "default",
+					},
+				},
+				Type: corev1api.SecretTypeServiceAccountToken,
+				Data: map[string][]byte{
+					"extra": []byte("keep"),
+				},
+			},
+		},
 	}
 
 	for _, tc := range tests {

@@ -17,8 +17,6 @@ limitations under the License.
 package actions
 
 import (
-	"strings"
-
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
@@ -52,19 +50,17 @@ func (a *PodAction) Execute(input *velero.RestoreItemActionExecuteInput) (*veler
 	pod.Spec.NodeName = ""
 	pod.Spec.Priority = nil
 
-	serviceAccountTokenPrefix := pod.Spec.ServiceAccountName + "-token-"
-
 	var preservedVolumes []corev1api.Volume
 	for _, vol := range pod.Spec.Volumes {
-		if !strings.HasPrefix(vol.Name, serviceAccountTokenPrefix) {
+		if !isAutoCreatedServiceAccountTokenName(vol.Name, pod.Spec.ServiceAccountName) {
 			preservedVolumes = append(preservedVolumes, vol)
 		}
 	}
 	pod.Spec.Volumes = preservedVolumes
 
-	pod.Spec.Containers = filterContainerVolumeMounts(pod.Spec.Containers, serviceAccountTokenPrefix)
-	pod.Spec.InitContainers = filterContainerVolumeMounts(pod.Spec.InitContainers, serviceAccountTokenPrefix)
-	pod.Spec.EphemeralContainers = filterEphemeralContainerVolumeMounts(pod.Spec.EphemeralContainers, serviceAccountTokenPrefix)
+	pod.Spec.Containers = filterContainerVolumeMounts(pod.Spec.Containers, pod.Spec.ServiceAccountName)
+	pod.Spec.InitContainers = filterContainerVolumeMounts(pod.Spec.InitContainers, pod.Spec.ServiceAccountName)
+	pod.Spec.EphemeralContainers = filterEphemeralContainerVolumeMounts(pod.Spec.EphemeralContainers, pod.Spec.ServiceAccountName)
 
 	res, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pod)
 	if err != nil {
@@ -79,26 +75,26 @@ func (a *PodAction) Execute(input *velero.RestoreItemActionExecuteInput) (*veler
 	return restoreExecuteOutput, nil
 }
 
-func filterVolumeMounts(mounts []corev1api.VolumeMount, prefix string) []corev1api.VolumeMount {
+func filterVolumeMounts(mounts []corev1api.VolumeMount, saName string) []corev1api.VolumeMount {
 	var preserved []corev1api.VolumeMount
 	for _, mount := range mounts {
-		if !strings.HasPrefix(mount.Name, prefix) {
+		if !isAutoCreatedServiceAccountTokenName(mount.Name, saName) {
 			preserved = append(preserved, mount)
 		}
 	}
 	return preserved
 }
 
-func filterContainerVolumeMounts(containers []corev1api.Container, prefix string) []corev1api.Container {
+func filterContainerVolumeMounts(containers []corev1api.Container, saName string) []corev1api.Container {
 	for i, container := range containers {
-		containers[i].VolumeMounts = filterVolumeMounts(container.VolumeMounts, prefix)
+		containers[i].VolumeMounts = filterVolumeMounts(container.VolumeMounts, saName)
 	}
 	return containers
 }
 
-func filterEphemeralContainerVolumeMounts(containers []corev1api.EphemeralContainer, prefix string) []corev1api.EphemeralContainer {
+func filterEphemeralContainerVolumeMounts(containers []corev1api.EphemeralContainer, saName string) []corev1api.EphemeralContainer {
 	for i, container := range containers {
-		containers[i].VolumeMounts = filterVolumeMounts(container.VolumeMounts, prefix)
+		containers[i].VolumeMounts = filterVolumeMounts(container.VolumeMounts, saName)
 	}
 	return containers
 }

@@ -81,7 +81,7 @@ func TestPodActionExecute(t *testing.T) {
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-a1b2c"},
 					},
 				},
 			},
@@ -103,13 +103,13 @@ func TestPodActionExecute(t *testing.T) {
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-a1b2c"},
 					},
 					Containers: []corev1api.Container{
 						{
 							VolumeMounts: []corev1api.VolumeMount{
 								{Name: "foo"},
-								{Name: "foo-token-foo"},
+								{Name: "foo-token-a1b2c"},
 							},
 						},
 					},
@@ -140,13 +140,13 @@ func TestPodActionExecute(t *testing.T) {
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-a1b2c"},
 					},
 					InitContainers: []corev1api.Container{
 						{
 							VolumeMounts: []corev1api.VolumeMount{
 								{Name: "foo"},
-								{Name: "foo-token-foo"},
+								{Name: "foo-token-a1b2c"},
 							},
 						},
 					},
@@ -177,14 +177,14 @@ func TestPodActionExecute(t *testing.T) {
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-a1b2c"},
 					},
 					EphemeralContainers: []corev1api.EphemeralContainer{
 						{
 							EphemeralContainerCommon: corev1api.EphemeralContainerCommon{
 								VolumeMounts: []corev1api.VolumeMount{
 									{Name: "foo"},
-									{Name: "foo-token-foo"},
+									{Name: "foo-token-a1b2c"},
 								},
 							},
 						},
@@ -218,7 +218,7 @@ func TestPodActionExecute(t *testing.T) {
 					ServiceAccountName: "foo",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-a1b2c"},
 					},
 				},
 			},
@@ -241,7 +241,7 @@ func TestPodActionExecute(t *testing.T) {
 					PriorityClassName:  "testPriorityClass",
 					Volumes: []corev1api.Volume{
 						{Name: "foo"},
-						{Name: "foo-token-foo"},
+						{Name: "foo-token-a1b2c"},
 					},
 				},
 			},
@@ -258,6 +258,41 @@ func TestPodActionExecute(t *testing.T) {
 			additionalItems: []velero.ResourceIdentifier{
 				{GroupResource: kuberesource.PriorityClasses,
 					Name: "testPriorityClass",
+				},
+			},
+		},
+		{
+			name: "manually created service account token volume and mount should be preserved",
+			obj: corev1api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
+				Spec: corev1api.PodSpec{
+					ServiceAccountName: "foo",
+					Volumes: []corev1api.Volume{
+						{Name: "foo-token-ci"},
+					},
+					Containers: []corev1api.Container{
+						{
+							VolumeMounts: []corev1api.VolumeMount{
+								{Name: "foo-token-ci"},
+							},
+						},
+					},
+				},
+			},
+			expectedRes: corev1api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
+				Spec: corev1api.PodSpec{
+					ServiceAccountName: "foo",
+					Volumes: []corev1api.Volume{
+						{Name: "foo-token-ci"},
+					},
+					Containers: []corev1api.Container{
+						{
+							VolumeMounts: []corev1api.VolumeMount{
+								{Name: "foo-token-ci"},
+							},
+						},
+					},
 				},
 			},
 		},

@@ -69,6 +69,11 @@ func TestServiceAccountActionExecute(t *testing.T) {
 			secrets:  []string{"a", "baz", "bar-token-a1b2c"},
 			expected: []string{"a", "baz"},
 		},
+		{
+			name:     "no match - manual token with -token- prefix",
+			secrets:  []string{"a", "bar-token-ci", "baz"},
+			expected: []string{"a", "bar-token-ci", "baz"},
+		},
 	}
 
 	for _, tc := range tests {
