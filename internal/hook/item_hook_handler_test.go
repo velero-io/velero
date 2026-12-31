@@ -18,6 +18,7 @@ package hook
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -2180,6 +2181,115 @@ func TestHandleRestoreHooks(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tc.expectedPod, actualPod)
 			}
+		})
+	}
+}
+
+// A pod created by a restore can be backed up and restored again. The init containers that the hooks
+// added in the first restore must be replaced, not added a second time.
+func TestHandleRestoreHooksOnRestoredPod(t *testing.T) {
+	appInitContainer := *builder.ForContainer("init-app", "busy-box").Command([]string{"init"}).Result()
+	oldHookContainer := *builder.ForContainer("restore-hook", "nginx:1").Command([]string{"old"}).Result()
+	restoredLabels := map[string]string{velerov1api.RestoreNameLabel: "restore-1"}
+	specHooks := []ResourceRestoreHook{
+		{
+			Name: "hook1",
+			RestoreHooks: []velerov1api.RestoreResourceHook{
+				{
+					Init: &velerov1api.InitRestoreHook{
+						InitContainers: []runtime.RawExtension{
+							builder.ForContainer("restore-hook", "nginx:2").Command([]string{"new"}).ResultRawExtension(),
+							builder.ForContainer("restore-hook-2", "nginx:2").Command([]string{"new"}).ResultRawExtension(),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	testCases := []struct {
+		name           string
+		labels         map[string]string
+		annotations    map[string]string
+		initContainers []corev1api.Container
+		restoreHooks   []ResourceRestoreHook
+		expected       []string
+	}{
+		{
+			name:   "hook from annotation with a container name",
+			labels: restoredLabels,
+			annotations: map[string]string{
+				podRestoreHookInitContainerImageAnnotationKey:   "nginx:2",
+				podRestoreHookInitContainerNameAnnotationKey:    "restore-hook",
+				podRestoreHookInitContainerCommandAnnotationKey: "new",
+			},
+			initContainers: []corev1api.Container{oldHookContainer, appInitContainer},
+			expected:       []string{"restore-hook nginx:2", "init-app busy-box"},
+		},
+		{
+			name:   "hook from annotation without a container name",
+			labels: restoredLabels,
+			annotations: map[string]string{
+				podRestoreHookInitContainerImageAnnotationKey: "nginx:2",
+			},
+			initContainers: []corev1api.Container{
+				*builder.ForContainer("velero-restore-init-0a1b2c3d", "nginx:1").Result(),
+				appInitContainer,
+			},
+			expected: []string{"velero-restore-init-* nginx:2", "init-app busy-box"},
+		},
+		{
+			name:   "hooks from the restore spec, after the restore-wait init container",
+			labels: restoredLabels,
+			initContainers: []corev1api.Container{
+				*builder.ForContainer("restore-wait", "velero").Result(),
+				oldHookContainer,
+				*builder.ForContainer("restore-hook-2", "nginx:1").Command([]string{"old"}).Result(),
+				appInitContainer,
+			},
+			restoreHooks: specHooks,
+			expected:     []string{"restore-wait velero", "restore-hook nginx:2", "restore-hook-2 nginx:2", "init-app busy-box"},
+		},
+		{
+			name:           "no hook applies, init containers are kept",
+			labels:         restoredLabels,
+			initContainers: []corev1api.Container{oldHookContainer, appInitContainer},
+			expected:       []string{"restore-hook nginx:1", "init-app busy-box"},
+		},
+		{
+			name:           "init container of a pod that was not restored before is never dropped",
+			initContainers: []corev1api.Container{oldHookContainer, appInitContainer},
+			restoreHooks:   specHooks,
+			expected:       []string{"restore-hook nginx:2", "restore-hook-2 nginx:2", "restore-hook nginx:1", "init-app busy-box"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := builder.ForPod("default", "app1").ObjectMeta(
+				builder.WithLabelsMap(tc.labels),
+				builder.WithAnnotationsMap(tc.annotations),
+			).Result()
+			pod.Spec.InitContainers = tc.initContainers
+			podMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pod)
+			require.NoError(t, err)
+
+			handler := InitContainerRestoreHookHandler{}
+			res, err := handler.HandleRestoreHooks(velerotest.NewLogger(), kuberesource.Pods, &unstructured.Unstructured{Object: podMap}, tc.restoreHooks, nil)
+			require.NoError(t, err)
+
+			actual := new(corev1api.Pod)
+			require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(res.UnstructuredContent(), actual))
+
+			var containers []string
+			for _, c := range actual.Spec.InitContainers {
+				name := c.Name
+				if strings.HasPrefix(name, "velero-restore-init-") {
+					name = "velero-restore-init-*"
+				}
+				containers = append(containers, name+" "+c.Image)
+			}
+			assert.Equal(t, tc.expected, containers)
 		})
 	}
 }

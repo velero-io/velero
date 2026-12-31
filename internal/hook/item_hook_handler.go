@@ -19,6 +19,7 @@ package hook
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -68,6 +69,9 @@ const (
 	podRestoreHookInitContainerNameAnnotationKey    = "init.hook.restore.velero.io/container-name"
 	podRestoreHookInitContainerCommandAnnotationKey = "init.hook.restore.velero.io/command"
 	podRestoreHookInitContainerTimeoutAnnotationKey = "init.hook.restore.velero.io/timeout"
+
+	// Prefix of the init container name that is generated when the container-name annotation is not set
+	generatedInitContainerNamePrefix = "velero-restore-init-"
 )
 
 // ItemHookHandler invokes hooks for an item.
@@ -180,6 +184,13 @@ func (i *InitContainerRestoreHookHandler) HandleRestoreHooks(
 		}
 	}
 
+	// A pod created by a previous restore still has the init containers that the hooks added back then.
+	// The hooks add them again, so remove the old ones, otherwise the pod is rejected because of the
+	// duplicate init container names.
+	if _, restored := metadata.GetLabels()[velerov1api.RestoreNameLabel]; restored {
+		pod.Spec.InitContainers = removeOldHookInitContainers(pod.Spec.InitContainers, initContainers, log)
+	}
+
 	pod.Spec.InitContainers = append(initContainers, pod.Spec.InitContainers...)
 	log.Infof("Returning pod %s/%s with %d init container(s)", pod.Namespace, pod.Name, len(pod.Spec.InitContainers))
 
@@ -188,6 +199,22 @@ func (i *InitContainerRestoreHookHandler) HandleRestoreHooks(
 		return nil, errors.WithStack(err)
 	}
 	return &unstructured.Unstructured{Object: podMap}, nil
+}
+
+// removeOldHookInitContainers returns the existing init containers without the ones that hookContainers replace.
+// Generated names differ on every restore, so they are compared by their prefix only.
+func removeOldHookInitContainers(existing, hookContainers []corev1api.Container, log logrus.FieldLogger) []corev1api.Container {
+	return slices.DeleteFunc(existing, func(old corev1api.Container) bool {
+		replaced := slices.ContainsFunc(hookContainers, func(added corev1api.Container) bool {
+			return old.Name == added.Name ||
+				strings.HasPrefix(old.Name, generatedInitContainerNamePrefix) &&
+					strings.HasPrefix(added.Name, generatedInitContainerNamePrefix)
+		})
+		if replaced {
+			log.Infof("Removing init container %s, it is replaced by the init container of a restore hook", old.Name)
+		}
+		return replaced
+	})
 }
 
 // DefaultItemHookHandler is the default itemHookHandler.
@@ -462,7 +489,7 @@ func getInitContainerFromAnnotation(podName string, annotations map[string]strin
 		} else {
 			uuidStr = strings.Split(uid.String(), "-")[0]
 		}
-		containerName = fmt.Sprintf("velero-restore-init-%s", uuidStr)
+		containerName = generatedInitContainerNamePrefix + uuidStr
 		log.Infof("Pod %s has no %s annotation, using generated name %s for initContainer", podName, podRestoreHookInitContainerNameAnnotationKey, containerName)
 	}
 
