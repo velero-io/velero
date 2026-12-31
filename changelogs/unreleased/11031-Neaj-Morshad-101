@@ -1,0 +1,1 @@
+Fix restore resource modifiers failing on string values that are not valid JSON, such as multi-line values

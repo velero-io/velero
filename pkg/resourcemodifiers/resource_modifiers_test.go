@@ -1907,3 +1907,39 @@ func TestJSONPatch_ToString(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONPatcher_Patch_StringValue(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  any
+	}{
+		{name: "multi-line", value: "server:\n  port: 8080\n", want: "server:\n  port: 8080\n"},
+		{name: "tab", value: "key\tvalue", want: "key\tvalue"},
+		{name: "double quotes", value: `--name="web"`, want: `--name="web"`},
+		{name: "backslash", value: `C:\data`, want: `C:\data`},
+		{name: "leading zero", value: "0755", want: "0755"},
+		{name: "leading plus", value: "+5", want: "+5"},
+		{name: "not a number", value: "NaN", want: "NaN"},
+		{name: "quoted words at both ends", value: `"$A" -x "$B"`, want: `"$A" -x "$B"`},
+		// These were already valid and keep their meaning.
+		{name: "quotes escaped by the user", value: `say \"hi\"`, want: `say "hi"`},
+		{name: "JSON escape sequence", value: `a\nb`, want: "a\nb"},
+		{name: "number", value: "8080", want: int64(8080)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"data":       map[string]any{"key": "old"},
+			}}
+			p := &JSONPatcher{patches: []JSONPatch{{Operation: "replace", Path: "/data/key", Value: tt.value}}}
+
+			got, err := p.Patch(u, logrus.New())
+
+			require.NoError(t, err)
+			assert.Equal(t, map[string]any{"key": tt.want}, got.Object["data"])
+		})
+	}
+}
