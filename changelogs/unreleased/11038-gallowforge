@@ -1,0 +1,1 @@
+Fix a panic and invalid plugin container names in velero install --plugins and velero plugin add when the image registry has a port

@@ -56,6 +56,26 @@ func TestGetName(t *testing.T) {
 			expected: "my-repo-my-image",
 		},
 		{
+			name:     "image name with registry hostname and port, without tag",
+			image:    "mycustomregistry.io:8080/my-repo/my-image",
+			expected: "my-repo-my-image",
+		},
+		{
+			name:     "image name with registry hostname and port and a single path component, with tag",
+			image:    "localhost:5000/my-image:latest",
+			expected: "my-image",
+		},
+		{
+			name:     "image name with registry hostname and port and a single path component, without tag",
+			image:    "localhost:5000/my-image",
+			expected: "my-image",
+		},
+		{
+			name:     "image name with registry hostname and port and a single path component, pull by digest",
+			image:    "localhost:5000/my-image@sha256:a75f9e8c3ced3943515f249597be389f8233e1258d289b11184796edceaa7dab",
+			expected: "my-image",
+		},
+		{
 			name:     "image name with no / in it",
 			image:    "my-image",
 			expected: "my-image",
