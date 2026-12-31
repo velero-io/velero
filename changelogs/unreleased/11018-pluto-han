@@ -1,0 +1,1 @@
+With -o json, velero backup describe and velero restore describe now return a JSON array for zero or multiple results and a single object for one result.

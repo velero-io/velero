@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -74,6 +75,11 @@ func NewDescribeCommand(f client.Factory, use string) *cobra.Command {
 				cmd.CheckError(err)
 			}
 
+			jsonArray := outputFormat == "json" && len(backups.Items) != 1
+			if jsonArray {
+				fmt.Print("[")
+			}
+
 			first := true
 			for i, backup := range backups.Items {
 				deleteRequestList := new(velerov1api.DeleteBackupRequestList)
@@ -94,11 +100,13 @@ func NewDescribeCommand(f client.Factory, use string) *cobra.Command {
 					fmt.Fprintf(os.Stderr, "error getting PodVolumeBackups for backup %s: %v\n", backup.Name, err)
 				}
 
-				// structured output only applies to a single backup in case of OOM
-				// To describe the list of backups in structured format, users could iterate over the list and describe backup one after another.
-				if len(backups.Items) == 1 && outputFormat != "plaintext" {
+				if outputFormat == "json" {
 					s := output.DescribeBackupInSF(context.Background(), kbClient, &backups.Items[i], deleteRequestList.Items, podVolumeBackupList.Items, details, insecureSkipTLSVerify, caCertFile, outputFormat)
-					fmt.Print(s)
+					if i < len(backups.Items)-1 {
+						fmt.Printf("%s,\n", strings.TrimSuffix(s, "\n"))
+					} else {
+						fmt.Print(s)
+					}
 				} else {
 					s := output.DescribeBackup(context.Background(), kbClient, &backups.Items[i], deleteRequestList.Items, podVolumeBackupList.Items, details, insecureSkipTLSVerify, caCertFile)
 					if first {
@@ -109,6 +117,9 @@ func NewDescribeCommand(f client.Factory, use string) *cobra.Command {
 					}
 				}
 			}
+			if jsonArray {
+				fmt.Println("]")
+			}
 			cmd.CheckError(err)
 		},
 	}
@@ -118,7 +129,7 @@ func NewDescribeCommand(f client.Factory, use string) *cobra.Command {
 	c.Flags().BoolVar(&details, "details", details, "Display additional detail in the command output.")
 	c.Flags().BoolVar(&insecureSkipTLSVerify, "insecure-skip-tls-verify", insecureSkipTLSVerify, "If true, the object store's TLS certificate will not be checked for validity. This is insecure and susceptible to man-in-the-middle attacks. Not recommended for production.")
 	c.Flags().StringVar(&caCertFile, "cacert", caCertFile, "Path to a certificate bundle to use when verifying TLS connections. If not specified, the CA certificate from the BackupStorageLocation will be used if available.")
-	c.Flags().StringVarP(&outputFormat, "output", "o", outputFormat, "Output display format. Valid formats are 'plaintext' and 'json'. 'json' only applies to a single backup")
+	c.Flags().StringVarP(&outputFormat, "output", "o", outputFormat, "Output display format. Valid formats are 'plaintext' and 'json'.")
 
 	return c
 }
