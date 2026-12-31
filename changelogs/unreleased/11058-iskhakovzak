@@ -1,0 +1,1 @@
+Fix the restore of a pod with init container restore hooks failing with "Duplicate value" when the pod was created by a previous restore
