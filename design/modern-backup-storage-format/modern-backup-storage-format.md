@@ -898,20 +898,14 @@ On the other hand, users may need to connect to backup repository manually, e.g.
 Previously, we suggest users to use the backup repository connection method/CLI to connect to the repository, e.g., using `kopia repository connect` CLI.
 However, with Format 2.0, the backup repository password is fully managed by Velero through `DEK_repo`, users cannot use the repository native method/CLI for the connection since they cannot specify the repo password.  
 
-To cope with this problem, Velero provides a new CLI `velero repository connect` to connect to the repository. When users call this CLI, Velero retrieves the `active-password` secret in the cluster, unwrap `DEK_repo` through the secret and call the connect functionality to the backup repository.  
+To cope with this problem, Velero provides a new CLI `velero repository connect` to connect to the repository. When users call this CLI, Velero retrieves the `active-password` secret in the cluster, download RSD from the backup storage, unwrap `DEK_repo` through the secret and call the connect functionality to the backup repository.  
 Under the Unified Repository architecture, the repository provider must implement `Connect` method for Velero to connect to the backup repository, so it is always guaranteed that this CLI could be implemented.  
 After the backup repository is connected, users could use the backup repository's own commands to operate the backup repository.  
 
-`velero repo connect` CLI supports in-cluster mode and DR mode, while in-cluster mode is used by normal cases when the cluster is still available; and DR mode is used to support the scenarios that the cluster has gone so there is no way to access the BSL and secret.  
+`velero repo connect` requires Velero server, the BSL and passphrase secret to be available in the cluster and the RSD to be available in the backup storage.  
 
-Here are the parameters for in-cluster mode:
+Hare are the parameters for `velero repo connect`:  
 - `bsl`: the BSL CR for this backup repository
-
-Here are the parameters for DR mode:
-- `rsd-file`: the file that stores the root storage descriptor for the backup storage 
-- `password-file`: the file where the password for the backup storage is stored
-
-Here are the parameters shared by the both mode:
 - `source-namespace`: the namespace that the backup is created for
 - `repository-type`: the type of the backup repository, optional, default to `kopia`
 - `read-only`: whether to create read-only connection, optional, applied to the supported backup repository only
