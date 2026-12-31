@@ -159,9 +159,10 @@ func (r *restoreOperationsReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, errors.Wrap(err, "error getting restore operations")
 	}
 	stillInProgress, changes, opsCompleted, opsFailed, errs := getRestoreItemOperationProgress(restore, pluginManager, operations.Operations)
-	// if len(errs)>0, need to update restore errors and error log
+	// ErrsSinceUpdate triggers the upload and the CR patch below. The upload clears it, so it is lost if the
+	// patch then fails. Count the failed operations instead.
 	operations.ErrsSinceUpdate = append(operations.ErrsSinceUpdate, errs...)
-	restore.Status.Errors += len(operations.ErrsSinceUpdate)
+	restore.Status.Errors = addFailedOperations(restore.Status.Errors, restore.Status.RestoreItemOperationsFailed, opsFailed)
 	completionChanges := false
 	if restore.Status.RestoreItemOperationsCompleted != opsCompleted || restore.Status.RestoreItemOperationsFailed != opsFailed {
 		completionChanges = true
@@ -172,12 +173,12 @@ func (r *restoreOperationsReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		operations.ChangesSinceUpdate = true
 	}
 
-	if len(operations.ErrsSinceUpdate) > 0 {
+	if opsFailed > 0 {
 		restore.Status.Phase = velerov1api.RestorePhaseWaitingForPluginOperationsPartiallyFailed
 	}
 
 	// if stillInProgress is false, restore moves to terminal phase and needs update
-	// if operations.ErrsSinceUpdate is not empty, then restore phase needs to change to
+	// if any operation failed, then restore phase needs to change to
 	// RestorePhaseWaitingForPluginOperationsPartiallyFailed and needs update
 	// If the only changes are incremental progress, then no write is necessary, progress can remain in memory
 	if !stillInProgress {
