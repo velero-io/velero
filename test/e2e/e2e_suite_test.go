@@ -567,6 +567,11 @@ var _ = Describe(
 )
 var _ = Describe(
 	"",
+	Label("BackupVolumeInfo", "CSIVolumeGroupSnapshotDataMoverCleanup"),
+	CSIVolumeGroupSnapshotDataMoverCleanupTest,
+)
+var _ = Describe(
+	"",
 	Label("BackupVolumeInfo", "NativeSnapshot"),
 	NativeSnapshotVolumeInfoTest,
 )

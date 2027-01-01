@@ -33,6 +33,7 @@ import (
 	appsv1api "k8s.io/api/apps/v1"
 	corev1api "k8s.io/api/core/v1"
 	storagev1api "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -2569,8 +2570,17 @@ func TestCreateBackupVSCDeletionPolicy(t *testing.T) {
 	tests := []struct {
 		name           string
 		sourcePolicy   snapshotv1api.DeletionPolicy
+		groupHandle    *string
 		expectedPolicy snapshotv1api.DeletionPolicy
 	}{
+		{
+			// The member is removed with its group at backup end; the CSI spec
+			// forbids DeleteSnapshot for it.
+			name:           "VGS member uses Retain",
+			sourcePolicy:   snapshotv1api.VolumeSnapshotContentRetain,
+			groupHandle:    ptr.To("fake-group-handle"),
+			expectedPolicy: snapshotv1api.VolumeSnapshotContentRetain,
+		},
 		{
 			name:           "Delete source policy uses Delete",
 			sourcePolicy:   snapshotv1api.VolumeSnapshotContentDelete,
@@ -2598,7 +2608,8 @@ func TestCreateBackupVSCDeletionPolicy(t *testing.T) {
 					VolumeSnapshotClassName: &className,
 				},
 				Status: &snapshotv1api.VolumeSnapshotContentStatus{
-					SnapshotHandle: &handle,
+					SnapshotHandle:            &handle,
+					VolumeGroupSnapshotHandle: test.groupHandle,
 				},
 			}
 
@@ -2619,6 +2630,65 @@ func TestCreateBackupVSCDeletionPolicy(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, test.expectedPolicy, backupVSC.Spec.DeletionPolicy)
 			assert.Equal(t, handle, *backupVSC.Spec.Source.SnapshotHandle)
+		})
+	}
+}
+
+func TestCleanUpVGSMemberBackupSnapshot(t *testing.T) {
+	ownerObject := corev1api.ObjectReference{
+		Kind:      "DataUpload",
+		Namespace: "velero",
+		Name:      "du-123",
+		UID:       "fake-uid",
+	}
+
+	tests := []struct {
+		name              string
+		backupVSCPolicy   snapshotv1api.DeletionPolicy
+		expectVSCDeletion bool
+	}{
+		{
+			name:              "Retain backup VSC of a VGS member is deleted",
+			backupVSCPolicy:   snapshotv1api.VolumeSnapshotContentRetain,
+			expectVSCDeletion: true,
+		},
+		{
+			// Removed by the snapshot controller through the backup VS.
+			name:              "Delete backup VSC is left to the snapshot controller",
+			backupVSCPolicy:   snapshotv1api.VolumeSnapshotContentDelete,
+			expectVSCDeletion: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			backupVS := &snapshotv1api.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: ownerObject.Name, Namespace: ownerObject.Namespace},
+				Status: &snapshotv1api.VolumeSnapshotStatus{
+					VolumeGroupSnapshotName: ptr.To("fake-vgs"),
+				},
+			}
+			backupVSC := &snapshotv1api.VolumeSnapshotContent{
+				ObjectMeta: metav1.ObjectMeta{Name: ownerObject.Name},
+				Spec: snapshotv1api.VolumeSnapshotContentSpec{
+					DeletionPolicy: test.backupVSCPolicy,
+				},
+			}
+			fakeSnapshotClient := snapshotFake.NewSimpleClientset(backupVS, backupVSC)
+
+			exposer := csiSnapshotExposer{
+				kubeClient:        fake.NewSimpleClientset(),
+				csiSnapshotClient: fakeSnapshotClient.SnapshotV1(),
+				log:               velerotest.NewLogger(),
+			}
+
+			exposer.CleanUp(t.Context(), ownerObject, "", "app-ns")
+
+			_, err := fakeSnapshotClient.SnapshotV1().VolumeSnapshots(ownerObject.Namespace).Get(t.Context(), ownerObject.Name, metav1.GetOptions{})
+			assert.True(t, apierrors.IsNotFound(err), "backup VS of a VGS member should be deleted")
+
+			_, err = fakeSnapshotClient.SnapshotV1().VolumeSnapshotContents().Get(t.Context(), ownerObject.Name, metav1.GetOptions{})
+			assert.Equal(t, test.expectVSCDeletion, apierrors.IsNotFound(err))
 		})
 	}
 }

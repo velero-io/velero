@@ -498,6 +498,7 @@ func (e *csiSnapshotExposer) CleanUp(ctx context.Context, ownerObject corev1api.
 	backupPodName := ownerObject.Name
 	backupPVCName := ownerObject.Name
 	backupVSName := ownerObject.Name
+	backupVSCName := ownerObject.Name
 
 	kube.DeletePodIfAny(ctx, e.kubeClient.CoreV1(), backupPodName, ownerObject.Namespace, e.log)
 	kube.DeletePVAndPVCIfAny(ctx, e.kubeClient.CoreV1(), backupPVCName, ownerObject.Namespace, cleanUpTimeout, e.log)
@@ -507,7 +508,21 @@ func (e *csiSnapshotExposer) CleanUp(ctx context.Context, ownerObject corev1api.
 	kube.DeleteConfigMapsWithLabel(ctx, e.kubeClient.CoreV1(), ownerObject.Namespace,
 		BackupPVCSecretLabel, string(ownerObject.UID), e.log)
 
-	csi.DeleteVolumeSnapshotIfAny(ctx, e.csiSnapshotClient, backupVSName, ownerObject.Namespace, e.log)
+	// The backup VS is owned by the data mover, not by the VGS cleanup, so it is
+	// deleted even when it is a VGS member.
+	if err := e.csiSnapshotClient.VolumeSnapshots(ownerObject.Namespace).Delete(ctx, backupVSName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		e.log.WithError(err).Errorf("Failed to delete backup volume snapshot %s/%s", ownerObject.Namespace, backupVSName)
+	}
+	// A Retain backup VSC (VGS member) is not removed with the backup VS. Deleting
+	// it only drops the API object: the group snapshot is removed from the
+	// storage with the VGSC at backup end.
+	if vsc, err := e.csiSnapshotClient.VolumeSnapshotContents().Get(ctx, backupVSCName, metav1.GetOptions{}); err == nil {
+		if vsc.Spec.DeletionPolicy == snapshotv1api.VolumeSnapshotContentRetain {
+			csi.DeleteVolumeSnapshotContentIfAny(ctx, e.csiSnapshotClient, backupVSCName, e.log)
+		}
+	} else if !apierrors.IsNotFound(err) {
+		e.log.WithError(err).Warnf("Failed to get backup volume snapshot content %s", backupVSCName)
+	}
 	csi.DeleteVolumeSnapshotIfAny(ctx, e.csiSnapshotClient, vsName, sourceNamespace, e.log)
 }
 
@@ -557,6 +572,14 @@ func (e *csiSnapshotExposer) createBackupVSC(ctx context.Context, ownerObject co
 	maps.Copy(anno, snapshotVSC.Annotations)
 	anno[kube.KubeAnnAllowVolumeModeChange] = "true"
 
+	// Retain keeps the CSI sidecar from calling DeleteSnapshot for a VGS member
+	// when the backup VS is deleted: the CSI spec forbids it, and members are
+	// deleted from the storage only with their group, at backup end.
+	deletionPolicy := snapshotv1api.VolumeSnapshotContentDelete
+	if snapshotVSC.Status != nil && snapshotVSC.Status.VolumeGroupSnapshotHandle != nil {
+		deletionPolicy = snapshotv1api.VolumeSnapshotContentRetain
+	}
+
 	vsc := &snapshotv1api.VolumeSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        backupVSCName,
@@ -573,7 +596,7 @@ func (e *csiSnapshotExposer) createBackupVSC(ctx context.Context, ownerObject co
 			Source: snapshotv1api.VolumeSnapshotContentSource{
 				SnapshotHandle: snapshotVSC.Status.SnapshotHandle,
 			},
-			DeletionPolicy:          snapshotv1api.VolumeSnapshotContentDelete,
+			DeletionPolicy:          deletionPolicy,
 			Driver:                  snapshotVSC.Spec.Driver,
 			VolumeSnapshotClassName: snapshotVSC.Spec.VolumeSnapshotClassName,
 		},
