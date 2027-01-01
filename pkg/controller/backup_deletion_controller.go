@@ -593,8 +593,15 @@ func (r *backupDeletionReconciler) deleteMovedSnapshots(ctx context.Context, bac
 	if r.repoMgr == nil {
 		return nil
 	}
+	// List directly from the API server so ConfigMaps just created by the
+	// out-of-process DataUploadDeleteAction plugin are not missed due to
+	// informer cache lag.
+	c := r.crClient
+	if c == nil {
+		c = r.Client
+	}
 	list := &corev1api.ConfigMapList{}
-	if err := r.Client.List(ctx, list, &client.ListOptions{
+	if err := c.List(ctx, list, &client.ListOptions{
 		Namespace: backup.Namespace,
 		LabelSelector: labels.SelectorFromSet(
 			map[string]string{
@@ -641,7 +648,7 @@ func (r *backupDeletionReconciler) deleteMovedSnapshots(ctx context.Context, bac
 
 	for i := range list.Items {
 		cm := list.Items[i]
-		if err := r.Client.Delete(ctx, &cm); err != nil {
+		if err := c.Delete(ctx, &cm); err != nil {
 			r.logger.Warnf("Failed to delete snapshot info configmap %s/%s: %v", cm.Namespace, cm.Name, err)
 		}
 	}
