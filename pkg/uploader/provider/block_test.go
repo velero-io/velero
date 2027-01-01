@@ -18,6 +18,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/cockroachdb/errors"
@@ -433,6 +434,88 @@ func TestBlockProviderCancelThroughWrappedError(t *testing.T) {
 			uploader.PersistentVolumeBlock, map[string]string{}, &blockMockProgressUpdater{})
 
 		require.ErrorIs(t, err, ErrorCanceled)
+	})
+}
+
+func TestBlockProviderRunBackupExclude(t *testing.T) {
+	bp := &blockProvider{
+		requestorType: "test-requestor",
+		log:           logrus.New(),
+	}
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+		warn    bool
+	}{
+		{name: "patterns warn", payload: `["*"]`, warn: true},
+		{name: "missing key"},
+		{name: "empty array", payload: `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := blockBackupFunc
+			t.Cleanup(func() { blockBackupFunc = orig })
+			called := false
+			blockBackupFunc = func(_ context.Context, _ block.Uploader, _ udmrepo.BackupRepo, path, _ string, _ cbtservice.SourceInfo, _ bool, _ string, _ cbtservice.Service, cfg map[string]string, _ map[string]string, _ logrus.FieldLogger) (uploader.SnapshotInfo, bool, error) {
+				called = true
+				assert.Equal(t, "/dev/sda", path)
+				assert.NotContains(t, cfg, "Exclude")
+				assert.Equal(t, "3", cfg["ParallelBlocksUpload"])
+				return uploader.SnapshotInfo{ID: "full-volume", SnapshotSize: 4096}, false, nil
+			}
+			var logs strings.Builder
+			bp.log = logrus.New()
+			bp.log.(*logrus.Logger).SetOutput(&logs)
+			cfg := map[string]string{"ParallelBlocksUpload": "3"}
+			if tc.payload != "" {
+				cfg["Exclude"] = tc.payload
+			}
+			id, _, size, _, _, _, err := bp.RunBackup(
+				t.Context(),
+				"/dev/sda",
+				"",
+				nil,
+				false,
+				"",
+				CBTParam{},
+				uploader.PersistentVolumeBlock,
+				cfg,
+				&FakeBackupProgressUpdater{},
+			)
+			require.NoError(t, err)
+			require.True(t, called)
+			assert.Equal(t, "full-volume", id)
+			assert.EqualValues(t, 4096, size)
+			assert.Equal(t, tc.payload, cfg["Exclude"])
+			if tc.warn {
+				assert.Contains(t, logs.String(), "backing up the full volume")
+			} else {
+				assert.NotContains(t, logs.String(), "ignored: raw-block source")
+			}
+		})
+	}
+
+	t.Run("malformed Exclude JSON is wrapped", func(t *testing.T) {
+		orig := blockBackupFunc
+		t.Cleanup(func() { blockBackupFunc = orig })
+		blockBackupFunc = func(context.Context, block.Uploader, udmrepo.BackupRepo, string, string, cbtservice.SourceInfo, bool, string, cbtservice.Service, map[string]string, map[string]string, logrus.FieldLogger) (uploader.SnapshotInfo, bool, error) {
+			t.Fatal("backup must not run for invalid exclusion transport")
+			return uploader.SnapshotInfo{}, false, nil
+		}
+		_, _, _, _, _, _, err := bp.RunBackup(
+			t.Context(),
+			"/dev/sda",
+			"",
+			nil,
+			false,
+			"",
+			CBTParam{},
+			uploader.PersistentVolumeBlock,
+			map[string]string{"Exclude": "not-json"},
+			&FakeBackupProgressUpdater{},
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to read Exclude uploader config")
 	})
 }
 
