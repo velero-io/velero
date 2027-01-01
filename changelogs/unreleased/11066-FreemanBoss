@@ -1,0 +1,2 @@
+Reject negative --validation-frequency values in `velero backup-location create`, mirroring the existing --backup-sync-period validation.
+
