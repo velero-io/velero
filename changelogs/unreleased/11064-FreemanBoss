@@ -1,0 +1,1 @@
+Reject empty keys in map flag values such as namespace mappings.
