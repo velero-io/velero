@@ -1907,3 +1907,13 @@ func TestJSONPatch_ToString(t *testing.T) {
 		})
 	}
 }
+
+
+func TestJSONPatchToStringEscapesStrings(t *testing.T) {
+	patch := &JSONPatch{
+		Operation: "replace",
+		Path:      "/metadata/labels/a\"b",
+		Value:     "line1\nline2\\end",
+	}
+	assert.Equal(t, `{"op": "replace", "from": "", "path": "/metadata/labels/a\"b", "value": "line1\nline2\\end"}`, patch.ToString())
+}
