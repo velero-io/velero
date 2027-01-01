@@ -73,6 +73,18 @@ func TestSetOfMap(t *testing.T) {
 	}
 }
 
+func TestSetOfMapRejectsEmptyKey(t *testing.T) {
+	m := NewMap()
+	assert.Error(t, m.Set("=v"))
+	assert.Empty(t, m.Data())
+
+	namespaces := NewNamespaceMappings()
+	assert.Error(t, namespaces.Set(":dst"))
+	assert.Empty(t, namespaces.Data())
+	assert.NoError(t, namespaces.Set("src:"))
+	assert.Equal(t, map[string]string{"src": ""}, namespaces.Data())
+}
+
 func TestStringOfMap(t *testing.T) {
 	m := NewMap()
 	require.NoError(t, m.Set("k1=v1,k2=v2"))

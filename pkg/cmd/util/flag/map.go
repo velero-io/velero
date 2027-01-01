@@ -84,7 +84,7 @@ func (m *Map) Set(s string) error {
 
 	for _, part := range parts {
 		kvs := strings.SplitN(part, string(m.keyValueDelimiter), 2)
-		if len(kvs) != 2 {
+		if len(kvs) != 2 || kvs[0] == "" {
 			return errors.Errorf("error parsing %q", part)
 		}
 		m.data[kvs[0]] = kvs[1]
