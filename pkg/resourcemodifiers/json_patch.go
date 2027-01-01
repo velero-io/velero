@@ -1,7 +1,7 @@
 package resourcemodifiers
 
 import (
-	"errors"
+	"encoding/json"; "errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -20,9 +20,9 @@ type JSONPatch struct {
 
 func (p *JSONPatch) ToString() string {
 	if addQuotes(&p.Value) {
-		return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": "%s"}`, p.Operation, p.From, p.Path, p.Value)
+		op, _ := json.Marshal(p.Operation); from, _ := json.Marshal(p.From); path, _ := json.Marshal(p.Path); value, _ := json.Marshal(p.Value); return fmt.Sprintf(`{"op": %s, "from": %s, "path": %s, "value": %s}`, op, from, path, value)
 	}
-	return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": %s}`, p.Operation, p.From, p.Path, p.Value)
+	op, _ := json.Marshal(p.Operation); from, _ := json.Marshal(p.From); path, _ := json.Marshal(p.Path); return fmt.Sprintf(`{"op": %s, "from": %s, "path": %s, "value": %s}`, op, from, path, p.Value)
 }
 
 func addQuotes(value *string) bool {
