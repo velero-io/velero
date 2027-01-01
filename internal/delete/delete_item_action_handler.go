@@ -116,6 +116,14 @@ func InvokeDeleteActions(ctx *Context) error {
 			nsLog := ctx.Log.WithField("namespace", namespace)
 			nsLog.Info("Starting to check for items in namespace")
 
+			// Nothing can run for this namespace, so skip reading and logging its items.
+			if len(actions) == 0 {
+				continue
+			}
+
+			nsLog := ctx.Log.WithField("namespace", namespace)
+			nsLog.Info("Starting to check for items in namespace")
+
 			// Process individual items from the backup
 			for _, item := range items {
 				itemPath, err := archive.GetItemFilePath(dir, resource, namespace, item)
