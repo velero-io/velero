@@ -18,6 +18,8 @@ package credentials
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -140,6 +142,87 @@ func TestNamespacedFileStoreReplacesChangedCredentials(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "new", string(contents))
 	assertOnlyCredentialsFile(t, fs, path)
+}
+
+// failingFileSystem fails one step of writing a file: "write", "close" or "rename".
+type failingFileSystem struct {
+	filesystem.Interface
+	failOn string
+}
+
+func (fs *failingFileSystem) OpenFile(name string, flag int, perm os.FileMode) (io.WriteCloser, error) {
+	file, err := fs.Interface.OpenFile(name, flag, perm)
+	return &failingFile{WriteCloser: file, failOn: fs.failOn}, err
+}
+
+func (fs *failingFileSystem) Rename(oldpath, newpath string) error {
+	if fs.failOn == "rename" {
+		return errors.New("rename failed")
+	}
+	return fs.Interface.Rename(oldpath, newpath)
+}
+
+type failingFile struct {
+	io.WriteCloser
+	failOn string
+}
+
+func (f *failingFile) Write(p []byte) (int, error) {
+	if f.failOn == "write" {
+		return 0, errors.New("write failed")
+	}
+	return f.WriteCloser.Write(p)
+}
+
+func (f *failingFile) Close() error {
+	err := f.WriteCloser.Close()
+	if f.failOn == "close" {
+		return errors.New("close failed")
+	}
+	return err
+}
+
+// TestNamespacedFileStoreKeepsExistingFile checks that the credentials file is
+// kept as it is if the credentials did not change or could not be written.
+func TestNamespacedFileStoreKeepsExistingFile(t *testing.T) {
+	tests := []struct {
+		name    string
+		creds   string
+		failOn  string
+		wantErr string
+	}{
+		{name: "unchanged credentials are not written again", creds: "old", failOn: "write"},
+		{name: "write fails", creds: "new", failOn: "write", wantErr: "write failed"},
+		{name: "close fails", creds: "new", failOn: "close", wantErr: "close failed"},
+		{name: "rename fails", creds: "new", failOn: "rename", wantErr: "rename failed"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			secret := builder.ForSecret("ns1", "credential").Data(map[string][]byte{"key": []byte("old")}).Result()
+			client := velerotest.NewFakeControllerRuntimeClient(t, secret)
+			fs := &failingFileSystem{Interface: velerotest.NewFakeFileSystem()}
+			fileStore, err := NewNamespacedFileStore(client, "ns1", "/tmp/credentials", fs)
+			require.NoError(t, err)
+			selector := builder.ForSecretKeySelector("credential", "key").Result()
+			path, err := fileStore.Path(t.Context(), selector)
+			require.NoError(t, err)
+
+			secret.Data["key"] = []byte(tc.creds)
+			require.NoError(t, client.Update(t.Context(), secret))
+			fs.failOn = tc.failOn
+			_, err = fileStore.Path(t.Context(), selector)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+
+			contents, err := fs.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, "old", string(contents))
+			assertOnlyCredentialsFile(t, fs, path)
+		})
+	}
 }
 
 // TestNamespacedFileStorePathConcurrentRead checks that a reader never sees a
