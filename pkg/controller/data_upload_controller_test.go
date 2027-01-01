@@ -46,6 +46,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/clock"
 	testclocks "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1495,6 +1496,9 @@ func TestDataUploadSetupExposeParam(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test-pv",
 		},
+		Spec: corev1api.PersistentVolumeSpec{
+			VolumeAttributesClassName: ptr.To("gold"),
+		},
 	}
 
 	baseDataUpload := dataUploadBuilder().Result()
@@ -1614,6 +1618,7 @@ func TestDataUploadSetupExposeParam(t *testing.T) {
 			// Labels and Annotations
 			assert.Equal(t, tt.want.labels, csiParam.HostingPodLabels)
 			assert.Equal(t, tt.want.annotations, csiParam.HostingPodAnnotations)
+			assert.Equal(t, "gold", csiParam.SourceVolumeAttributesClass)
 		})
 	}
 }

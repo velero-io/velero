@@ -11,12 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1api "k8s.io/api/apps/v1"
 	corev1api "k8s.io/api/core/v1"
+	storagev1api "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	clientTesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 	clientFake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
@@ -77,6 +79,7 @@ func TestPodVolumeExpose(t *testing.T) {
 		kubeReactors                 []reactor
 		expectBackupPod              bool
 		expectCachePVC               bool
+		expectCachePVCVAC            *string
 		err                          string
 	}{
 		{
@@ -302,6 +305,60 @@ func TestPodVolumeExpose(t *testing.T) {
 			expectBackupPod: true,
 			expectCachePVC:  true,
 		},
+		{
+			name:        "succeed with cache volume and VolumeAttributesClass",
+			ownerBackup: backup,
+			exposeParam: PodVolumeExposeParam{
+				ClientNamespace: "fake-ns",
+				ClientPodName:   "fake-client-pod",
+				ClientPodVolume: "fake-client-volume",
+				CacheVolume:     &CacheConfigs{Limit: 1024, StorageClass: "cache-sc", VolumeAttributesClass: "cache-fast"},
+			},
+			kubeClientObj: []runtime.Object{
+				podWithNode,
+				node,
+				daemonSet,
+				&storagev1api.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "cache-sc"}, Provisioner: "fake-driver"},
+				&storagev1api.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "cache-fast"}, DriverName: "fake-driver"},
+			},
+			funcGetPodVolumeHostPath: func(context.Context, *corev1api.Pod, string, kubernetes.Interface, filesystem.Interface, logrus.FieldLogger) (datapath.AccessPoint, error) {
+				return datapath.AccessPoint{
+					ByPath: "/host_pods/pod-id-xxx/volumes/kubernetes.io~csi/pvc-id-xxx/mount",
+				}, nil
+			},
+			funcExtractPodVolumeHostPath: func(context.Context, string, kubernetes.Interface, string, string) (string, error) {
+				return "/var/lib/kubelet/pods/pod-id-xxx/volumes/kubernetes.io~csi/pvc-id-xxx/mount", nil
+			},
+			expectBackupPod:   true,
+			expectCachePVC:    true,
+			expectCachePVCVAC: ptr.To("cache-fast"),
+		},
+		{
+			name:        "succeed with cache volume, VolumeAttributesClass does not exist",
+			ownerBackup: backup,
+			exposeParam: PodVolumeExposeParam{
+				ClientNamespace: "fake-ns",
+				ClientPodName:   "fake-client-pod",
+				ClientPodVolume: "fake-client-volume",
+				CacheVolume:     &CacheConfigs{Limit: 1024, StorageClass: "cache-sc", VolumeAttributesClass: "cache-fast"},
+			},
+			kubeClientObj: []runtime.Object{
+				podWithNode,
+				node,
+				daemonSet,
+				&storagev1api.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "cache-sc"}, Provisioner: "fake-driver"},
+			},
+			funcGetPodVolumeHostPath: func(context.Context, *corev1api.Pod, string, kubernetes.Interface, filesystem.Interface, logrus.FieldLogger) (datapath.AccessPoint, error) {
+				return datapath.AccessPoint{
+					ByPath: "/host_pods/pod-id-xxx/volumes/kubernetes.io~csi/pvc-id-xxx/mount",
+				}, nil
+			},
+			funcExtractPodVolumeHostPath: func(context.Context, string, kubernetes.Interface, string, string) (string, error) {
+				return "/var/lib/kubelet/pods/pod-id-xxx/volumes/kubernetes.io~csi/pvc-id-xxx/mount", nil
+			},
+			expectBackupPod: true,
+			expectCachePVC:  true,
+		},
 	}
 
 	for _, test := range tests {
@@ -353,9 +410,10 @@ func TestPodVolumeExpose(t *testing.T) {
 				require.True(t, apierrors.IsNotFound(err))
 			}
 
-			_, err = exposer.kubeClient.CoreV1().PersistentVolumeClaims(ownerObject.Namespace).Get(t.Context(), getCachePVCName(ownerObject), metav1.GetOptions{})
+			cachePVC, err := exposer.kubeClient.CoreV1().PersistentVolumeClaims(ownerObject.Namespace).Get(t.Context(), getCachePVCName(ownerObject), metav1.GetOptions{})
 			if test.expectCachePVC {
 				require.NoError(t, err)
+				assert.Equal(t, test.expectCachePVCVAC, cachePVC.Spec.VolumeAttributesClassName)
 			} else {
 				require.True(t, apierrors.IsNotFound(err))
 			}

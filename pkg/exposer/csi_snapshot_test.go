@@ -81,6 +81,28 @@ func TestExpose(t *testing.T) {
 		},
 	}
 
+	vacSC := &storagev1api.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "vac-sc"}, Provisioner: "driver-a"}
+	vacOtherDriverSC := &storagev1api.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "vac-other-driver-sc"}, Provisioner: "driver-b"}
+	vacGold := &storagev1api.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "gold"}, DriverName: "driver-a"}
+	vacBackupFast := &storagev1api.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "backup-fast"}, DriverName: "driver-a"}
+	windowsExcludedAffinity := &corev1api.Affinity{
+		NodeAffinity: &corev1api.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1api.NodeSelector{
+				NodeSelectorTerms: []corev1api.NodeSelectorTerm{
+					{
+						MatchExpressions: []corev1api.NodeSelectorRequirement{
+							{
+								Key:      corev1api.LabelOSStable,
+								Operator: corev1api.NodeSelectorOpNotIn,
+								Values:   []string{"windows"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
 	snapshotClass := "fake-snapshot-class"
 	vsObject := &snapshotv1api.VolumeSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
@@ -223,6 +245,7 @@ func TestExpose(t *testing.T) {
 		expectedReadOnlyPVC           bool
 		expectedRWOPPVC               bool
 		expectedBackupPVCStorageClass string
+		expectedBackupPVCVAC          *string
 		expectedAffinity              *corev1api.Affinity
 		expectedPVCAnnotation         map[string]string
 	}{
@@ -505,6 +528,142 @@ func TestExpose(t *testing.T) {
 					},
 				},
 			},
+		},
+		{
+			name:        "backupPVC inherits the source VolumeAttributesClass",
+			ownerBackup: backup,
+			exposeParam: CSISnapshotExposeParam{
+				SnapshotName:                "fake-vs",
+				SourceNamespace:             "fake-ns",
+				AccessMode:                  AccessModeFileSystem,
+				OperationTimeout:            time.Millisecond,
+				ExposeTimeout:               time.Millisecond,
+				StorageClass:                "vac-sc",
+				SourcePVName:                "fake-pv",
+				SourceVolumeAttributesClass: "gold",
+			},
+			snapshotClientObj: []runtime.Object{
+				vsObject,
+				vscObj,
+			},
+			kubeClientObj: []runtime.Object{
+				daemonSet,
+				vacSC,
+				vacOtherDriverSC,
+				vacGold,
+			},
+			expectedAffinity:     windowsExcludedAffinity,
+			expectedBackupPVCVAC: ptr.To("gold"),
+		},
+		{
+			name:        "inherited VolumeAttributesClass does not exist",
+			ownerBackup: backup,
+			exposeParam: CSISnapshotExposeParam{
+				SnapshotName:                "fake-vs",
+				SourceNamespace:             "fake-ns",
+				AccessMode:                  AccessModeFileSystem,
+				OperationTimeout:            time.Millisecond,
+				ExposeTimeout:               time.Millisecond,
+				StorageClass:                "vac-sc",
+				SourcePVName:                "fake-pv",
+				SourceVolumeAttributesClass: "gold",
+			},
+			snapshotClientObj: []runtime.Object{
+				vsObject,
+				vscObj,
+			},
+			kubeClientObj: []runtime.Object{
+				daemonSet,
+				vacSC,
+				vacOtherDriverSC,
+			},
+			expectedAffinity: windowsExcludedAffinity,
+		},
+		{
+			name:        "inherited VolumeAttributesClass does not fit the backupPVC storage class",
+			ownerBackup: backup,
+			exposeParam: CSISnapshotExposeParam{
+				SnapshotName:                "fake-vs",
+				SourceNamespace:             "fake-ns",
+				AccessMode:                  AccessModeFileSystem,
+				OperationTimeout:            time.Millisecond,
+				ExposeTimeout:               time.Millisecond,
+				StorageClass:                "vac-sc",
+				SourcePVName:                "fake-pv",
+				SourceVolumeAttributesClass: "gold",
+				BackupPVCConfig: map[string]velerotypes.BackupPVC{
+					"vac-sc": {StorageClass: "vac-other-driver-sc"},
+				},
+			},
+			snapshotClientObj: []runtime.Object{
+				vsObject,
+				vscObj,
+			},
+			kubeClientObj: []runtime.Object{
+				daemonSet,
+				vacSC,
+				vacOtherDriverSC,
+				vacGold,
+			},
+			expectedAffinity: windowsExcludedAffinity,
+		},
+		{
+			name:        "configured VolumeAttributesClass overrides the source one",
+			ownerBackup: backup,
+			exposeParam: CSISnapshotExposeParam{
+				SnapshotName:                "fake-vs",
+				SourceNamespace:             "fake-ns",
+				AccessMode:                  AccessModeFileSystem,
+				OperationTimeout:            time.Millisecond,
+				ExposeTimeout:               time.Millisecond,
+				StorageClass:                "vac-sc",
+				SourcePVName:                "fake-pv",
+				SourceVolumeAttributesClass: "gold",
+				BackupPVCConfig: map[string]velerotypes.BackupPVC{
+					"vac-sc": {VolumeAttributesClass: "backup-fast"},
+				},
+			},
+			snapshotClientObj: []runtime.Object{
+				vsObject,
+				vscObj,
+			},
+			kubeClientObj: []runtime.Object{
+				daemonSet,
+				vacSC,
+				vacOtherDriverSC,
+				vacGold,
+				vacBackupFast,
+			},
+			expectedAffinity:     windowsExcludedAffinity,
+			expectedBackupPVCVAC: ptr.To("backup-fast"),
+		},
+		{
+			name:        "configured VolumeAttributesClass does not exist",
+			ownerBackup: backup,
+			exposeParam: CSISnapshotExposeParam{
+				SnapshotName:                "fake-vs",
+				SourceNamespace:             "fake-ns",
+				AccessMode:                  AccessModeFileSystem,
+				OperationTimeout:            time.Millisecond,
+				ExposeTimeout:               time.Millisecond,
+				StorageClass:                "vac-sc",
+				SourcePVName:                "fake-pv",
+				SourceVolumeAttributesClass: "gold",
+				BackupPVCConfig: map[string]velerotypes.BackupPVC{
+					"vac-sc": {VolumeAttributesClass: "backup-fast"},
+				},
+			},
+			snapshotClientObj: []runtime.Object{
+				vsObject,
+				vscObj,
+			},
+			kubeClientObj: []runtime.Object{
+				daemonSet,
+				vacSC,
+				vacOtherDriverSC,
+				vacGold,
+			},
+			expectedAffinity: windowsExcludedAffinity,
 		},
 		{
 			name:        "success-with-labels",
@@ -1248,6 +1407,7 @@ func TestExpose(t *testing.T) {
 				if test.expectedBackupPVCStorageClass != "" {
 					assert.Equal(t, test.expectedBackupPVCStorageClass, *backupPVC.Spec.StorageClassName)
 				}
+				assert.Equal(t, test.expectedBackupPVCVAC, backupPVC.Spec.VolumeAttributesClassName)
 
 				if test.expectedAffinity != nil {
 					assert.Equal(t, test.expectedAffinity, backupPod.Spec.Affinity)
@@ -1730,7 +1890,7 @@ func Test_csiSnapshotExposer_createBackupPVC(t *testing.T) {
 					APIVersion: tt.ownerBackup.APIVersion,
 				}
 			}
-			got, err := e.createBackupPVC(t.Context(), ownerObject, tt.backupVS, tt.storageClass, tt.accessMode, tt.resource, tt.readOnly, tt.readWriteOncePod, map[string]string{}, "")
+			got, err := e.createBackupPVC(t.Context(), ownerObject, tt.backupVS, tt.storageClass, nil, tt.accessMode, tt.resource, tt.readOnly, tt.readWriteOncePod, map[string]string{}, "")
 			if !tt.wantErr(t, err, fmt.Sprintf("createBackupPVC(%v, %v, %v, %v, %v, %v)", ownerObject, tt.backupVS, tt.storageClass, tt.accessMode, tt.resource, tt.readOnly)) {
 				return
 			}

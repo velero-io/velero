@@ -83,6 +83,10 @@ type BackupPVC struct {
 	// IntolerateSourceNode specifies whether the backupPVC is allowed to be attached to the
 	// same node as the sourcePVC
 	IntolerateSourceNode bool `json:"intolerateSourceNode,omitempty"`
+
+	// VolumeAttributesClass is the name of an existing VolumeAttributesClass for the backupPVC.
+	// If empty, the backupPVC uses the source volume's VolumeAttributesClass when it fits the backupPVC's storage class.
+	VolumeAttributesClass string `json:"volumeAttributesClass,omitempty"`
 }
 
 type RestorePVC struct {
@@ -108,6 +112,9 @@ type CachePVC struct {
 
 	// ResidentThresholdInMB specifies the minimum size of the backup data to create cache PVC
 	ResidentThresholdInMB int64 `json:"residentThresholdInMB,omitempty"`
+
+	// VolumeAttributesClass is the name of an existing VolumeAttributesClass for the cache PVC.
+	VolumeAttributesClass string `json:"volumeAttributesClass,omitempty"`
 }
 
 type CSISnapshotMetadataService struct {

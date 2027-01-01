@@ -29,9 +29,10 @@ import (
 )
 
 type CacheConfigs struct {
-	Limit             int64
-	StorageClass      string
-	ResidentThreshold int64
+	Limit                 int64
+	StorageClass          string
+	VolumeAttributesClass string
+	ResidentThreshold     int64
 }
 
 const (
@@ -39,7 +40,7 @@ const (
 	cacheVolumeDirSuffix = "-cache"
 )
 
-func createCachePVC(ctx context.Context, pvcClient corev1client.CoreV1Interface, ownerObject corev1api.ObjectReference, sc string, size int64, selectedNode string) (*corev1api.PersistentVolumeClaim, error) {
+func createCachePVC(ctx context.Context, pvcClient corev1client.CoreV1Interface, ownerObject corev1api.ObjectReference, sc string, vac *string, size int64, selectedNode string) (*corev1api.PersistentVolumeClaim, error) {
 	cachePVCName := getCachePVCName(ownerObject)
 
 	volumeMode := corev1api.PersistentVolumeFilesystem
@@ -59,9 +60,10 @@ func createCachePVC(ctx context.Context, pvcClient corev1client.CoreV1Interface,
 			},
 		},
 		Spec: corev1api.PersistentVolumeClaimSpec{
-			AccessModes:      []corev1api.PersistentVolumeAccessMode{corev1api.ReadWriteOnce},
-			StorageClassName: &sc,
-			VolumeMode:       &volumeMode,
+			AccessModes:               []corev1api.PersistentVolumeAccessMode{corev1api.ReadWriteOnce},
+			StorageClassName:          &sc,
+			VolumeAttributesClassName: vac,
+			VolumeMode:                &volumeMode,
 			Resources: corev1api.VolumeResourceRequirements{
 				Requests: corev1api.ResourceList{
 					corev1api.ResourceStorage: *resource.NewQuantity(size, resource.BinarySI),

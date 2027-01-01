@@ -206,7 +206,9 @@ func (e *genericRestoreExposer) Expose(ctx context.Context, ownerObject corev1ap
 		if cacheVolumeSize > 0 {
 			curLog.Infof("Creating cache PVC with size %v", cacheVolumeSize)
 
-			if pvc, err := createCachePVC(ctx, e.kubeClient.CoreV1(), ownerObject, param.CacheVolume.StorageClass, cacheVolumeSize, selectedNode); err != nil {
+			cacheVAC := getIntermediatePVCVolumeAttributesClass(ctx, e.kubeClient, param.CacheVolume.VolumeAttributesClass, &param.CacheVolume.StorageClass,
+				"cache PVC", curLog)
+			if pvc, err := createCachePVC(ctx, e.kubeClient.CoreV1(), ownerObject, param.CacheVolume.StorageClass, cacheVAC, cacheVolumeSize, selectedNode); err != nil {
 				return errors.Wrap(err, "error to create cache pvc")
 			} else {
 				cachePVC = pvc
@@ -1060,34 +1062,12 @@ func (e *genericRestoreExposer) getRestorePVCVolumeAttributesClass(ctx context.C
 		return &vac
 	}
 
-	if targetPVC.Spec.VolumeAttributesClassName == nil || *targetPVC.Spec.VolumeAttributesClassName == "" {
+	if targetPVC.Spec.VolumeAttributesClassName == nil {
 		return nil
 	}
-	vac := *targetPVC.Spec.VolumeAttributesClassName
-
-	log := e.log.WithFields(logrus.Fields{
-		"target PVC":            fmt.Sprintf("%s/%s", targetPVC.Namespace, targetPVC.Name),
-		"volumeAttributesClass": vac,
-	})
-
-	driver, err := kube.GetVolumeAttributesClassDriver(ctx, e.kubeClient, vac)
-	if err != nil {
-		log.WithError(err).Warn("Failed to get the VolumeAttributesClass of the target PVC, creating the restore PVC without it")
-		return nil
-	}
-
-	provisioner, err := kube.GetStorageClassProvisioner(ctx, e.kubeClient, targetPVC.Spec.StorageClassName)
-	if err != nil {
-		log.WithError(err).Info("Failed to get the provisioner of the target PVC's StorageClass, skipping the driver check of the VolumeAttributesClass")
-		return &vac
-	}
-
-	if provisioner != "" && provisioner != driver {
-		log.Warnf("The VolumeAttributesClass belongs to driver %s, but the StorageClass provisioner is %s, creating the restore PVC without it", driver, provisioner)
-		return nil
-	}
-
-	return &vac
+	log := e.log.WithField("target PVC", fmt.Sprintf("%s/%s", targetPVC.Namespace, targetPVC.Name))
+	return getIntermediatePVCVolumeAttributesClass(ctx, e.kubeClient, *targetPVC.Spec.VolumeAttributesClassName, targetPVC.Spec.StorageClassName,
+		"restore PVC", log)
 }
 
 func (e *genericRestoreExposer) validateSelectedNode(ctx context.Context, node string, dataMover string, log logrus.FieldLogger) bool {
