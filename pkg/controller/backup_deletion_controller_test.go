@@ -1346,6 +1346,74 @@ func TestDeleteMovedSnapshots(t *testing.T) {
 	}
 }
 
+func TestDeleteMovedSnapshotsUsesUncachedClient(t *testing.T) {
+	snapshotData, err := generateSnapshotData(&repotypes.SnapshotIdentifier{
+		VolumeNamespace: "default",
+		SnapshotID:      "snap-uncached",
+		RepositoryType:  "kopia",
+	})
+	require.NoError(t, err)
+
+	cm := &corev1api.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "velero",
+			Name:      "du-info-uncached",
+			Labels: map[string]string{
+				velerov1api.BackupNameLabel:             "backup-1",
+				velerov1api.DataUploadSnapshotInfoLabel: "true",
+			},
+		},
+		Data: snapshotData,
+	}
+
+	// Simulate informer cache lag: cached Client has no ConfigMaps, while
+	// uncached crClient sees the ConfigMap created by the plugin process.
+	cachedClient := velerotest.NewFakeControllerRuntimeClient(t)
+	uncachedClient := velerotest.NewFakeControllerRuntimeClient(t, cm)
+
+	pluginManager := &pluginmocks.Manager{}
+	pluginManager.On("CleanupClients").Return(nil)
+
+	repoMgr := &repomocks.Manager{}
+	controller := NewBackupDeletionReconciler(
+		velerotest.NewLogger(),
+		cachedClient,
+		uncachedClient,
+		NewBackupTracker(),
+		repoMgr,
+		metrics.NewServerMetrics(),
+		nil,
+		func(logrus.FieldLogger) clientmgmt.Manager { return pluginManager },
+		NewFakeSingleObjectBackupStoreGetter(nil),
+		velerotest.NewFakeCredentialsFileStore("", nil),
+		nil,
+	)
+
+	var deleted bool
+	prev := batchDeleteSnapshotFunc
+	defer func() { batchDeleteSnapshotFunc = prev }()
+	batchDeleteSnapshotFunc = func(ctx context.Context, repoEnsurer *repository.Ensurer, repoMgr repomanager.Manager, snapshots map[string][]repotypes.SnapshotIdentifier, backup *velerov1api.Backup, logger logrus.FieldLogger) []error {
+		assert.Len(t, snapshots["default"], 1)
+		assert.Equal(t, "snap-uncached", snapshots["default"][0].SnapshotID)
+		deleted = true
+		return nil
+	}
+
+	backup := &velerov1api.Backup{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "velero",
+			Name:      "backup-1",
+		},
+	}
+	errs := controller.deleteMovedSnapshots(t.Context(), backup)
+	assert.Empty(t, errs)
+	assert.True(t, deleted)
+
+	var remaining corev1api.ConfigMapList
+	require.NoError(t, uncachedClient.List(t.Context(), &remaining))
+	assert.Empty(t, remaining.Items)
+}
+
 func TestIsTarballNotFoundError(t *testing.T) {
 	tests := []struct {
 		name string
