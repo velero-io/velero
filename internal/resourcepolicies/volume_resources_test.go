@@ -136,6 +136,13 @@ func TestPVCLabelsMatch(t *testing.T) {
 	}
 }
 
+func TestParseCapacityRejectsNegative(t *testing.T) {
+	for _, value := range []string{"-5Gi,5Gi", "5Gi,-1Gi"} {
+		_, err := parseCapacity(value)
+		assert.Error(t, err, value)
+	}
+}
+
 func TestParseCapacity(t *testing.T) {
 	var emptyCapacity capacity
 	tests := []struct {
