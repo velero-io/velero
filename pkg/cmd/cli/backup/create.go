@@ -244,6 +244,14 @@ func (o *CreateOptions) Validate(c *cobra.Command, args []string, f client.Facto
 		return fmt.Errorf("parallel-files-upload cannot be negative")
 	}
 
+	if o.CSISnapshotTimeout < 0 {
+		return fmt.Errorf("csi-snapshot-timeout cannot be negative")
+	}
+
+	if o.ItemOperationTimeout < 0 {
+		return fmt.Errorf("item-operation-timeout cannot be negative")
+	}
+
 	if o.ParallelBlocksUpload < 0 {
 		return fmt.Errorf("parallel-blocks-upload cannot be negative")
 	}
