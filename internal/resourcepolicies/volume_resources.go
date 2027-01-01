@@ -311,7 +311,10 @@ func parseCapacity(cap string) (*capacity, error) {
 			if err != nil {
 				return nil, fmt.Errorf("wrong format of Capacity %v with err %v", v, err)
 			}
-			quantities = append(quantities, quantity)
+			if quantity.Sign() < 0 {
+						return nil, fmt.Errorf("capacity must not be negative: %v", v)
+					}
+					quantities = append(quantities, quantity)
 		}
 	}
 
