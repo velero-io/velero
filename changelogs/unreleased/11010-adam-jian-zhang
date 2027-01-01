@@ -1,0 +1,1 @@
+Fix issue #11000, add internal child scope policy and per-restore state helpers for ownerReference relinking
