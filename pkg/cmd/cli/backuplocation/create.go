@@ -119,6 +119,10 @@ func (o *CreateOptions) Validate(c *cobra.Command, args []string, f client.Facto
 		return errors.New("--bucket is required")
 	}
 
+	if o.ValidationFrequency < 0 {
+		return errors.New("--validation-frequency must be non-negative")
+	}
+
 	if o.BackupSyncPeriod < 0 {
 		return errors.New("--backup-sync-period must be non-negative")
 	}
