@@ -168,11 +168,11 @@ func TestCreateOptions_ValidateNegativeTimeouts(t *testing.T) {
 
 	o := NewCreateOptions()
 	o.CSISnapshotTimeout = -time.Minute
-	require.EqualError(t, o.Validate(f, []string{"backup-1"}), "csi-snapshot-timeout cannot be negative")
+	require.EqualError(t, o.Validate(NewCreateCommand(f, ""), []string{"backup-1"}, f), "csi-snapshot-timeout cannot be negative")
 
 	o = NewCreateOptions()
 	o.ItemOperationTimeout = -time.Minute
-	require.EqualError(t, o.Validate(f, []string{"backup-1"}), "item-operation-timeout cannot be negative")
+	require.EqualError(t, o.Validate(NewCreateCommand(f, ""), []string{"backup-1"}, f), "item-operation-timeout cannot be negative")
 }
 
 func TestCreateOptions_ValidateParallelUploads(t *testing.T) {
