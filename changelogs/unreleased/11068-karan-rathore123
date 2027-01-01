@@ -1,0 +1,1 @@
+Fix BSL validation intermittently failing to read its credentials while the credentials file was being rewritten

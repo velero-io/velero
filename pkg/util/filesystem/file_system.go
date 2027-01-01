@@ -30,6 +30,7 @@ type Interface interface {
 	Create(name string) (io.WriteCloser, error)
 	OpenFile(name string, flag int, perm os.FileMode) (io.WriteCloser, error)
 	RemoveAll(path string) error
+	Rename(oldpath, newpath string) error
 	ReadDir(dirname string) ([]os.FileInfo, error)
 	ReadFile(filename string) ([]byte, error)
 	DirExists(path string) (bool, error)
@@ -72,6 +73,10 @@ func (fs *osFileSystem) OpenFile(name string, flag int, perm os.FileMode) (io.Wr
 
 func (fs *osFileSystem) RemoveAll(path string) error {
 	return os.RemoveAll(path)
+}
+
+func (fs *osFileSystem) Rename(oldpath, newpath string) error {
+	return os.Rename(oldpath, newpath)
 }
 
 func (fs *osFileSystem) ReadDir(dirname string) ([]os.FileInfo, error) {

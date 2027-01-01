@@ -17,7 +17,9 @@ limitations under the License.
 package credentials
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,18 +74,39 @@ func (n *namespacedFileStore) Path(ctx context.Context, selector *corev1api.Secr
 
 	keyFilePath := filepath.Join(n.fsRoot, fmt.Sprintf("%s-%s", selector.Name, selector.Key))
 
+	// Path is called often, and concurrently, for the same secret key, while
+	// plugins may be reading the file. Leave it alone when it already holds
+	// these credentials, so a reader never races a rewrite that changes nothing.
+	if existing, err := n.fs.ReadFile(keyFilePath); err == nil && bytes.Equal(existing, creds) {
+		return keyFilePath, nil
+	}
+
+	// Write the credentials to a temporary file next to the credentials file,
+	// then rename it over the credentials file. A rename within one directory
+	// is atomic, so a reader sees the old or the new credentials, never an
+	// empty or partly written file.
+	tmpFilePath := fmt.Sprintf("%s.%s.tmp", keyFilePath, rand.Text())
+
 	// owner RW perms, group R perms, no public perms
-	file, err := n.fs.OpenFile(keyFilePath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0640)
+	file, err := n.fs.OpenFile(tmpFilePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0640)
 	if err != nil {
 		return "", errors.Wrap(err, "unable to open credentials file for writing")
 	}
 
 	if _, err := file.Write(creds); err != nil {
+		_ = file.Close()
+		_ = n.fs.RemoveAll(tmpFilePath)
 		return "", errors.Wrap(err, "unable to write credentials to store")
 	}
 
 	if err := file.Close(); err != nil {
+		_ = n.fs.RemoveAll(tmpFilePath)
 		return "", errors.Wrap(err, "unable to close credentials file")
+	}
+
+	if err := n.fs.Rename(tmpFilePath, keyFilePath); err != nil {
+		_ = n.fs.RemoveAll(tmpFilePath)
+		return "", errors.Wrap(err, "unable to replace credentials file")
 	}
 
 	return keyFilePath, nil

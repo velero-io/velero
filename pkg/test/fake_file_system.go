@@ -62,6 +62,10 @@ func (fs *FakeFileSystem) RemoveAll(path string) error {
 	return fs.fs.RemoveAll(path)
 }
 
+func (fs *FakeFileSystem) Rename(oldpath, newpath string) error {
+	return fs.fs.Rename(oldpath, newpath)
+}
+
 func (fs *FakeFileSystem) ReadDir(dirname string) ([]fs.FileInfo, error) {
 	fs.ReadDirCalls = append(fs.ReadDirCalls, dirname)
 	return afero.ReadDir(fs.fs, dirname)
