@@ -363,6 +363,7 @@ func (kr *kubernetesRestorer) RestoreWithResolvers(
 		renamedPVs:                     make(map[string]string),
 		pvRenamer:                      kr.pvRenamer,
 		discoveryHelper:                kr.discoveryHelper,
+		vacChecker:                     newVACChecker(req.Log, kr.dynamicFactory, kr.discoveryHelper),
 		resourcePriorities:             kr.resourcePriorities,
 		kbClient:                       kr.kbClient,
 		itemOperationsList:             req.GetItemOperationsList(),
@@ -418,6 +419,7 @@ type restoreContext struct {
 	renamedPVs                     map[string]string
 	pvRenamer                      func(string) (string, error)
 	discoveryHelper                discovery.Helper
+	vacChecker                     *vacChecker
 	resourcePriorities             types.Priorities
 	kbClient                       crclient.Client
 	itemOperationsList             *[]*itemoperation.RestoreOperation
@@ -1948,6 +1950,12 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 				itemExists:  itemExists,
 				createdName: createdObj.GetName(),
 			}
+			if newGR == kuberesource.PersistentVolumeClaims {
+				if err := ctx.vacChecker.checkUnstructured(createdObj); err != nil {
+					restoreLogger.Warn(err.Error())
+					warnings.Add(namespace, err)
+				}
+			}
 		}
 	}
 
@@ -2093,10 +2101,17 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 						// existingResourcePolicy is set as update, attempt patch on the resource and add warning if it fails
 					} else if resourcePolicy == velerov1api.ResourcePolicyTypeUpdate {
 						// processing update as existingResourcePolicy
-						warningsFromUpdateRP, errsFromUpdateRP := ctx.processUpdateResourcePolicy(fromCluster, fromClusterWithLabels, obj, namespace, resourceClient)
+						patched, warningsFromUpdateRP, errsFromUpdateRP := ctx.processUpdateResourcePolicy(fromCluster, fromClusterWithLabels, obj, namespace, resourceClient)
 						if warningsFromUpdateRP.IsEmpty() && errsFromUpdateRP.IsEmpty() {
 							itemStatus.action = ItemRestoreResultUpdated
 							ctx.restoredItems[itemKey] = itemStatus
+							// patched is nil when only the labels were patched, which does not write the VolumeAttributesClass.
+							if newGR == kuberesource.PersistentVolumeClaims && patched != nil && volumeAttributesClassChanged(fromCluster, patched) {
+								if err := ctx.vacChecker.checkUnstructured(patched); err != nil {
+									restoreLogger.Warn(err.Error())
+									warnings.Add(namespace, err)
+								}
+							}
 						}
 						warnings.Merge(&warningsFromUpdateRP)
 						errs.Merge(&errsFromUpdateRP)
@@ -3176,9 +3191,10 @@ func (ctx *restoreContext) updateBackupRestoreLabels(fromCluster, fromClusterWit
 	return warnings, errs
 }
 
-// function to process existingResourcePolicy as update, tries to patch the diff between in-cluster and restore obj first
-// if the patch fails then tries to update the backup/restore labels for the in-cluster version
-func (ctx *restoreContext) processUpdateResourcePolicy(fromCluster, fromClusterWithLabels, obj *unstructured.Unstructured, namespace string, resourceClient client.Dynamic) (warnings, errs results.Result) {
+// processUpdateResourcePolicy tries to patch the diff between the in-cluster and restore obj first, and if the
+// patch fails, tries to update the backup/restore labels for the in-cluster version. It returns the patched
+// object when the full patch succeeds, and nil when there was nothing to patch or only the labels were patched.
+func (ctx *restoreContext) processUpdateResourcePolicy(fromCluster, fromClusterWithLabels, obj *unstructured.Unstructured, namespace string, resourceClient client.Dynamic) (patched *unstructured.Unstructured, warnings, errs results.Result) {
 	ctx.log.Infof("restore API has existingResourcePolicy defined as update , executing restore workflow accordingly for changed resource %s %s ", obj.GroupVersionKind().Kind, kube.NamespaceAndName(fromCluster))
 	ctx.log.Infof("attempting patch on %s %q", fromCluster.GetKind(), fromCluster.GetName())
 	// remove restore labels so that we apply the latest backup/restore names on the object via patch
@@ -3187,18 +3203,18 @@ func (ctx *restoreContext) processUpdateResourcePolicy(fromCluster, fromClusterW
 	if err != nil {
 		ctx.log.Errorf("error generating patch for %s %s: %v", obj.GroupVersionKind().Kind, kube.NamespaceAndName(obj), err)
 		errs.Add(namespace, err)
-		return warnings, errs
+		return nil, warnings, errs
 	}
 
 	if patchBytes == nil {
 		// In-cluster and desired state are the same, so move on to
 		// the next items
 		ctx.log.Errorf("skipped updating %s %s: in-cluster and desired state are the same", fromCluster.GroupVersionKind().Kind, kube.NamespaceAndName(fromCluster))
-		return warnings, errs
+		return nil, warnings, errs
 	}
 
 	// try patching the in-cluster resource (resource diff plus latest backup/restore labels)
-	_, err = resourceClient.Patch(obj.GetName(), patchBytes)
+	patched, err = resourceClient.Patch(obj.GetName(), patchBytes)
 	if err != nil {
 		ctx.log.Warnf("patch attempt failed for %s %s: %v", fromCluster.GroupVersionKind(), kube.NamespaceAndName(fromCluster), err)
 		warnings.Add(namespace, err)
@@ -3206,10 +3222,10 @@ func (ctx *restoreContext) processUpdateResourcePolicy(fromCluster, fromClusterW
 		warningsFromUpdate, errsFromUpdate := ctx.updateBackupRestoreLabels(fromCluster, fromClusterWithLabels, namespace, resourceClient)
 		warnings.Merge(&warningsFromUpdate)
 		errs.Merge(&errsFromUpdate)
-	} else {
-		ctx.log.Infof("%s %s successfully updated", obj.GroupVersionKind().Kind, kube.NamespaceAndName(obj))
+		return nil, warnings, errs
 	}
-	return warnings, errs
+	ctx.log.Infof("%s %s successfully updated", obj.GroupVersionKind().Kind, kube.NamespaceAndName(obj))
+	return patched, warnings, errs
 }
 
 func (ctx *restoreContext) handlePVHasNativeSnapshot(obj *unstructured.Unstructured, resourceClient client.Dynamic) (*unstructured.Unstructured, error) {

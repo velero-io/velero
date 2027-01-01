@@ -70,17 +70,22 @@ func GetStorageClassProvisioner(ctx context.Context, kubeClient kubernetes.Inter
 	return sc.Provisioner, nil
 }
 
-// getDefaultStorageClass returns the default StorageClass, choosing the same one as the
-// DefaultStorageClass admission plugin when there are several: the newest, then by name.
+// getDefaultStorageClass returns the default StorageClass, or nil when there is none.
 func getDefaultStorageClass(ctx context.Context, kubeClient kubernetes.Interface) (*storagev1api.StorageClass, error) {
 	scList, err := kubeClient.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, errors.Wrap(err, "error listing StorageClasses")
 	}
+	return PickDefaultStorageClass(scList.Items), nil
+}
 
+// PickDefaultStorageClass returns the default StorageClass from the list, choosing the same one as the
+// DefaultStorageClass admission plugin when there are several: the newest, then by name.
+// It returns nil when no StorageClass is marked as default.
+func PickDefaultStorageClass(scs []storagev1api.StorageClass) *storagev1api.StorageClass {
 	var defaultSC *storagev1api.StorageClass
-	for i := range scList.Items {
-		sc := &scList.Items[i]
+	for i := range scs {
+		sc := &scs[i]
 		if sc.Annotations[defaultStorageClassAnnotation] != "true" && sc.Annotations[betaDefaultStorageClassAnnotation] != "true" {
 			continue
 		}
@@ -90,5 +95,5 @@ func getDefaultStorageClass(ctx context.Context, kubeClient kubernetes.Interface
 			defaultSC = sc
 		}
 	}
-	return defaultSC, nil
+	return defaultSC
 }
