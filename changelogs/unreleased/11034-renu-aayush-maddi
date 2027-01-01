@@ -1,0 +1,1 @@
+Keep the CA cert of the backup storage location when `velero backup-location set` is run without `--cacert`

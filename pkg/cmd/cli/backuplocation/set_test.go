@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -27,7 +28,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
 	factorymocks "github.com/velero-io/velero/pkg/client/mocks"
 	cmdtest "github.com/velero-io/velero/pkg/cmd/test"
 	veleroflag "github.com/velero-io/velero/pkg/cmd/util/flag"
@@ -108,4 +112,62 @@ func TestSetCommand_Execute(t *testing.T) {
 		return
 	}
 	t.Fatalf("process ran with err %v, want backup delete successfully", err)
+}
+
+func TestSetCommand_CACert(t *testing.T) {
+	newCACertFile := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(newCACertFile, []byte("new-cert"), 0o600))
+
+	tests := []struct {
+		name           string
+		args           []string
+		expectedCACert []byte
+	}{
+		{
+			name:           "setting the credential keeps the CA cert",
+			args:           []string{"--credential", "secret=key"},
+			expectedCACert: []byte("old-cert"),
+		},
+		{
+			name:           "setting the default keeps the CA cert",
+			args:           []string{"--default"},
+			expectedCACert: []byte("old-cert"),
+		},
+		{
+			name:           "unsetting the default keeps the CA cert",
+			args:           []string{"--default=false"},
+			expectedCACert: []byte("old-cert"),
+		},
+		{
+			name:           "--cacert replaces the CA cert",
+			args:           []string{"--cacert", newCACertFile},
+			expectedCACert: []byte("new-cert"),
+		},
+		{
+			name:           "an empty --cacert removes the CA cert",
+			args:           []string{"--cacert", ""},
+			expectedCACert: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bsl := builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "bsl-1").
+				Provider("aws").Bucket("bucket").CACert([]byte("old-cert")).Result()
+			client := velerotest.NewFakeControllerRuntimeClient(t, bsl)
+
+			f := &factorymocks.Factory{}
+			f.On("Namespace").Return(velerov1api.DefaultNamespace)
+			f.On("KubebuilderClient").Return(client, nil)
+
+			c := NewSetCommand(f, "set")
+			c.SetArgs(append([]string{bsl.Name}, tc.args...))
+			require.NoError(t, c.Execute())
+
+			updated := &velerov1api.BackupStorageLocation{}
+			require.NoError(t, client.Get(t.Context(), kbclient.ObjectKeyFromObject(bsl), updated))
+			assert.Equal(t, tc.expectedCACert, updated.Spec.ObjectStorage.CACert)
+			assert.Equal(t, "bucket", updated.Spec.ObjectStorage.Bucket)
+		})
+	}
 }
