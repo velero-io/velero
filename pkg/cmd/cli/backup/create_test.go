@@ -162,6 +162,19 @@ func TestCreateOptions_ValidateBackupType(t *testing.T) {
 	})
 }
 
+func TestCreateOptions_ValidateNegativeTimeouts(t *testing.T) {
+	f := &factorymocks.Factory{}
+	f.On("ClientConfig").Return("test", "test", nil)
+
+	o := NewCreateOptions()
+	o.CSISnapshotTimeout = -time.Minute
+	require.EqualError(t, o.Validate(NewCreateCommand(f, ""), []string{"backup-1"}, f), "csi-snapshot-timeout cannot be negative")
+
+	o = NewCreateOptions()
+	o.ItemOperationTimeout = -time.Minute
+	require.EqualError(t, o.Validate(NewCreateCommand(f, ""), []string{"backup-1"}, f), "item-operation-timeout cannot be negative")
+}
+
 func TestCreateOptions_ValidateParallelUploads(t *testing.T) {
 	// Zero means "use the default", so only negative values must be rejected.
 	tests := []struct {

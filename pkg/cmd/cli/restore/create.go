@@ -210,6 +210,9 @@ func (o *CreateOptions) Complete(args []string, f client.Factory) error {
 }
 
 func (o *CreateOptions) Validate(c *cobra.Command, args []string, f client.Factory) error {
+	if o.ItemOperationTimeout < 0 {
+		return errors.New("item-operation-timeout cannot be negative")
+	}
 	if o.BackupName != "" && o.ScheduleName != "" {
 		return errors.New("either a backup or schedule must be specified, but not both")
 	}
