@@ -19,90 +19,93 @@ Before migrating you should consider the following,
 
 ## Migration Scenario
 
-This scenario steps through the migration of resources from Cluster 1 to Cluster 2. In this scenario, both clusters are using the same cloud provider, AWS, and Velero's [AWS plugin](https://github.com/velero-io/velero-plugin-for-aws).
+This scenario uses the [AWS plugin](https://github.com/velero-io/velero-plugin-for-aws) to migrate resources and EBS volume snapshots between two clusters in the same AWS region. Follow the plugin's AWS setup instructions to prepare the S3 bucket and credentials. Use credentials on the destination that can access the source bucket and restore its EBS snapshots.
 
-1. On Cluster 1, make sure Velero is installed and points to an object storage location using the `--bucket` flag.
+Choose a supported Velero release and a matching AWS plugin release from the [compatibility matrix](https://github.com/velero-io/velero-plugin-for-aws#compatibility). Use the CLI for the chosen Velero release. In each shell where you run an install command, set these variables to the full version tags, including the leading `v`.
 
+```bash
+VELERO_VERSION=vX.Y.Z
+AWS_PLUGIN_VERSION=vA.B.C
+```
+
+Replace the bucket name, region, and credentials file paths with your own values.
+
+1. On Cluster 1, install Velero with a backup storage location and a volume snapshot location.
+
+    ```bash
+    velero install \
+        --provider aws \
+        --image "velero/velero:${VELERO_VERSION}" \
+        --plugins "velero/velero-plugin-for-aws:${AWS_PLUGIN_VERSION}" \
+        --bucket velero-migration-demo \
+        --secret-file ./aws-credentials-cluster1 \
+        --backup-location-config region=us-east-2 \
+        --snapshot-location-config region=us-east-2 \
+        --wait
     ```
-    velero install --provider aws --image velero/velero:v1.8.0 --plugins velero/velero-plugin-for-aws:v1.4.0 --bucket velero-migration-demo --secret-file xxxx/aws-credentials-cluster1 --backup-location-config region=us-east-2 --snapshot-location-config region=us-east-2
+
+    Run `velero backup-location get` and wait for the `default` location to show `Available`.
+
+1. On Cluster 1, create a backup and wait for it to finish.
+
+    ```bash
+    velero backup create migration-backup --wait
+    velero backup describe migration-backup
     ```
 
-    During installation, Velero creates a Backup Storage Location called `default` inside the `--bucket` your provided in the install command, in this case `velero-migration-demo`. This is the location that Velero will use to store backups. Running `velero backup-location get` will show the backup location of Cluster 1.
+    Verify that the backup phase is `Completed` before continuing. You can also migrate from a completed [scheduled backup](backup-reference.md#schedule-a-backup) by using its name in the remaining commands.
 
+    The default backup retention period is 30 days. Use `--ttl <DURATION>` when creating the backup if you need to retain it for longer. See [how Velero works](how-velero-works.md#set-a-backup-to-expire).
 
+1. On Cluster 2, install Velero with the same volume snapshot location and skip creating a default backup storage location during installation.
+
+    ```bash
+    velero install \
+        --provider aws \
+        --image "velero/velero:${VELERO_VERSION}" \
+        --plugins "velero/velero-plugin-for-aws:${AWS_PLUGIN_VERSION}" \
+        --secret-file ./aws-credentials-cluster2 \
+        --snapshot-location-config region=us-east-2 \
+        --no-default-backup-location \
+        --wait
     ```
+
+    Register the source bucket as a read-only backup storage location. This prevents Velero on Cluster 2 from creating or deleting backups through this location.
+
+    ```bash
+    velero backup-location create default \
+        --provider aws \
+        --bucket velero-migration-demo \
+        --config region=us-east-2 \
+        --access-mode=ReadOnly \
+        --default
+    ```
+
+    Both installs create a `VolumeSnapshotLocation` named `default`. Velero restores native snapshots by looking up the snapshot location by the name recorded in the backup, so the destination location must have the same name as the source.
+
+    If Velero is already installed on Cluster 2, skip the install command. Use an unused name for the read-only backup storage location and omit `--default`. If the source location uses a bucket prefix, specify it with `--prefix`. For native snapshots, verify that the destination has a volume snapshot location with the same name, provider, and region as the source. If it is missing, create it with the source location's name. For example:
+
+    ```bash
+    velero snapshot-location create default --provider aws --config region=us-east-2
+    ```
+
+1. On Cluster 2, wait for the backup location to show `Available` and for the source backup to [sync from object storage](how-velero-works.md#object-storage-sync).
+
+    ```bash
     velero backup-location get
-    NAME      PROVIDER   BUCKET/PREFIX           PHASE       LAST VALIDATED                  ACCESS MODE   DEFAULT
-    default   aws        velero-migration-demo   Available   2022-05-13 13:41:30 +0800 CST   ReadWrite     true
+    velero backup describe migration-backup
     ```
 
-1. Still on Cluster 1, make sure you have a backup of your cluster. Replace `<BACKUP-NAME>` with a name for your backup.
+    The default sync interval is one minute. The Velero server's `--backup-sync-period` flag controls this interval. Confirm that the backup shows the expected storage location and a phase of `Completed`.
 
-    ```
-    velero backup create <BACKUP-NAME>
-    ```
+1. On Cluster 2, restore the backup and wait for the restore to finish.
 
-    Alternatively, you can create a [scheduled backup](https://velero.io/docs/main/backup-reference/#schedule-a-backup) of your data with the Velero `schedule` operation. This is the recommended way to make sure your data is automatically backed up according to the schedule you define.
-
-    The default backup retention period, expressed as TTL (time to live), is 30 days (720 hours); you can use the `--ttl <DURATION>` flag to change this as necessary. See [how velero works](how-velero-works.md#set-a-backup-to-expire) for more information about backup expiry.
-
-1. On Cluster 2, make sure that Velero is installed. Note that the install command below has the same `region` and `--bucket` location as the install command for Cluster 1. The Velero plugin for AWS does not support migrating data between regions.
-
-    ```
-    velero install --provider aws --image velero/velero:v1.8.0 --plugins velero/velero-plugin-for-aws:v1.4.0 --bucket velero-migration-demo --secret-file xxxx/aws-credentials-cluster2 --backup-location-config region=us-east-2 --snapshot-location-config region=us-east-2
+    ```bash
+    velero restore create migration-restore --from-backup migration-backup --wait
+    velero restore describe migration-restore
     ```
 
-    Alternatively you could configure `BackupStorageLocations` and `VolumeSnapshotLocations` after installing Velero on Cluster 2, pointing to the `--bucket` location and  `region` used by Cluster 1. To do this you can use to `velero backup-location create` and `velero snapshot-location create` commands.
-
-    ```
-    velero backup-location create bsl --provider aws --bucket velero-migration-demo --config region=us-east-2 --access-mode=ReadOnly
-    ```
-
-    Its recommended that you configure the `BackupStorageLocations` as read-only
-    by using the `--access-mode=ReadOnly` flag for `velero backup-location create`. This will make sure that the backup is not deleted from the object store by mistake during the restore. See `velero backup-location –help` for more information about the available flags for this command.
-
-    ```
-    velero snapshot-location create vsl --provider aws --config region=us-east-2
-    ```
-    See `velero snapshot-location –help` for more information about the available flags for this command.
-
-
-1.  Continuing on Cluster 2, make sure that the Velero Backup object created on Cluster 1 is available. `<BACKUP-NAME>` should be the same name used to create your backup of Cluster 1.
-
-    ```
-    velero backup describe <BACKUP-NAME>
-    ```
-
-    Velero resources are [synchronized](how-velero-works.md#object-storage-sync) with the backup files in object storage. This means that the Velero resources created by Cluster 1's backup will be synced to Cluster 2 through the shared Backup Storage Location. Once the sync occurs, you will be able to access the backup from Cluster 1 on Cluster 2 using Velero commands. The default sync interval is 1 minute, so you may need to wait before checking for the backup's availability on Cluster 2. You can configure this interval with the `--backup-sync-period` flag to the Velero server on Cluster 2.
-
-1.  On Cluster 2, once you have confirmed that the right backup is available, you can restore everything to Cluster 2.
-
-    ```
-    velero restore create --from-backup <BACKUP-NAME>
-    ```
-
-    Make sure `<BACKUP-NAME>` is the same backup name from Cluster 1.
-
-## Verify Both Clusters
-
-Check that the Cluster 2 is behaving as expected:
-
-1.  On Cluster 2, run:
-
-    ```
-    velero restore get
-    ```
-
-1.  Then run:
-
-    ```
-    velero restore describe <RESTORE-NAME-FROM-GET-COMMAND>
-    ```
-
-    Your data that was backed up from Cluster 1 should now be available on Cluster 2.
-
-If you encounter issues, make sure that Velero is running in the same namespace in both clusters.
-
+    Verify that the restore phase is `Completed`, then check that the expected workloads and persistent volume data are available on Cluster 2.
 
 ## Notice
 If the two clusters couldn't share the snapshots generated by backup, for example migration from EKS to AKS, then please consider using [the file system backup](file-system-backup.md) or [the snapshot data mover](csi-snapshot-data-movement.md).
