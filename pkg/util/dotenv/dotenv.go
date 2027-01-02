@@ -150,11 +150,7 @@ func parseValue(value string) string {
 	if len(value) >= 2 {
 		if strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) {
 			unquoted := strings.TrimSuffix(strings.TrimPrefix(value, `"`), `"`)
-			unquoted = strings.ReplaceAll(unquoted, `\n`, "\n")
-			unquoted = strings.ReplaceAll(unquoted, `\r`, "\r")
-			unquoted = strings.ReplaceAll(unquoted, `\\`, `\`)
-			unquoted = strings.ReplaceAll(unquoted, `\"`, `"`)
-			return unquoted
+			return unescapeDoubleQuoted(unquoted)
 		}
 		if strings.HasPrefix(value, "'") && strings.HasSuffix(value, "'") {
 			return strings.TrimSuffix(strings.TrimPrefix(value, "'"), "'")
@@ -162,4 +158,41 @@ func parseValue(value string) string {
 	}
 
 	return value
+}
+
+// unescapeDoubleQuoted expands the escape sequences allowed inside a
+// double-quoted value in a single left-to-right pass. Doing it in one pass
+// matters: replacing each sequence independently would let an already
+// unescaped backslash combine with the following character, so a value such
+// as `a\\nb` (an escaped backslash followed by a literal n) would wrongly turn
+// into a backslash plus a newline instead of a backslash plus "n". Unknown
+// escapes are left untouched, matching the previous behaviour.
+func unescapeDoubleQuoted(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+
+		switch s[i+1] {
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case '\\':
+			b.WriteByte('\\')
+		case '"':
+			b.WriteByte('"')
+		default:
+			// Not a recognised escape, keep both characters as-is.
+			b.WriteByte(s[i])
+			b.WriteByte(s[i+1])
+		}
+		i++
+	}
+
+	return b.String()
 }
