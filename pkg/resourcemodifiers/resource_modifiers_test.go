@@ -1908,7 +1908,6 @@ func TestJSONPatch_ToString(t *testing.T) {
 	}
 }
 
-
 func TestJSONPatchToStringEscapesStrings(t *testing.T) {
 	patch := &JSONPatch{
 		Operation: "replace",
