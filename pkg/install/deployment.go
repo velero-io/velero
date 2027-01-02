@@ -282,12 +282,8 @@ func Deployment(namespace string, opts ...podTemplateOption) *appsv1api.Deployme
 		opt(c)
 	}
 
-	pullPolicy := corev1api.PullAlways
-	imageParts := strings.Split(c.image, ":")
-	if len(imageParts) == 2 && imageParts[1] != "latest" {
-		pullPolicy = corev1api.PullIfNotPresent
-	}
-
+	pullPolicy := imagePullPolicy(c.image)
+	
 	args := []string{"server"}
 	if len(c.features) > 0 {
 		args = append(args, fmt.Sprintf("--features=%s", strings.Join(c.features, ",")))
@@ -407,8 +403,8 @@ func Deployment(namespace string, opts ...podTemplateOption) *appsv1api.Deployme
 					},
 					Containers: []corev1api.Container{
 						{
-							Name:            "velero",
-							Image:           c.image,
+							Name:                    "velero",
+							Image:               c.image,
 							Ports:           containerPorts(),
 							ImagePullPolicy: pullPolicy,
 							Command: []string{
