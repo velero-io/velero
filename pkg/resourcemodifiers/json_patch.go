@@ -1,6 +1,7 @@
 package resourcemodifiers
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -18,11 +19,20 @@ type JSONPatch struct {
 	Value     string `json:"value,omitempty"`
 }
 
-func (p *JSONPatch) ToString() string {
-	if addQuotes(&p.Value) {
-		return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": "%s"}`, p.Operation, p.From, p.Path, p.Value)
+func marshalJSONString(value string) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return `""`
 	}
-	return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": %s}`, p.Operation, p.From, p.Path, p.Value)
+	return string(encoded)
+}
+
+func (p *JSONPatch) ToString() string {
+	value := p.Value
+	if addQuotes(&p.Value) || !json.Valid([]byte(p.Value)) {
+		value = marshalJSONString(p.Value)
+	}
+	return fmt.Sprintf(`{"op": %s, "from": %s, "path": %s, "value": %s}`, marshalJSONString(p.Operation), marshalJSONString(p.From), marshalJSONString(p.Path), value)
 }
 
 func addQuotes(value *string) bool {
@@ -30,7 +40,7 @@ func addQuotes(value *string) bool {
 		return true
 	}
 	// if value is escaped, remove escape and add quotes
-	// this is useful for scenarios where boolean, null and numbers are required to be set as string.
+	// this is useful when the value contains a string with quotes
 	if strings.HasPrefix(*value, "\"") && strings.HasSuffix(*value, "\"") {
 		*value = strings.TrimPrefix(*value, "\"")
 		*value = strings.TrimSuffix(*value, "\"")
@@ -40,15 +50,15 @@ func addQuotes(value *string) bool {
 	if *value == "null" {
 		return false
 	}
-	// if value is a boolean, then don't add quotes
+	// if value is boolean, then don't add quotes
 	if strings.ToLower(*value) == "true" || strings.ToLower(*value) == "false" {
 		return false
 	}
-	// if value is a json object or array, then don't add quotes.
+	// if value is json object, then don't add quotes
 	if strings.HasPrefix(*value, "{") || strings.HasPrefix(*value, "[") {
 		return false
 	}
-	// if value is a number, then don't add quotes
+	// if value is number, then don't add quotes
 	if _, err := strconv.ParseFloat(*value, 64); err == nil {
 		return false
 	}
@@ -68,13 +78,11 @@ func (p *JSONPatcher) Patch(u *unstructured.Unstructured, logger logrus.FieldLog
 		}
 		return nil, fmt.Errorf("error in applying JSON Patch %s", err.Error())
 	}
-
 	updated := &unstructured.Unstructured{}
 	err = updated.UnmarshalJSON(modifiedObjBytes)
 	if err != nil {
 		return nil, fmt.Errorf("error in unmarshalling modified object %s", err.Error())
 	}
-
 	return updated, nil
 }
 
@@ -84,20 +92,17 @@ func (p *JSONPatcher) applyPatch(u *unstructured.Unstructured) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error in decoding json patch %s", err.Error())
 	}
-
 	objBytes, err := u.MarshalJSON()
 	if err != nil {
 		return nil, fmt.Errorf("error in marshaling object %s", err.Error())
 	}
-
 	return jsonPatch.Apply(objBytes)
 }
 
 func (p *JSONPatcher) patchArrayToByteArray() []byte {
-	var patches []string
+	var patchesStr []string
 	for _, patch := range p.patches {
-		patches = append(patches, patch.ToString())
+		patchesStr = append(patchesStr, patch.ToString())
 	}
-	patchesStr := strings.Join(patches, ",\n\t")
-	return []byte(fmt.Sprintf(`[%s]`, patchesStr))
+	return []byte(fmt.Sprintf("[%s]", strings.Join(patchesStr, ",\n\t")))
 }
