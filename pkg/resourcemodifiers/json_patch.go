@@ -1,6 +1,7 @@
 package resourcemodifiers
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -18,11 +19,20 @@ type JSONPatch struct {
 	Value     string `json:"value,omitempty"`
 }
 
-func (p *JSONPatch) ToString() string {
-	if addQuotes(&p.Value) {
-		return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": "%s"}`, p.Operation, p.From, p.Path, p.Value)
+func marshalJSONString(value string) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return `""`
 	}
-	return fmt.Sprintf(`{"op": "%s", "from": "%s", "path": "%s", "value": %s}`, p.Operation, p.From, p.Path, p.Value)
+	return string(encoded)
+}
+
+func (p *JSONPatch) ToString() string {
+	value := p.Value
+	if addQuotes(&p.Value) || !json.Valid([]byte(p.Value)) {
+		value = marshalJSONString(p.Value)
+	}
+	return fmt.Sprintf(`{"op": %s, "from": %s, "path": %s, "value": %s}`, marshalJSONString(p.Operation), marshalJSONString(p.From), marshalJSONString(p.Path), value)
 }
 
 func addQuotes(value *string) bool {
@@ -30,7 +40,7 @@ func addQuotes(value *string) bool {
 		return true
 	}
 	// if value is escaped, remove escape and add quotes
-	// this is useful for scenarios where boolean, null and numbers are required to be set as string.
+	// this is useful for scenarios where boolean, null and numbers are required to be set as string
 	if strings.HasPrefix(*value, "\"") && strings.HasSuffix(*value, "\"") {
 		*value = strings.TrimPrefix(*value, "\"")
 		*value = strings.TrimSuffix(*value, "\"")
@@ -44,7 +54,7 @@ func addQuotes(value *string) bool {
 	if strings.ToLower(*value) == "true" || strings.ToLower(*value) == "false" {
 		return false
 	}
-	// if value is a json object or array, then don't add quotes.
+	// if value is a json object or array, then don't add quotes
 	if strings.HasPrefix(*value, "{") || strings.HasPrefix(*value, "[") {
 		return false
 	}
@@ -98,6 +108,5 @@ func (p *JSONPatcher) patchArrayToByteArray() []byte {
 	for _, patch := range p.patches {
 		patches = append(patches, patch.ToString())
 	}
-	patchesStr := strings.Join(patches, ",\n\t")
-	return []byte(fmt.Sprintf(`[%s]`, patchesStr))
+	return []byte(fmt.Sprintf("[%s]", strings.Join(patches, ",\n\t")))
 }
