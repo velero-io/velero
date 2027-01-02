@@ -1,0 +1,1 @@
+Preserve an existing backup archive when a forced download fails. Reject directories, symlinks, and special output files before requesting a forced download.
