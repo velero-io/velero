@@ -40,7 +40,7 @@ func addQuotes(value *string) bool {
 		return true
 	}
 	// if value is escaped, remove escape and add quotes
-	// this is useful when the value contains a string with quotes
+	// this is useful for scenarios where boolean, null and numbers are required to be set as string.
 	if strings.HasPrefix(*value, "\"") && strings.HasSuffix(*value, "\"") {
 		*value = strings.TrimPrefix(*value, "\"")
 		*value = strings.TrimSuffix(*value, "\"")
@@ -50,15 +50,15 @@ func addQuotes(value *string) bool {
 	if *value == "null" {
 		return false
 	}
-	// if value is boolean, then don't add quotes
+	// if value is a boolean, then don't add quotes
 	if strings.ToLower(*value) == "true" || strings.ToLower(*value) == "false" {
 		return false
 	}
-	// if value is json object, then don't add quotes
+	// if value is a json object or array, then don't add quotes
 	if strings.HasPrefix(*value, "{") || strings.HasPrefix(*value, "[") {
 		return false
 	}
-	// if value is number, then don't add quotes
+	// if value is a number, then don't add quotes
 	if _, err := strconv.ParseFloat(*value, 64); err == nil {
 		return false
 	}
@@ -78,11 +78,13 @@ func (p *JSONPatcher) Patch(u *unstructured.Unstructured, logger logrus.FieldLog
 		}
 		return nil, fmt.Errorf("error in applying JSON Patch %s", err.Error())
 	}
+
 	updated := &unstructured.Unstructured{}
 	err = updated.UnmarshalJSON(modifiedObjBytes)
 	if err != nil {
 		return nil, fmt.Errorf("error in unmarshalling modified object %s", err.Error())
 	}
+
 	return updated, nil
 }
 
@@ -92,10 +94,12 @@ func (p *JSONPatcher) applyPatch(u *unstructured.Unstructured) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error in decoding json patch %s", err.Error())
 	}
+
 	objBytes, err := u.MarshalJSON()
 	if err != nil {
 		return nil, fmt.Errorf("error in marshaling object %s", err.Error())
 	}
+
 	return jsonPatch.Apply(objBytes)
 }
 
