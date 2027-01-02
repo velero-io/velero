@@ -284,7 +284,7 @@ func (kr *kubernetesRestorer) RestoreWithResolvers(
 	podVolumeTimeout := kr.podVolumeTimeout
 	if val := req.Restore.Annotations[velerov1api.PodVolumeOperationTimeoutAnnotation]; val != "" {
 		parsed, err := time.ParseDuration(val)
-		if err != nil {
+		if err != nil || parsed <= 0  {
 			req.Log.WithError(errors.WithStack(err)).Errorf(
 				"Unable to parse pod volume timeout annotation %s, using server value.",
 				val,
