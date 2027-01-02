@@ -1,0 +1,1 @@
+Fixed `velero install` image pull policy for images from registries with a port and for digest-pinned images, which previously always used `PullAlways`.
