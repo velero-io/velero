@@ -40,7 +40,7 @@ func addQuotes(value *string) bool {
 		return true
 	}
 	// if value is escaped, remove escape and add quotes
-	// this is useful for scenarios where boolean, null and numbers are required to be set as string.
+	// this is useful for scenarios where boolean, null and numbers are required to be set as string
 	if strings.HasPrefix(*value, "\"") && strings.HasSuffix(*value, "\"") {
 		*value = strings.TrimPrefix(*value, "\"")
 		*value = strings.TrimSuffix(*value, "\"")
@@ -104,9 +104,9 @@ func (p *JSONPatcher) applyPatch(u *unstructured.Unstructured) ([]byte, error) {
 }
 
 func (p *JSONPatcher) patchArrayToByteArray() []byte {
-	var patchesStr []string
+	var patches []string
 	for _, patch := range p.patches {
-		patchesStr = append(patchesStr, patch.ToString())
+		patches = append(patches, patch.ToString())
 	}
-	return []byte(fmt.Sprintf("[%s]", strings.Join(patchesStr, ",\n\t")))
+	return []byte(fmt.Sprintf("[%s]", strings.Join(patches, ",\n\t")))
 }
