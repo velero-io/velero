@@ -79,7 +79,7 @@ func testDownloadPreservesDestination(t *testing.T, subprocess bool) {
 				t.Logf("%s", logs)
 				err = commandErr
 			} else {
-				err = runDownloadOutput(t, output, test.response, test.force, nil)
+				err = runDownloadOutput(t, output, test.response, test.force, nil, nil)
 			}
 			if test.success {
 				require.NoError(t, err)
@@ -112,14 +112,14 @@ func TestDownloadOutputHelper(t *testing.T) {
 	if output == "" {
 		t.Skip("subprocess helper")
 	}
-	if err := runDownloadOutput(t, output, os.Getenv("VELERO_DOWNLOAD_TEST_RESPONSE"), os.Getenv("VELERO_DOWNLOAD_TEST_FORCE") == "true", nil); err != nil {
+	if err := runDownloadOutput(t, output, os.Getenv("VELERO_DOWNLOAD_TEST_RESPONSE"), os.Getenv("VELERO_DOWNLOAD_TEST_FORCE") == "true", nil, nil); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
 // Exercise the same download path in process so package coverage includes it.
-func runDownloadOutput(t *testing.T, output, response string, force bool, requests *int) error {
+func runDownloadOutput(t *testing.T, output, response string, force bool, requests *int, beforeRequest func()) error {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		switch response {
@@ -139,6 +139,9 @@ func runDownloadOutput(t *testing.T, output, response string, force bool, reques
 			Create: func(ctx context.Context, client kbclient.WithWatch, obj kbclient.Object, opts ...kbclient.CreateOption) error {
 				if requests != nil {
 					*requests++
+				}
+				if beforeRequest != nil {
+					beforeRequest()
 				}
 				request := obj.(*velerov1.DownloadRequest)
 				request.Status.DownloadURL = server.URL
@@ -193,7 +196,7 @@ func assertDownloadRejectsOutput(t *testing.T, output string) {
 	before, err := os.Lstat(output)
 	require.NoError(t, err)
 	requests := 0
-	require.Error(t, runDownloadOutput(t, output, "success", true, &requests))
+	require.Error(t, runDownloadOutput(t, output, "success", true, &requests, nil))
 	require.Zero(t, requests, "invalid destinations must fail before requesting a download")
 	after, err := os.Lstat(output)
 	require.NoError(t, err)
@@ -201,4 +204,34 @@ func assertDownloadRejectsOutput(t *testing.T, output string) {
 	temporary, err := filepath.Glob(filepath.Join(filepath.Dir(output), ".velero-download-*"))
 	require.NoError(t, err)
 	require.Empty(t, temporary, "temporary download file leaked")
+}
+
+func TestForcedDownloadRejectsInvalidParent(t *testing.T) {
+	directory := t.TempDir()
+	parent := filepath.Join(directory, "not-a-directory")
+	require.NoError(t, os.WriteFile(parent, []byte("keep this file"), 0600))
+	requests := 0
+	require.Error(t, runDownloadOutput(t, filepath.Join(parent, "backup.tar.gz"), "success", true, &requests, nil))
+	require.Zero(t, requests)
+	content, err := os.ReadFile(parent)
+	require.NoError(t, err)
+	require.Equal(t, "keep this file", string(content))
+}
+
+func TestForcedDownloadCleansUpAfterCommitFailure(t *testing.T) {
+	directory := t.TempDir()
+	output := filepath.Join(directory, "backup.tar.gz")
+	requests := 0
+	err := runDownloadOutput(t, output, "success", true, &requests, func() {
+		// A destination can become invalid while the download is in flight.
+		require.NoError(t, os.Mkdir(output, 0700))
+	})
+	require.Error(t, err)
+	require.Equal(t, 1, requests)
+	entries, err := os.ReadDir(output)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	temporary, err := filepath.Glob(filepath.Join(directory, ".velero-download-*"))
+	require.NoError(t, err)
+	require.Empty(t, temporary)
 }
