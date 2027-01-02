@@ -403,8 +403,8 @@ func Deployment(namespace string, opts ...podTemplateOption) *appsv1api.Deployme
 					},
 					Containers: []corev1api.Container{
 						{
-							Name:                    "velero",
-							Image:               c.image,
+							Name:            "velero",
+							Image:           c.image,
 							Ports:           containerPorts(),
 							ImagePullPolicy: pullPolicy,
 							Command: []string{
