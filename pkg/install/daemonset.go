@@ -142,9 +142,9 @@ func DaemonSet(namespace string, opts ...podTemplateOption) *appsv1api.DaemonSet
 					Volumes: volumes,
 					Containers: []corev1api.Container{
 						{
-							Name:                dsName,
-							Image:               c.image,
-							Ports:               containerPorts(),
+							Name:            dsName,
+							Image:           c.image,
+							Ports:           containerPorts(),
 							ImagePullPolicy: pullPolicy,
 							Command: []string{
 								"/velero",
