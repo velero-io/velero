@@ -13,7 +13,7 @@ import (
 )
 
 type JSONPatch struct {
-	Operation string `json:"op"`
+	Operation string `json:"operation"`
 	From      string `json:"from,omitempty"`
 	Path      string `json:"path"`
 	Value     string `json:"value,omitempty"`
@@ -39,34 +39,29 @@ func addQuotes(value *string) bool {
 	if *value == "" {
 		return true
 	}
-
-	// If value is a quoted string, remove the quotes and return true.
+	// if value is escaped, remove escape and add quotes
+	// this is useful when the value contains a string with quotes
 	if strings.HasPrefix(*value, "\"") && strings.HasSuffix(*value, "\"") {
 		*value = strings.TrimPrefix(*value, "\"")
 		*value = strings.TrimSuffix(*value, "\"")
 		return true
 	}
-
-	// If value is null, return false.
+	// if value is null, then don't add quotes
 	if *value == "null" {
 		return false
 	}
-
-	// If value is a boolean, return false.
+	// if value is boolean, then don't add quotes
 	if strings.ToLower(*value) == "true" || strings.ToLower(*value) == "false" {
 		return false
 	}
-
-	// If value is a JSON object or array, return false.
+	// if value is json object, then don't add quotes
 	if strings.HasPrefix(*value, "{") || strings.HasPrefix(*value, "[") {
 		return false
 	}
-
-	// If value is a number, return false.
+	// if value is number, then don't add quotes
 	if _, err := strconv.ParseFloat(*value, 64); err == nil {
 		return false
 	}
-
 	return true
 }
 
@@ -83,36 +78,31 @@ func (p *JSONPatcher) Patch(u *unstructured.Unstructured, logger logrus.FieldLog
 		}
 		return nil, fmt.Errorf("error in applying JSON Patch %s", err.Error())
 	}
-
 	updated := &unstructured.Unstructured{}
 	err = updated.UnmarshalJSON(modifiedObjBytes)
 	if err != nil {
 		return nil, fmt.Errorf("error in unmarshalling modified object %s", err.Error())
 	}
-
 	return updated, nil
 }
 
 func (p *JSONPatcher) applyPatch(u *unstructured.Unstructured) ([]byte, error) {
 	patchBytes := p.patchArrayToByteArray()
-
 	jsonPatch, err := jsonpatch.DecodePatch(patchBytes)
 	if err != nil {
 		return nil, fmt.Errorf("error in decoding json patch %s", err.Error())
 	}
-
 	objBytes, err := u.MarshalJSON()
 	if err != nil {
 		return nil, fmt.Errorf("error in marshaling object %s", err.Error())
 	}
-
 	return jsonPatch.Apply(objBytes)
 }
 
 func (p *JSONPatcher) patchArrayToByteArray() []byte {
-	var patches []string
+	var patchesStr []string
 	for _, patch := range p.patches {
-		patches = append(patches, patch.ToString())
+		patchesStr = append(patchesStr, patch.ToString())
 	}
-	return []byte(fmt.Sprintf("[%s]", strings.Join(patches, ",")))
+	return []byte(fmt.Sprintf("[%s]", strings.Join(patchesStr, ",\n\t")))
 }
