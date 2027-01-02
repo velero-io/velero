@@ -1,0 +1,1 @@
+Fix corruption of dotenv double-quoted values where an escaped backslash preceded n, r or a quote (affects the Azure credentials file parsed by dotenv.Read)
