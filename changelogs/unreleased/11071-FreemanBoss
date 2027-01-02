@@ -1,0 +1,1 @@
+Escape JSON Patch string fields so resource modifier patches remain valid JSON when values contain quotes, backslashes or newlines.
